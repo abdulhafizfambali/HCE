@@ -42,6 +42,7 @@ import type {
   QueuedAgentPrompt,
   WorkspaceFile,
 } from '../types/ide';
+import { hceFetch } from '../utils/apiClient';
 import { computeLineDiff, getCompactDiffHunks } from '../utils/diffEngine';
 import { formatElapsedDuration, formatPromptQueueLabel } from '../utils/agentAndTerminalHelpers';
 import { RichMessageContent } from './RichMessageContent';
@@ -429,7 +430,7 @@ const ProposalDiffCard: React.FC<{
                     ? `${proposal.path} → ${proposal.newPath || proposal.proposedContent}`
                     : proposal.path}
           </div>
-          {(isCreateFolder || isRename || isFirebaseSetup) && proposal.rationale && (
+          {(isCreateFolder || isRename || isFirebaseSetup || isCommand) && proposal.rationale && (
             <div className="mt-0.5 text-[11px]" style={{ color: 'var(--hce-text-muted)' }}>
               {proposal.rationale}
             </div>
@@ -989,7 +990,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
         });
         if (!base64) return;
         try {
-          const res = await fetch('/api/agent/transcribe', {
+          const res = await hceFetch('/api/agent/transcribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ audioBase64: base64, mimeType: blob.type || 'audio/webm' }),
@@ -1417,7 +1418,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
       {/* Composer */}
       <form
         onSubmit={handleSubmit}
-        className="w-[397.111px] h-[134.833px] px-2.5 pb-2.5 pt-1.5 space-y-2 shrink-0"
+        className="w-full max-w-full min-w-0 px-2.5 pb-2.5 pt-1.5 space-y-2 shrink-0"
         style={{ backgroundColor: 'var(--hce-chrome)' }}
       >
         {/* Prompt Queue Status */}
@@ -1458,7 +1459,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
 
         {/* Context & Multi-File Attachments */}
         <div
-          className="flex flex-wrap items-center gap-1.5 text-[11px] pl-[2px] pr-0 pt-0 pb-0 w-[377.104px] border-0 text-left [font-family:Georgia] italic no-underline"
+          className="flex flex-wrap items-center gap-1.5 text-[11px] pl-[2px] pr-0 pt-0 pb-0 w-full max-w-full min-w-0 border-0 text-left [font-family:Georgia] italic no-underline"
           ref={filePickerRef}
         >
           <div className="relative">
@@ -1591,7 +1592,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
         )}
 
         <div
-          className="rounded border pt-2 pr-2 pb-2 pl-0 w-[377.104px] space-y-2"
+          className="rounded border pt-2 pr-2 pb-2 pl-0 w-full max-w-full min-w-0 space-y-2"
           style={{ backgroundColor: 'var(--hce-bg)', borderColor: 'var(--hce-border)' }}
         >
           <textarea
@@ -1619,7 +1620,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
             }
             aria-label="AI Agent prompt input"
             dir="auto"
-            className="w-[362.319px] font-normal not-italic no-underline text-[#e6e9f3] text-left resize-none bg-transparent text-xs outline-none leading-[22px] overflow-y-auto"
+            className="w-full max-w-full min-w-0 font-normal not-italic no-underline text-[#e6e9f3] text-left resize-none bg-transparent text-xs outline-none leading-[22px] overflow-y-auto"
             style={{
               height: `${effectiveComposerHeight}px`,
             }}

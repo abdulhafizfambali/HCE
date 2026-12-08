@@ -47,6 +47,7 @@ import {
   type CssColorFormat,
   type CssColorMatch,
 } from '../utils/cssColorPicker';
+import { hceFetch } from '../utils/apiClient';
 
 interface CodeMirrorEditorProps {
   filePath: string;
@@ -412,7 +413,7 @@ export const CodeMirrorEditor: React.FC<CodeMirrorEditorProps> = ({
     setInlineStatus('loading');
 
     try {
-      const res = await fetch('/api/agent/inline-completion', {
+      const res = await hceFetch('/api/agent/inline-completion', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,

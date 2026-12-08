@@ -7,6 +7,7 @@ import type {
   AppUpdateState,
   BottomPanelView,
   BuildDeliverable,
+  DeliverableTarget,
   CommitSnapshot,
   DiagnosticItem,
   EditorSettings,
@@ -24,6 +25,12 @@ import { detectLanguageFromPath, formatCodeContent } from './utils/languageRegis
 import { isDarkTheme } from './utils/codemirrorSupport';
 import { dequeuePrompt, enqueuePrompt } from './utils/agentAndTerminalHelpers';
 import { createForwardedPortEntry } from './utils/bottomPanelHelpers';
+import {
+  ensureHceSession,
+  hceFetch,
+  setAccessCodeRequiredHandler,
+  submitWorkspaceAccessCode,
+} from './utils/apiClient';
 import { analyzeFileDiagnostics } from './utils/diagnostics';
 import {
   deleteLocalFile,
@@ -43,6 +50,7 @@ import { SourceControlSidebar } from './components/SourceControlSidebar';
 import type { GitRemoteMeta } from './components/SourceControlSidebar';
 import { ExtensionsSidebar } from './components/ExtensionsSidebar';
 import { EditorPaneView } from './components/EditorPaneView';
+import type { PreviewSessionInfo } from './components/IntegratedBrowser';
 import { BottomPanel } from './components/BottomPanel';
 import type { WorkspaceTerminalExecResult } from './components/BottomPanel';
 import { AIAgentPanel } from './components/AIAgentPanel';
@@ -51,27 +59,12 @@ import type { PaletteCommand } from './components/CommandPaletteModal';
 import { CloneRepoModal } from './components/CloneRepoModal';
 import type { CloneDestination } from './components/CloneRepoModal';
 import { GitAccountModal } from './components/GitAccountModal';
+import { BuildAppModal } from './components/BuildAppModal';
 import { StatusBar } from './components/StatusBar';
 
 const SETTINGS_STORAGE_KEY = 'hce.settings.v1';
 const EXTENSIONS_STORAGE_KEY = 'hce.extensions.v1';
 const WORKSPACE_STORAGE_KEY = 'hce.workspace.v2';
-const GIT_ACCOUNT_SESSION_KEY = 'hce.gitAccount.v1';
-
-function loadInitialGitAccount(): GitAccount | null {
-  try {
-    const raw = sessionStorage.getItem(GIT_ACCOUNT_SESSION_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as GitAccount;
-      if (parsed && typeof parsed.login === 'string' && typeof parsed.token === 'string') {
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return null;
-}
 
 const WELCOME_TAB: EditorTab = {
   id: 'welcome:home',
@@ -149,8 +142,8 @@ export default function App() {
   const [files, setFiles] = useState<Record<string, WorkspaceFile>>(initialWs.files);
   const [folders, setFolders] = useState<string[]>(initialWs.folders ?? []);
   const [gitRemote, setGitRemote] = useState<GitRemoteMeta | null>(initialWs.gitRemote ?? null);
-  const [gitAccount, setGitAccount] = useState<GitAccount | null>(loadInitialGitAccount);
-  const [gitSessionToken, setGitSessionToken] = useState<string>(() => loadInitialGitAccount()?.token ?? '');
+  const [gitAccount, setGitAccount] = useState<GitAccount | null>(null);
+  const [gitSessionToken, setGitSessionToken] = useState<string>('');
   const [stagedPaths, setStagedPaths] = useState<string[]>([]);
   const [localFolderHandle, setLocalFolderHandle] = useState<LocalFolderHandle | null>(null);
 
@@ -221,6 +214,7 @@ export default function App() {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isCloneModalOpen, setIsCloneModalOpen] = useState(false);
   const [isAccountsModalOpen, setIsAccountsModalOpen] = useState(false);
+  const [isBuildModalOpen, setIsBuildModalOpen] = useState(false);
   const [isCloningRepo, setIsCloningRepo] = useState(false);
   const [isPullingRepo, setIsPullingRepo] = useState(false);
   const [isPushingRepo, setIsPushingRepo] = useState(false);
@@ -228,6 +222,11 @@ export default function App() {
   const [commits, setCommits] = useState<CommitSnapshot[]>([]);
   const [outputLogs, setOutputLogs] = useState<string[]>([]);
   const [liveServerActive, setLiveServerActive] = useState(false);
+  const [previewSession, setPreviewSession] = useState<PreviewSessionInfo | null>(null);
+  const [isAccessCodeModalOpen, setIsAccessCodeModalOpen] = useState(false);
+  const [accessCodeInput, setAccessCodeInput] = useState('');
+  const [accessCodeError, setAccessCodeError] = useState<string | null>(null);
+  const [isSubmittingAccessCode, setIsSubmittingAccessCode] = useState(false);
   const [customForwardedPorts, setCustomForwardedPorts] = useState<ForwardedPort[]>([]);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -265,20 +264,38 @@ export default function App() {
     return () => clearTimeout(id);
   }, [toast]);
 
+  const previewSessionRef = useRef<PreviewSessionInfo | null>(null);
+  previewSessionRef.current = previewSession;
+
+  useEffect(() => {
+    setAccessCodeRequiredHandler(() => {
+      setIsAccessCodeModalOpen(true);
+    });
+    void ensureHceSession().catch(() => {
+      // handled via access code prompt if server requires HCE_ACCESS_CODE
+    });
+    return () => {
+      setAccessCodeRequiredHandler(null);
+    };
+  }, []);
+
   const forwardedPorts = useMemo<ForwardedPort[]>(() => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+    const previewUrl = previewSession
+      ? `${origin}/api/preview/s/${encodeURIComponent(previewSession.previewId)}/index.html?pt=${encodeURIComponent(previewSession.previewToken)}`
+      : undefined;
     const systemPorts: ForwardedPort[] = [
       {
         ...createForwardedPortEntry(3000, origin, 'HCE App Server', 'Node / Express + Vite'),
         isSystem: true,
       },
       {
-        ...createForwardedPortEntry(5500, origin, 'Live Server Preview', 'HCE Live Server'),
+        ...createForwardedPortEntry(5500, origin, 'Live Server Preview', 'HCE Live Server', previewUrl),
         isSystem: true,
       },
     ];
     return [...systemPorts, ...customForwardedPorts];
-  }, [customForwardedPorts]);
+  }, [customForwardedPorts, previewSession]);
 
   const checkForUpdates = useCallback(
     async (silent = true) => {
@@ -377,7 +394,7 @@ export default function App() {
 
   const handleDownloadPythonDesktopKit = useCallback(async () => {
     try {
-      const res = await fetch('/api/desktop/installer-kit');
+      const res = await hceFetch('/api/desktop/installer-kit');
       const data = (await res.json()) as {
         ok?: boolean;
         deliverable?: BuildDeliverable;
@@ -429,22 +446,23 @@ export default function App() {
   }, [deferredInstallPrompt, handleDownloadPythonDesktopKit, showToast]);
 
   const handlePackageWorkspace = useCallback(
-    async (target: 'android-apk' | 'windows-exe' | 'desktop-python') => {
+    async (params: { target: DeliverableTarget; appName?: string; packageId?: string }) => {
       const fileEntries = Object.values(filesRef.current).map((f) => ({
         path: f.path,
         content: f.content,
       }));
       if (fileEntries.length === 0) {
         showToast('Open or create project files first before packaging.');
-        return;
+        return undefined;
       }
       try {
-        const res = await fetch('/api/builds/package', {
+        const res = await hceFetch('/api/builds/package', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            target,
-            appName: workspaceName || 'HCE-App',
+            target: params.target,
+            appName: params.appName || workspaceName || 'HCE-App',
+            packageId: params.packageId || 'com.hce.app',
             files: fileEntries,
           }),
         });
@@ -462,15 +480,17 @@ export default function App() {
           {
             id: `msg-${Date.now()}-pkg`,
             role: 'assistant',
-            content: `Packaged **${data.deliverable!.filename}** (${target}).`,
+            content: `Packaged **${data.deliverable!.filename}** (${params.target}).`,
             timestamp: Date.now(),
             deliverables: [data.deliverable!],
           },
         ]);
         setShowAgentPanel(true);
         showToast(`Packaged ${data.deliverable.filename}`);
+        return data.deliverable;
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Build packaging failed.');
+        throw err;
       }
     },
     [workspaceName, showToast]
@@ -821,6 +841,39 @@ export default function App() {
     [files, localFolderHandle, showToast, appendLog]
   );
 
+  const syncPreviewFiles = useCallback(
+    async (
+      payloadFiles: Record<string, string>,
+      signal?: AbortSignal
+    ): Promise<PreviewSessionInfo | null> => {
+      const res = await hceFetch('/api/preview/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          previewId: previewSessionRef.current?.previewId,
+          replace: true,
+          files: payloadFiles,
+        }),
+        signal,
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        previewId?: string;
+        previewToken?: string;
+      };
+      if (data.previewId && data.previewToken) {
+        const nextSession: PreviewSessionInfo = {
+          previewId: data.previewId,
+          previewToken: data.previewToken,
+        };
+        setPreviewSession(nextSession);
+        return nextSession;
+      }
+      return null;
+    },
+    []
+  );
+
   const handleOpenBrowserPreview = useCallback(() => {
     setLiveServerActive(true);
     const browserTab: EditorTab = {
@@ -834,13 +887,9 @@ export default function App() {
     for (const [k, v] of Object.entries(files)) {
       payloadFiles[k] = v.content;
     }
-    void fetch('/api/preview/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ replace: true, files: payloadFiles }),
-    }).catch(() => {});
+    void syncPreviewFiles(payloadFiles).catch(() => {});
     showToast('Live Server active · Port 5500');
-  }, [files, openTabInPane, showToast]);
+  }, [files, openTabInPane, showToast, syncPreviewFiles]);
 
   const handleOpenLiveServer = useCallback(
     async (filePath: string) => {
@@ -849,12 +898,9 @@ export default function App() {
       for (const [k, v] of Object.entries(files)) {
         payloadFiles[k] = v.content;
       }
+      let synced: PreviewSessionInfo | null = previewSessionRef.current;
       try {
-        await fetch('/api/preview/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ replace: true, files: payloadFiles }),
-        });
+        synced = (await syncPreviewFiles(payloadFiles)) || synced;
       } catch {
         // fallback cleanly to internal preview tab
       }
@@ -862,8 +908,10 @@ export default function App() {
         .split('/')
         .map((seg) => encodeURIComponent(seg))
         .join('/');
-      const liveUrl = `${window.location.origin}/api/preview/${encodedPath}`;
-      const newWindow = window.open(liveUrl, '_blank');
+      const liveUrl = synced
+        ? `${window.location.origin}/api/preview/s/${encodeURIComponent(synced.previewId)}/${encodedPath}?pt=${encodeURIComponent(synced.previewToken)}`
+        : `${window.location.origin}/api/preview/${encodedPath}`;
+      const newWindow = window.open(liveUrl, '_blank', 'noopener,noreferrer');
       if (!newWindow) {
         const browserTab: EditorTab = {
           id: `browser:${filePath}`,
@@ -876,7 +924,7 @@ export default function App() {
       showToast(`Live Server: http://127.0.0.1:5500/${encodedPath}`);
       appendLog(`Started Live Server for ${filePath} -> ${liveUrl}`);
     },
-    [files, openTabInPane, showToast, appendLog]
+    [files, openTabInPane, showToast, appendLog, syncPreviewFiles]
   );
 
   // Live Server auto-sync (skip empty workspaces and abort cleanly on unmount/update)
@@ -888,18 +936,13 @@ export default function App() {
       for (const [k, v] of Object.entries(files)) {
         payloadFiles[k] = v.content;
       }
-      void fetch('/api/preview/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ replace: true, files: payloadFiles }),
-        signal: controller.signal,
-      }).catch(() => {});
+      void syncPreviewFiles(payloadFiles, controller.signal).catch(() => {});
     }, 1200);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [files]);
+  }, [files, syncPreviewFiles]);
 
   const filesRef = useRef(files);
   filesRef.current = files;
@@ -1178,7 +1221,7 @@ export default function App() {
 
       setIsCloningRepo(true);
       try {
-        const res = await fetch('/api/git/clone', {
+        const res = await hceFetch('/api/git/clone', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ repoUrl, branch, token: token || undefined }),
@@ -1245,7 +1288,7 @@ export default function App() {
     if (!gitRemote?.repoUrl || isPullingRepo) return;
     setIsPullingRepo(true);
     try {
-      const res = await fetch('/api/git/pull', {
+      const res = await hceFetch('/api/git/pull', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1349,11 +1392,6 @@ export default function App() {
     (account: GitAccount) => {
       setGitAccount(account);
       setGitSessionToken(account.token);
-      try {
-        sessionStorage.setItem(GIT_ACCOUNT_SESSION_KEY, JSON.stringify(account));
-      } catch {
-        // ignore storage errors
-      }
       showToast(`Signed in to GitHub as @${account.login}`);
       appendLog(`Signed in to GitHub account @${account.login}`);
     },
@@ -1363,11 +1401,6 @@ export default function App() {
   const handleSignOutGitAccount = useCallback(() => {
     setGitAccount(null);
     setGitSessionToken('');
-    try {
-      sessionStorage.removeItem(GIT_ACCOUNT_SESSION_KEY);
-    } catch {
-      // ignore storage errors
-    }
     showToast('Signed out of GitHub');
     appendLog('Signed out of GitHub account');
   }, [showToast, appendLog]);
@@ -1443,7 +1476,7 @@ export default function App() {
       const targetBranch = overrideBranch?.trim() || gitRemote?.branch || 'main';
       setIsPushingRepo(true);
       try {
-        const res = await fetch('/api/git/push', {
+        const res = await hceFetch('/api/git/push', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1518,7 +1551,7 @@ export default function App() {
       cwd: string
     ): Promise<WorkspaceTerminalExecResult> => {
       const activeToken = gitAccount?.token || gitSessionToken;
-      const res = await fetch('/api/terminal/exec', {
+      const res = await hceFetch('/api/terminal/exec', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1838,7 +1871,7 @@ export default function App() {
             content: m.content,
           }));
 
-        const response = await fetch('/api/agent/chat', {
+        const response = await hceFetch('/api/agent/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2753,17 +2786,24 @@ export default function App() {
         },
       },
       {
+        id: 'open-build-modal',
+        label: 'Build: Open App Build & Packaging Center',
+        run: () => {
+          setIsBuildModalOpen(true);
+        },
+      },
+      {
         id: 'package-android-apk',
         label: 'Build: Package Android APK Build Kit (.zip)',
         run: () => {
-          void handlePackageWorkspace('android-apk');
+          void handlePackageWorkspace({ target: 'android-apk' });
         },
       },
       {
         id: 'package-windows-desktop',
         label: 'Build: Package Windows / Python Desktop Installer Kit (.zip)',
         run: () => {
-          void handlePackageWorkspace('windows-exe');
+          void handlePackageWorkspace({ target: 'windows-exe' });
         },
       },
       {
@@ -3059,6 +3099,7 @@ export default function App() {
               jumpTarget={jumpTarget}
               searchTriggerNonce={editorSearchTriggerNonce}
               pythonExtensionEnabled={pythonExtensionEnabled}
+              previewSession={previewSession}
               onFocusPane={() => setFocusedPane('primary')}
               onSelectTab={(id) => setPrimaryActiveTabId(id)}
               onCloseTab={(id) => closeTab('primary', id)}
@@ -3106,6 +3147,7 @@ export default function App() {
                 jumpTarget={jumpTarget}
                 searchTriggerNonce={editorSearchTriggerNonce}
                 pythonExtensionEnabled={pythonExtensionEnabled}
+                previewSession={previewSession}
                 onFocusPane={() => setFocusedPane('secondary')}
                 onSelectTab={(id) => setSecondaryActiveTabId(id)}
                 onCloseTab={(id) => closeTab('secondary', id)}
@@ -3307,6 +3349,13 @@ export default function App() {
         onClone={handleCloneGitHubRepo}
       />
 
+      <BuildAppModal
+        isOpen={isBuildModalOpen}
+        defaultAppName={workspaceName || 'HCE App'}
+        onClose={() => setIsBuildModalOpen(false)}
+        onBuild={(p) => handlePackageWorkspace(p)}
+      />
+
       <GitAccountModal
         isOpen={isAccountsModalOpen}
         account={gitAccount}
@@ -3314,6 +3363,86 @@ export default function App() {
         onSignIn={handleSignInGitAccount}
         onSignOut={handleSignOutGitAccount}
       />
+
+      {isAccessCodeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="hce-access-code-title"
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!accessCodeInput.trim() || isSubmittingAccessCode) return;
+              setAccessCodeError(null);
+              setIsSubmittingAccessCode(true);
+              try {
+                await submitWorkspaceAccessCode(accessCodeInput.trim());
+                setAccessCodeInput('');
+                setIsAccessCodeModalOpen(false);
+                showToast('Workspace unlocked');
+              } catch (err) {
+                setAccessCodeError(
+                  err instanceof Error ? err.message : 'Invalid workspace access code.'
+                );
+              } finally {
+                setIsSubmittingAccessCode(false);
+              }
+            }}
+            className="w-full max-w-sm rounded-lg border p-4 shadow-2xl space-y-3 text-xs"
+            style={{
+              backgroundColor: 'var(--hce-surface)',
+              borderColor: 'var(--hce-border)',
+              color: 'var(--hce-text)',
+            }}
+          >
+            <h2 id="hce-access-code-title" className="text-sm font-semibold">
+              Workspace Access Code Required
+            </h2>
+            <p className="text-[11px]" style={{ color: 'var(--hce-text-muted)' }}>
+              Enter the workspace access code configured on this server to authorize AI, terminal, and build operations.
+            </p>
+            <input
+              type="password"
+              autoFocus
+              value={accessCodeInput}
+              onChange={(e) => setAccessCodeInput(e.target.value)}
+              placeholder="Enter access code..."
+              autoComplete="off"
+              className="w-full px-3 py-2 rounded border outline-none text-xs"
+              style={{
+                backgroundColor: 'var(--hce-bg)',
+                borderColor: 'var(--hce-border)',
+                color: 'var(--hce-text)',
+              }}
+            />
+            {accessCodeError && (
+              <div className="text-[11px]" style={{ color: 'var(--hce-danger)' }}>
+                {accessCodeError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsAccessCodeModalOpen(false)}
+                className="px-3 py-1.5 rounded border text-xs"
+                style={{ borderColor: 'var(--hce-border)', color: 'var(--hce-text-muted)' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!accessCodeInput.trim() || isSubmittingAccessCode}
+                className="px-3.5 py-1.5 rounded text-xs font-semibold text-white disabled:opacity-40"
+                style={{ backgroundColor: 'var(--hce-accent)' }}
+              >
+                {isSubmittingAccessCode ? 'Unlocking...' : 'Unlock'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {toast && (
         <div

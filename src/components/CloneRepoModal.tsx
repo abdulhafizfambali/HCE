@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { GitAccount } from '../types/ide';
+import { hceFetch } from '../utils/apiClient';
 import { supportsFileSystemAccess } from '../utils/localFsSync';
 
 export type CloneDestination = 'disk' | 'workspace';
@@ -131,11 +132,11 @@ export const CloneRepoModal: React.FC<CloneRepoModalProps> = ({
     setReposLoading(true);
     setReposError(null);
     try {
-      const res = await fetch('/api/git/repos', {
+      const res = await hceFetch('/api/git/repos', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
+          'x-github-token': authToken,
         },
         body: JSON.stringify({ token: authToken }),
       });

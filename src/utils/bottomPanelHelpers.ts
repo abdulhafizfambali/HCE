@@ -21,7 +21,8 @@ export function createForwardedPortEntry(
   port: number,
   origin: string,
   label?: string,
-  runningProcess?: string
+  runningProcess?: string,
+  previewUrl?: string
 ): ForwardedPort {
   const cleanOrigin = origin.replace(/\/+$/, '');
   const isCurrentOriginPort =
@@ -29,7 +30,9 @@ export function createForwardedPortEntry(
     (cleanOrigin.includes(`:${port}`) && !cleanOrigin.endsWith(':80') && !cleanOrigin.endsWith(':443'));
 
   let forwardedAddress = `http://127.0.0.1:${port}`;
-  if (port === 5500 && cleanOrigin) {
+  if (port === 5500 && previewUrl?.trim()) {
+    forwardedAddress = previewUrl.trim();
+  } else if (port === 5500 && cleanOrigin) {
     forwardedAddress = `${cleanOrigin}/api/preview/index.html`;
   } else if (isCurrentOriginPort && cleanOrigin) {
     forwardedAddress = cleanOrigin;

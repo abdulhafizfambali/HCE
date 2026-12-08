@@ -162,6 +162,14 @@ export interface AgentChecklistItem {
   status: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
 
+export type DeliverableTarget =
+  | 'android-apk'
+  | 'windows-exe'
+  | 'desktop-python'
+  | 'macos-dmg'
+  | 'linux-appimage'
+  | 'source-zip';
+
 export interface BuildDeliverable {
   id: string;
   buildId: string;

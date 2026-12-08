@@ -23,6 +23,7 @@ import { DiffViewer } from './DiffViewer';
 import { SettingsTab } from './SettingsTab';
 import { WelcomeTab } from './WelcomeTab';
 import { IntegratedBrowser } from './IntegratedBrowser';
+import type { PreviewSessionInfo } from './IntegratedBrowser';
 
 interface EditorPaneViewProps {
   paneId: 'primary' | 'secondary';
@@ -34,6 +35,7 @@ interface EditorPaneViewProps {
   jumpTarget: { path: string; line: number; column: number; nonce: number } | null;
   searchTriggerNonce?: number;
   pythonExtensionEnabled?: boolean;
+  previewSession?: PreviewSessionInfo | null;
   onFocusPane: () => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -132,6 +134,7 @@ export const EditorPaneView: React.FC<EditorPaneViewProps> = ({
   jumpTarget,
   searchTriggerNonce = 0,
   pythonExtensionEnabled = false,
+  previewSession = null,
   onFocusPane,
   onSelectTab,
   onCloseTab,
@@ -365,6 +368,7 @@ export const EditorPaneView: React.FC<EditorPaneViewProps> = ({
         <IntegratedBrowser
           files={Object.values(files)}
           activeFilePath={activeFile?.path ?? null}
+          previewSession={previewSession}
         />
       ) : activeFile ? (
         showMdPreview ? (

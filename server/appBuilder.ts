@@ -6,6 +6,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import JSZip from 'jszip';
 import { parseCompilerDiagnostics, type CompilerDiagnosticItem } from './compilerDiagnostics.ts';
+import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
+import { resolveConfinedWorkspacePath } from './terminalRunner.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -47,16 +49,26 @@ function sanitizeSlug(raw: string, fallback = 'hce-app'): string {
   return cleaned || fallback;
 }
 
-function sanitizePackageId(raw: string | undefined, appSlug: string): string {
-  const cleanPkg = (raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9.]/g, '');
-  if (cleanPkg && /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(cleanPkg)) {
-    return cleanPkg;
+function validateAndNormalizePackageId(
+  raw: string | undefined,
+  appSlug: string
+): { ok: true; packageId: string } | { ok: false; error: string } {
+  if (raw !== undefined && raw.trim() !== '') {
+    const trimmed = raw.trim();
+    if (/[\0\r\n"'`$\\/\s]/.test(trimmed) || trimmed.length > 128) {
+      return { ok: false, error: 'Invalid package_id parameter: contains disallowed characters.' };
+    }
+    const lowered = trimmed.toLowerCase();
+    if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(lowered)) {
+      return {
+        ok: false,
+        error: `Invalid package_id "${trimmed}". Expected reverse-domain format like "com.example.myapp".`,
+      };
+    }
+    return { ok: true, packageId: lowered };
   }
   const safeTail = appSlug.toLowerCase().replace(/[^a-z0-9]/g, '') || 'app';
-  return `com.hce.${safeTail}`;
+  return { ok: true, packageId: `com.hce.${safeTail}` };
 }
 
 export function resolveSafeBuildArtifactPath(buildId: string, filename: string): string | null {
@@ -82,6 +94,15 @@ async function commandExistsOnHost(bin: string): Promise<boolean> {
   }
 }
 
+function sanitizeAppDisplayName(raw: string | undefined): string {
+  const cleaned = (raw || 'HCE App')
+    .replace(/[\0\r\n"'`$\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  return cleaned || 'HCE App';
+}
+
 async function validatePythonFiles(
   fileMap: Map<string, string>,
   tempDir: string
@@ -93,15 +114,21 @@ async function validatePythonFiles(
   );
   if (pyEntries.length === 0) return { errors, diagnostics };
 
+  const pyCheckRoot = path.join(tempDir, 'pycheck');
+  await fs.mkdir(pyCheckRoot, { recursive: true });
+
   for (const [relPath, content] of pyEntries.slice(0, 30)) {
-    const dest = path.join(tempDir, 'pycheck', relPath);
+    const dest = resolveConfinedWorkspacePath(pyCheckRoot, relPath);
     await fs.mkdir(path.dirname(dest), { recursive: true });
     await fs.writeFile(dest, content, 'utf8');
     try {
-      await execFileAsync('python3', ['-m', 'py_compile', dest], { timeout: 5000 });
+      await execFileAsync('python3', ['-m', 'py_compile', dest], {
+        timeout: 5000,
+        env: buildSanitizedChildEnv(pyCheckRoot),
+      });
     } catch (err) {
       const stderr = (err as { stderr?: string; message?: string }).stderr || String(err);
-      const normalized = stderr.replace(path.join(tempDir, 'pycheck') + path.sep, '');
+      const normalized = stderr.replace(pyCheckRoot + path.sep, '');
       errors.push(`${relPath}: ${normalized.trim()}`);
       diagnostics.push(...parseCompilerDiagnostics(normalized));
     }
@@ -620,8 +647,59 @@ export async function buildDeliverablePackage(params: {
   packageId?: string;
   entryPath?: string;
 }): Promise<BuildPackageResult> {
-  const appName = (params.appName || 'HCE App').trim();
+  const validatedFilesMap = new Map<string, string>();
+  for (const [rawPath, content] of params.filesMap.entries()) {
+    const checked = validateWorkspaceRelativePath(rawPath);
+    if (!checked.ok) {
+      return {
+        ok: false,
+        errors: [`Invalid file path in build package: ${checked.error}`],
+        diagnostics: [],
+      };
+    }
+    validatedFilesMap.set(checked.path, content);
+  }
+
+  let safeEntryPath: string | undefined;
+  if (params.entryPath && params.entryPath.trim()) {
+    const checkedEntry = validateWorkspaceRelativePath(params.entryPath);
+    if (!checkedEntry.ok || /['"`$\\]/.test(checkedEntry.path)) {
+      return {
+        ok: false,
+        errors: [`Invalid entryPath parameter: ${!checkedEntry.ok ? checkedEntry.error : 'disallowed characters'}`],
+        diagnostics: [],
+      };
+    }
+    safeEntryPath = checkedEntry.path;
+  }
+
+  const validTargets: DeliverableTarget[] = [
+    'android-apk',
+    'windows-exe',
+    'desktop-python',
+    'macos-dmg',
+    'linux-appimage',
+    'source-zip',
+  ];
+  if (!validTargets.includes(params.target)) {
+    return {
+      ok: false,
+      errors: [`Unsupported build target: ${String(params.target)}`],
+      diagnostics: [],
+    };
+  }
+
+  const appName = sanitizeAppDisplayName(params.appName);
   const appSlug = sanitizeSlug(appName, 'hce-app');
+  const pkgValidation = validateAndNormalizePackageId(params.packageId, appSlug);
+  if (!pkgValidation.ok) {
+    return {
+      ok: false,
+      errors: [pkgValidation.error],
+      diagnostics: [],
+    };
+  }
+
   const buildId = crypto.randomBytes(10).toString('hex');
   const buildDir = path.join(BUILDS_ROOT, buildId);
   await fs.mkdir(buildDir, { recursive: true });
@@ -629,7 +707,7 @@ export async function buildDeliverablePackage(params: {
   const workTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'hce-compile-'));
   try {
     // 1. Validate Python files if present
-    const pyCheck = await validatePythonFiles(params.filesMap, workTmp);
+    const pyCheck = await validatePythonFiles(validatedFilesMap, workTmp);
     if (pyCheck.errors.length > 0) {
       return {
         ok: false,
@@ -641,7 +719,7 @@ export async function buildDeliverablePackage(params: {
 
     // 2. Validate JSON files
     const jsonErrors: string[] = [];
-    for (const [relPath, content] of params.filesMap.entries()) {
+    for (const [relPath, content] of validatedFilesMap.entries()) {
       if (relPath.toLowerCase().endsWith('.json')) {
         try {
           JSON.parse(content);
@@ -667,9 +745,9 @@ export async function buildDeliverablePackage(params: {
     let summary = '';
 
     if (params.target === 'android-apk') {
-      const packageId = sanitizePackageId(params.packageId, appSlug);
+      const packageId = pkgValidation.packageId;
       bundleMap = generateAndroidScaffoldIfMissing({
-        fileMap: params.filesMap,
+        fileMap: validatedFilesMap,
         appName,
         packageId,
       });
@@ -677,14 +755,19 @@ export async function buildDeliverablePackage(params: {
       const hasGradle = (await commandExistsOnHost('gradle')) && Boolean(process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT);
       if (hasGradle) {
         for (const [rel, content] of bundleMap.entries()) {
-          const dest = path.join(workTmp, rel);
+          const dest = resolveConfinedWorkspacePath(workTmp, rel);
           await fs.mkdir(path.dirname(dest), { recursive: true });
           await fs.writeFile(dest, content, 'utf8');
         }
         try {
+          const androidExtraEnv: Record<string, string> = {};
+          if (process.env.ANDROID_HOME) androidExtraEnv.ANDROID_HOME = process.env.ANDROID_HOME;
+          if (process.env.ANDROID_SDK_ROOT) androidExtraEnv.ANDROID_SDK_ROOT = process.env.ANDROID_SDK_ROOT;
+          if (process.env.JAVA_HOME) androidExtraEnv.JAVA_HOME = process.env.JAVA_HOME;
           await execFileAsync('gradle', ['assembleDebug', '--no-daemon'], {
             cwd: workTmp,
             timeout: 120000,
+            env: buildSanitizedChildEnv(workTmp, androidExtraEnv),
           });
           const apkCandidate = path.join(workTmp, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
           const apkBytes = await fs.readFile(apkCandidate);
@@ -732,15 +815,15 @@ export async function buildDeliverablePackage(params: {
       params.target === 'macos-dmg' ||
       params.target === 'linux-appimage'
     ) {
-      const pyCount = Array.from(params.filesMap.keys()).filter((k) => k.endsWith('.py')).length;
-      const webCount = Array.from(params.filesMap.keys()).filter((k) => /\.(html|tsx|jsx|ts|js)$/i.test(k)).length;
-      const isPythonProject = params.target === 'desktop-python' || (pyCount > 0 && pyCount >= webCount) || (pyCount > 0 && !params.filesMap.has('package.json'));
+      const pyCount = Array.from(validatedFilesMap.keys()).filter((k) => k.endsWith('.py')).length;
+      const webCount = Array.from(validatedFilesMap.keys()).filter((k) => /\.(html|tsx|jsx|ts|js)$/i.test(k)).length;
+      const isPythonProject = params.target === 'desktop-python' || (pyCount > 0 && pyCount >= webCount) || (pyCount > 0 && !validatedFilesMap.has('package.json'));
 
       const prepared = generateDesktopPackagingFiles({
-        fileMap: params.filesMap,
+        fileMap: validatedFilesMap,
         appName,
         appSlug,
-        entryPath: params.entryPath,
+        entryPath: safeEntryPath,
         isPythonProject,
       });
       bundleMap = prepared.bundleMap;
@@ -769,7 +852,7 @@ export async function buildDeliverablePackage(params: {
           'Extract the ZIP, run `npm install && npm run dist:win` on Windows (or `dist:mac` / `dist:linux`), or trigger `.github/workflows/build-desktop-installers.yml` on GitHub.';
       }
     } else {
-      bundleMap = new Map(params.filesMap);
+      bundleMap = new Map(validatedFilesMap);
       filename = `${appSlug}-source.zip`;
       summary = `Packaged ${bundleMap.size} workspace files into ${filename}.`;
       instructions = 'Download and extract the ZIP archive.';
@@ -777,7 +860,15 @@ export async function buildDeliverablePackage(params: {
 
     const zip = new JSZip();
     for (const [relPath, content] of bundleMap.entries()) {
-      zip.file(relPath, content);
+      const checkedEntry = validateWorkspaceRelativePath(relPath);
+      if (!checkedEntry.ok) {
+        return {
+          ok: false,
+          errors: [`Unsafe generated archive entry path: ${checkedEntry.error}`],
+          diagnostics: [],
+        };
+      }
+      zip.file(checkedEntry.path, content);
     }
     const zipBytes = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
     const outFile = path.join(buildDir, filename);

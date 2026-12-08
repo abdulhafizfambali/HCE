@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ExternalLink, KeyRound, Loader2, LogOut, UserCircle2, X } from 'lucide-react';
 import type { GitAccount } from '../types/ide';
+import { hceFetch } from '../utils/apiClient';
 
 interface GitAccountModalProps {
   isOpen: boolean;
@@ -22,6 +23,7 @@ export const GitAccountModal: React.FC<GitAccountModalProps> = ({
   const [oauthAvailable, setOauthAvailable] = useState(false);
   const [isOauthLoading, setIsOauthLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const popupRef = useRef<Window | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -36,14 +38,18 @@ export const GitAccountModal: React.FC<GitAccountModalProps> = ({
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
+      if (popupRef.current && ev.source !== popupRef.current) return;
       if (!ev.data || typeof ev.data !== 'object') return;
       const msg = ev.data as { type?: string; account?: GitAccount; error?: string };
       if (msg.type === 'HCE_GITHUB_AUTH' && msg.account) {
+        popupRef.current = null;
         setIsOauthLoading(false);
         setError(null);
         onSignIn(msg.account);
         onClose();
       } else if (msg.type === 'HCE_GITHUB_AUTH_ERROR') {
+        popupRef.current = null;
         setIsOauthLoading(false);
         setError(msg.error || 'GitHub OAuth failed.');
       }
@@ -67,7 +73,7 @@ export const GitAccountModal: React.FC<GitAccountModalProps> = ({
     setError(null);
     setIsOauthLoading(true);
     try {
-      const res = await fetch('/api/auth/github/url');
+      const res = await hceFetch('/api/auth/github/url');
       const data = (await res.json()) as { url?: string; error?: string };
       if (!res.ok || !data.url) {
         throw new Error(data.error || 'Unable to start GitHub OAuth sign-in.');
@@ -80,7 +86,9 @@ export const GitAccountModal: React.FC<GitAccountModalProps> = ({
       if (!popup) {
         throw new Error('Popup blocked. Please allow popups for this site or sign in with a GitHub token below.');
       }
+      popupRef.current = popup;
     } catch (err) {
+      popupRef.current = null;
       setIsOauthLoading(false);
       setError(err instanceof Error ? err.message : 'GitHub OAuth failed.');
     }
@@ -92,7 +100,7 @@ export const GitAccountModal: React.FC<GitAccountModalProps> = ({
     setError(null);
     setIsVerifying(true);
     try {
-      const res = await fetch('/api/git/auth/verify', {
+      const res = await hceFetch('/api/git/auth/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: token.trim() }),

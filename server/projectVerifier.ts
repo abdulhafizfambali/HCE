@@ -3,7 +3,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { runWorkspaceCommand } from './terminalRunner.ts';
+import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
+import { resolveConfinedWorkspacePath, runWorkspaceCommand } from './terminalRunner.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -136,17 +137,23 @@ export async function verifyVirtualWorkspaceProject(params: {
 
     for (const [relPath, content] of merged.entries()) {
       checkedFiles++;
-      const lower = relPath.toLowerCase();
+      const checkedPath = validateWorkspaceRelativePath(relPath);
+      if (!checkedPath.ok) {
+        errors.push(`Unsafe workspace file path "${relPath}": ${checkedPath.error}`);
+        continue;
+      }
+      const safeRelPath = checkedPath.path;
+      const lower = safeRelPath.toLowerCase();
 
       if (!content.trim() && !lower.endsWith('.gitkeep') && !lower.endsWith('__init__.py')) {
-        warnings.push(`${relPath}: file is empty`);
+        warnings.push(`${safeRelPath}: file is empty`);
       }
 
       if (lower.endsWith('.json')) {
         try {
           JSON.parse(content);
         } catch (err) {
-          errors.push(`${relPath}: Invalid JSON — ${err instanceof Error ? err.message : String(err)}`);
+          errors.push(`${safeRelPath}: Invalid JSON — ${err instanceof Error ? err.message : String(err)}`);
         }
       } else if (
         lower.endsWith('.ts') ||
@@ -164,27 +171,30 @@ export async function verifyVirtualWorkspaceProject(params: {
                 ? 'jsx'
                 : 'js';
           try {
-            await esbuildMod.transform(content, { loader, sourcefile: relPath });
+            await esbuildMod.transform(content, { loader, sourcefile: safeRelPath });
           } catch (err) {
-            errors.push(`${relPath}: Syntax error — ${err instanceof Error ? err.message : String(err)}`);
+            errors.push(`${safeRelPath}: Syntax error — ${err instanceof Error ? err.message : String(err)}`);
           }
         } else if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
-          const dest = path.join(tempDir, path.basename(relPath));
+          const dest = resolveConfinedWorkspacePath(tempDir, path.basename(safeRelPath));
           await fs.writeFile(dest, content, 'utf8');
           try {
-            await execFileAsync('node', ['--check', dest], { timeout: 5000 });
+            await execFileAsync('node', ['--check', dest], {
+              timeout: 5000,
+              env: buildSanitizedChildEnv(tempDir),
+            });
           } catch (err) {
             const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
-            errors.push(`${relPath}: Syntax error — ${msg.trim()}`);
+            errors.push(`${safeRelPath}: Syntax error — ${msg.trim()}`);
           }
         }
       } else if (lower.endsWith('.py')) {
-        const dest = path.join(tempDir, relPath);
+        const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
         await fs.mkdir(path.dirname(dest), { recursive: true });
         await fs.writeFile(dest, content, 'utf8');
         pyFiles.push(dest);
       } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-        const htmlDir = path.posix.dirname(relPath);
+        const htmlDir = path.posix.dirname(safeRelPath);
         const assetAttrRegex = /<(?:script\b[^>]*\bsrc|link\b[^>]*\bhref)=["']([^"']+)["']/gi;
         let assetMatch: RegExpExecArray | null;
         while ((assetMatch = assetAttrRegex.exec(content)) !== null) {
@@ -205,7 +215,7 @@ export async function verifyVirtualWorkspaceProject(params: {
             ? cleanRef.replace(/^\/+/, '')
             : path.posix.normalize(htmlDir === '.' ? cleanRef : path.posix.join(htmlDir, cleanRef));
           if (!merged.has(resolved)) {
-            errors.push(`${relPath}: Referenced local asset "${ref}" (resolved to "${resolved}") does not exist in workspace.`);
+            errors.push(`${safeRelPath}: Referenced local asset "${ref}" (resolved to "${resolved}") does not exist in workspace.`);
           }
         }
 
@@ -220,11 +230,11 @@ export async function verifyVirtualWorkspaceProject(params: {
             try {
               await esbuildMod.transform(code, {
                 loader: 'js',
-                sourcefile: `${relPath}#script-${scriptIdx}.js`,
+                sourcefile: `${safeRelPath}#script-${scriptIdx}.js`,
               });
             } catch (err) {
               errors.push(
-                `${relPath} (inline <script> #${scriptIdx}): Syntax error — ${
+                `${safeRelPath} (inline <script> #${scriptIdx}): Syntax error — ${
                   err instanceof Error ? err.message : String(err)
                 }`
               );
@@ -237,7 +247,10 @@ export async function verifyVirtualWorkspaceProject(params: {
     if (pyFiles.length > 0) {
       for (const pyPath of pyFiles.slice(0, 20)) {
         try {
-          await execFileAsync('python3', ['-m', 'py_compile', pyPath], { timeout: 5000 });
+          await execFileAsync('python3', ['-m', 'py_compile', pyPath], {
+            timeout: 5000,
+            env: buildSanitizedChildEnv(tempDir),
+          });
         } catch (err) {
           const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
           errors.push(`Python compile error: ${msg.trim()}`);

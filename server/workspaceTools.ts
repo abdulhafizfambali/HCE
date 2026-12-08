@@ -1,3 +1,5 @@
+import { validateWorkspaceRelativePath } from './security.ts';
+
 const IGNORED_TREE_SEGMENTS = new Set(['.git', 'build', 'node_modules', '.gradle', '__pycache__', '.venv', 'dist']);
 
 export interface DirectoryTreeEntry {
@@ -17,7 +19,14 @@ export function listDirectoryTree(
   targetPath = '',
   maxDepth = 6
 ): { entries: DirectoryTreeEntry[]; truncated: boolean } {
-  const cleanRoot = targetPath.replace(/^\/+|\/+$/g, '');
+  const validatedRoot = validateWorkspaceRelativePath(targetPath || '', {
+    allowEmpty: true,
+    allowDotDir: true,
+  });
+  if (!validatedRoot.ok) {
+    return { entries: [], truncated: false };
+  }
+  const cleanRoot = validatedRoot.path;
   const safeMaxDepth = Math.max(1, Math.min(12, Math.floor(maxDepth || 6)));
   const entries: DirectoryTreeEntry[] = [];
   const seenFolders = new Set<string>();
@@ -151,7 +160,11 @@ export function readFileLinesWindow(
   ok: false;
   error: string;
 } {
-  const clean = (targetPath || '').trim().replace(/^\/+/, '');
+  const checked = validateWorkspaceRelativePath(targetPath || '');
+  if (!checked.ok) {
+    return { ok: false, error: checked.error };
+  }
+  const clean = checked.path;
   const content = fileMap.get(clean);
   if (content === undefined) {
     return { ok: false, error: `File not found: ${clean || targetPath}` };

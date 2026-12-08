@@ -12,6 +12,7 @@ import {
   pushGitHubRepository,
   type ClonedWorkspaceResult,
 } from './gitWorkspace.ts';
+import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -129,14 +130,111 @@ const COMMAND_ALIASES: Record<string, { cmd: string; prependArgs?: string[] }> =
 
 export function resolveConfinedWorkspacePath(rootDir: string, relativePath: string): string {
   const normalizedBase = path.resolve(rootDir);
-  if (path.isAbsolute(relativePath)) {
+  if (/[\0\r\n]/.test(relativePath)) {
+    throw new Error('Path contains invalid control characters.');
+  }
+  const normalizedRel = relativePath.replace(/\\/g, '/');
+  if (path.isAbsolute(relativePath) || normalizedRel.startsWith('/') || /^[A-Za-z]:/.test(normalizedRel)) {
     throw new Error(`Absolute paths outside project root are not allowed: ${relativePath}`);
   }
-  const resolved = path.resolve(normalizedBase, relativePath);
+  const resolved = path.resolve(normalizedBase, normalizedRel);
   if (resolved !== normalizedBase && !resolved.startsWith(normalizedBase + path.sep)) {
     throw new Error(`Path escapes project root directory: ${relativePath}`);
   }
   return resolved;
+}
+
+async function assertRealPathWithinSandbox(realSandboxRoot: string, targetPath: string): Promise<void> {
+  let cursor = path.resolve(targetPath);
+  while (true) {
+    try {
+      const stat = await fs.lstat(cursor);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Symbolic links are blocked inside workspace sandbox: ${cursor}`);
+      }
+      const realCursor = await fs.realpath(cursor);
+      if (realCursor !== realSandboxRoot && !realCursor.startsWith(realSandboxRoot + path.sep)) {
+        throw new Error('Resolved path escapes sandbox boundary.');
+      }
+      return;
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'ENOENT') {
+        const parent = path.dirname(cursor);
+        if (parent === cursor) return;
+        if (cursor === realSandboxRoot) return;
+        cursor = parent;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+const READ_ONLY_COMMANDS = new Set([
+  'ls',
+  'cat',
+  'head',
+  'tail',
+  'grep',
+  'find',
+  'wc',
+  'pwd',
+  'tree',
+  'which',
+  'date',
+  'uname',
+  'whoami',
+  'printf',
+  'sort',
+  'uniq',
+  'clear',
+  'help',
+  'env',
+  'printenv',
+]);
+
+export function classifyCommandSensitivity(rawCommand: string): {
+  requiresApproval: boolean;
+  reason: string;
+} {
+  const segments = parseCommandSegments(rawCommand);
+  if (segments.length === 0) {
+    return { requiresApproval: false, reason: '' };
+  }
+
+  for (const seg of segments) {
+    if (seg.redirectOut) {
+      return {
+        requiresApproval: true,
+        reason: `Redirects output to workspace file "${seg.redirectOut.path}".`,
+      };
+    }
+
+    if (seg.cmd === 'git') {
+      const sub = (seg.args[0] ?? '').toLowerCase();
+      const readOnlyGitSubs = new Set(['', '--help', 'status', 'log', 'diff', 'remote']);
+      const isReadOnlyBranch =
+        sub === 'branch' &&
+        seg.args.slice(1).every((a) => a === '-a' || a === '-r' || a === '--list' || a === '-v' || a === '-vv');
+      if (!readOnlyGitSubs.has(sub) && !isReadOnlyBranch) {
+        return {
+          requiresApproval: true,
+          reason: `Git subcommand "git ${sub}" modifies repository or remote state.`,
+        };
+      }
+      continue;
+    }
+
+    if (!READ_ONLY_COMMANDS.has(seg.cmd)) {
+      return {
+        requiresApproval: true,
+        reason: `Command "${seg.cmd}" executes runtime scripts, modifies files, or installs packages.`,
+      };
+    }
+  }
+
+  return { requiresApproval: false, reason: 'Read-only inspection command.' };
 }
 
 export function tokenizeCommandArgs(segment: string): string[] {
@@ -277,29 +375,132 @@ export function parseCommandSegments(rawCommand: string): ParsedCommandSegment[]
   });
 }
 
-function validateArgsForSandbox(cmd: string, args: string[], sandboxRoot: string, cwdDir: string): void {
-  if (cmd === 'find' && args.some((a) => a === '-exec' || a === '-execdir' || a === '-ok')) {
-    throw new Error('find -exec is disabled for workspace safety.');
+const SAFE_PYTHON_MODULES = new Set(['unittest', 'py_compile', 'doctest', 'pytest', 'json.tool']);
+
+function validateGitArgsForSandbox(args: string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (
+      a === '-C' ||
+      a === '-c' ||
+      a.startsWith('--upload-pack') ||
+      a.startsWith('--exec') ||
+      a.startsWith('--git-dir') ||
+      a.startsWith('--work-tree') ||
+      a.startsWith('--config') ||
+      a.startsWith('--receive-pack')
+    ) {
+      throw new Error(`Restricted git flag "${a}" is disabled for workspace safety.`);
+    }
   }
-  if (cmd === 'git' && args.some((a) => a.startsWith('--upload-pack') || a.startsWith('--exec'))) {
-    throw new Error('Restricted git flag.');
+}
+
+export function validateArgsForSandbox(
+  cmd: string,
+  args: string[],
+  sandboxRoot: string,
+  cwdDir: string
+): void {
+  if (
+    cmd === 'find' &&
+    args.some((a) =>
+      ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls', '-fprint', '-fprint0', '-fprintf'].includes(a)
+    )
+  ) {
+    throw new Error('Destructive or command-executing find flags are disabled for workspace safety.');
+  }
+
+  if (cmd === 'git') {
+    validateGitArgsForSandbox(args);
+  }
+
+  if (cmd === 'python3' || cmd === 'python') {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (
+        arg === '-c' ||
+        arg === '--command' ||
+        arg === '-i' ||
+        arg === '--interactive' ||
+        arg === '-' ||
+        /^-[A-Za-z]*[ci]/.test(arg) ||
+        arg.startsWith('--command=')
+      ) {
+        throw new Error(
+          `Inline or interactive Python execution flag "${arg}" is blocked. Write code to a workspace .py file and run python3 <file.py> instead.`
+        );
+      }
+      if (arg === '-m' || arg.startsWith('-m')) {
+        const modName = arg === '-m' ? args[i + 1] ?? '' : arg.slice(2);
+        if (!SAFE_PYTHON_MODULES.has(modName)) {
+          throw new Error(
+            `Python module "-m ${modName}" is not in the sandbox allowlist (${Array.from(SAFE_PYTHON_MODULES).join(', ')}).`
+          );
+        }
+      }
+    }
+  }
+
+  if (cmd === 'node') {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (
+        arg === '-e' ||
+        arg === '--eval' ||
+        arg.startsWith('--eval=') ||
+        arg === '-p' ||
+        arg === '--print' ||
+        arg.startsWith('--print=') ||
+        arg === '-i' ||
+        arg === '--interactive' ||
+        arg === '-' ||
+        arg === '-r' ||
+        arg === '--require' ||
+        arg.startsWith('--require=') ||
+        arg === '--import' ||
+        arg.startsWith('--import=') ||
+        arg === '--loader' ||
+        arg.startsWith('--loader=') ||
+        arg === '--experimental-loader' ||
+        arg.startsWith('--experimental-loader=') ||
+        arg === '--input-type' ||
+        arg.startsWith('--input-type=') ||
+        /^-[A-Za-z]*[epri]/.test(arg)
+      ) {
+        throw new Error(
+          `Inline or module-preload Node.js flag "${arg}" is blocked. Write code to a workspace .js file and run node <file.js> instead.`
+        );
+      }
+    }
   }
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if ((cmd === 'python3' || cmd === 'python') && i > 0 && args[i - 1] === '-c') continue;
-    if (cmd === 'node' && i > 0 && (args[i - 1] === '-e' || args[i - 1] === '-p')) continue;
-    if (arg.startsWith('-')) continue;
-
-    if (path.isAbsolute(arg)) {
-      throw new Error(`Absolute path "${arg}" is outside the project root directory.`);
-    }
-    if (arg.includes('..')) {
-      const resolved = path.resolve(cwdDir, arg);
-      const base = path.resolve(sandboxRoot);
-      if (resolved !== base && !resolved.startsWith(base + path.sep)) {
-        throw new Error(`Path "${arg}" escapes the project root directory.`);
+    if (arg.startsWith('-')) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx !== -1) {
+        const flagValue = arg.slice(eqIdx + 1);
+        if (flagValue && (flagValue.includes('/') || flagValue.includes('\\') || flagValue.includes('..'))) {
+          validatePathTokenInSandbox(flagValue, sandboxRoot, cwdDir);
+        }
       }
+      continue;
+    }
+
+    validatePathTokenInSandbox(arg, sandboxRoot, cwdDir);
+  }
+}
+
+function validatePathTokenInSandbox(token: string, sandboxRoot: string, cwdDir: string): void {
+  const normalizedTok = token.replace(/\\/g, '/');
+  if (path.isAbsolute(token) || normalizedTok.startsWith('/') || /^[A-Za-z]:/.test(normalizedTok)) {
+    throw new Error(`Absolute path "${token}" is outside the project root directory.`);
+  }
+  if (normalizedTok.includes('..')) {
+    const resolved = path.resolve(cwdDir, normalizedTok);
+    const base = path.resolve(sandboxRoot);
+    if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+      throw new Error(`Path "${token}" escapes the project root directory.`);
     }
   }
 }
@@ -391,27 +592,44 @@ export async function runWorkspaceCommand(params: {
 
   await fs.rm(sandboxParent, { recursive: true, force: true }).catch(() => undefined);
   await fs.mkdir(sandboxRoot, { recursive: true });
+  const realSandboxRoot = await fs.realpath(sandboxRoot);
 
   const originalMap = new Map<string, string>();
   try {
     for (const f of params.files) {
       if (!f.path || f.content.length > 1_000_000) continue;
-      const cleanRel = f.path.replace(/^\/+/, '');
-      const full = resolveConfinedWorkspacePath(sandboxRoot, cleanRel);
+      const checkedPath = validateWorkspaceRelativePath(f.path);
+      if (!checkedPath.ok) {
+        throw new Error(checkedPath.error);
+      }
+      const full = resolveConfinedWorkspacePath(sandboxRoot, checkedPath.path);
+      await assertRealPathWithinSandbox(realSandboxRoot, full);
       await fs.mkdir(path.dirname(full), { recursive: true });
       await fs.writeFile(full, f.content, 'utf8');
-      originalMap.set(cleanRel, f.content);
+      originalMap.set(checkedPath.path, f.content);
     }
     for (const folder of params.folders) {
-      const cleanFolder = folder.replace(/^\/+|\/+$/g, '');
-      if (!cleanFolder) continue;
-      const full = resolveConfinedWorkspacePath(sandboxRoot, cleanFolder);
+      const checkedFolder = validateWorkspaceRelativePath(folder, { allowEmpty: true });
+      if (!checkedFolder.ok) {
+        throw new Error(checkedFolder.error);
+      }
+      if (!checkedFolder.path) continue;
+      const full = resolveConfinedWorkspacePath(sandboxRoot, checkedFolder.path);
+      await assertRealPathWithinSandbox(realSandboxRoot, full);
       await fs.mkdir(full, { recursive: true });
     }
 
-    let currentRelCwd = params.cwd.replace(/^\/+|\/+$/g, '');
+    const checkedCwd = validateWorkspaceRelativePath(params.cwd || '', {
+      allowEmpty: true,
+      allowDotDir: true,
+    });
+    if (!checkedCwd.ok) {
+      throw new Error(checkedCwd.error);
+    }
+    let currentRelCwd = checkedCwd.path;
     if (currentRelCwd) {
       const checkDir = resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd);
+      await assertRealPathWithinSandbox(realSandboxRoot, checkDir);
       await fs.mkdir(checkDir, { recursive: true });
     }
 
@@ -463,6 +681,7 @@ export async function runWorkspaceCommand(params: {
       if (seg.cmd === 'tree') {
         const targetRel = seg.args[0] ? (currentRelCwd ? `${currentRelCwd}/${seg.args[0]}` : seg.args[0]) : currentRelCwd;
         const targetAbs = targetRel ? resolveConfinedWorkspacePath(sandboxRoot, targetRel) : sandboxRoot;
+        await assertRealPathWithinSandbox(realSandboxRoot, targetAbs);
         const treeLines = await buildDirectoryTree(targetAbs);
         stdoutChunks.push([targetRel || '.', ...treeLines].join('\n'));
         continue;
@@ -475,6 +694,7 @@ export async function runWorkspaceCommand(params: {
             sandboxRoot,
             currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
           );
+          await assertRealPathWithinSandbox(realSandboxRoot, target);
           await fs.mkdir(path.dirname(target), { recursive: true });
           if (seg.redirectOut.append) {
             await fs.appendFile(target, `${outText}\n`, 'utf8');
@@ -497,6 +717,7 @@ export async function runWorkspaceCommand(params: {
           sandboxRoot,
           currentRelCwd ? `${currentRelCwd}/${target}` : target
         );
+        await assertRealPathWithinSandbox(realSandboxRoot, resolvedAbs);
         try {
           const stat = await fs.stat(resolvedAbs);
           if (!stat.isDirectory()) {
@@ -528,6 +749,7 @@ export async function runWorkspaceCommand(params: {
 
       // Full VS Code-style Git subcommands
       if (seg.cmd === 'git') {
+        validateGitArgsForSandbox(seg.args);
         const sub = seg.args[0] ?? '';
         const origMap = params.gitContext?.originalContents ?? {};
         const currentFilesNow = await snapshotSandboxFiles(sandboxRoot);
@@ -778,6 +1000,7 @@ export async function runWorkspaceCommand(params: {
               for (const [relPath, file] of Object.entries(cloned.files)) {
                 const nestedRel = `${cloned.workspaceName}/${relPath}`;
                 const dest = resolveConfinedWorkspacePath(sandboxRoot, nestedRel);
+                await assertRealPathWithinSandbox(realSandboxRoot, dest);
                 await fs.mkdir(path.dirname(dest), { recursive: true });
                 await fs.writeFile(dest, file.content, 'utf8');
               }
@@ -827,11 +1050,13 @@ export async function runWorkspaceCommand(params: {
             });
             for (const updated of pullRes.updatedFiles) {
               const dest = resolveConfinedWorkspacePath(sandboxRoot, updated.path);
+              await assertRealPathWithinSandbox(realSandboxRoot, dest);
               await fs.mkdir(path.dirname(dest), { recursive: true });
               await fs.writeFile(dest, updated.content, 'utf8');
             }
             for (const delPath of pullRes.deletedPaths) {
               const dest = resolveConfinedWorkspacePath(sandboxRoot, delPath);
+              await assertRealPathWithinSandbox(realSandboxRoot, dest);
               await fs.rm(dest, { force: true }).catch(() => undefined);
             }
             gitStatusUpdate = {
@@ -958,21 +1183,38 @@ export async function runWorkspaceCommand(params: {
       );
 
       try {
+        await assertRealPathWithinSandbox(realSandboxRoot, currentAbsCwd);
+        for (const arg of seg.args) {
+          if (!arg) continue;
+          const candidate =
+            arg.startsWith('--') && arg.includes('=')
+              ? arg.slice(arg.indexOf('=') + 1)
+              : arg.startsWith('-')
+                ? ''
+                : arg;
+          if (!candidate) continue;
+          const resolvedArg = resolveConfinedWorkspacePath(currentAbsCwd, candidate);
+          await assertRealPathWithinSandbox(realSandboxRoot, resolvedArg);
+        }
+        if (seg.redirectOut) {
+          const redirectAbs = resolveConfinedWorkspacePath(
+            sandboxRoot,
+            currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
+          );
+          await assertRealPathWithinSandbox(realSandboxRoot, redirectAbs);
+        }
         const { stdout, stderr } = await execFileAsync(seg.cmd, seg.args, {
           cwd: currentAbsCwd,
           timeout: cmdTimeout,
           maxBuffer: 1024 * 1024,
-          env: {
-            PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-            HOME: sandboxRoot,
-            LANG: 'C.UTF-8',
-          },
+          env: buildSanitizedChildEnv(sandboxRoot),
         });
         if (seg.redirectOut) {
           const target = resolveConfinedWorkspacePath(
             sandboxRoot,
             currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
           );
+          await assertRealPathWithinSandbox(realSandboxRoot, target);
           await fs.mkdir(path.dirname(target), { recursive: true });
           if (seg.redirectOut.append) {
             await fs.appendFile(target, stdout, 'utf8');

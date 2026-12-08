@@ -1,26 +1,94 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { RefreshCw, ArrowLeft, ArrowRight, ExternalLink, Smartphone, Monitor, Tablet, Globe } from 'lucide-react';
 import type { WorkspaceFile } from '../types/ide';
+
+export interface PreviewSessionInfo {
+  previewId: string;
+  previewToken: string;
+}
 
 interface IntegratedBrowserProps {
   files: WorkspaceFile[];
   activeFilePath: string | null;
+  previewSession?: PreviewSessionInfo | null;
 }
 
-export const IntegratedBrowser: React.FC<IntegratedBrowserProps> = ({ files, activeFilePath }) => {
+function buildIsolatedPreviewUrl(
+  filePath: string,
+  previewSession?: PreviewSessionInfo | null
+): string {
+  const clean = filePath.replace(/^\/+/, '').split('?')[0] || 'index.html';
+  const encoded = clean
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/') || 'index.html';
+  if (previewSession?.previewId && previewSession?.previewToken) {
+    return `/api/preview/s/${encodeURIComponent(previewSession.previewId)}/${encoded}?pt=${encodeURIComponent(previewSession.previewToken)}`;
+  }
+  return `/api/preview/${encoded}`;
+}
+
+function extractPreviewSubpath(currentUrl: string): string | null {
+  if (currentUrl.startsWith('/api/preview/s/')) {
+    const withoutQuery = currentUrl.split('?')[0];
+    const rest = withoutQuery.replace(/^\/api\/preview\/s\/[^/]+\/?/, '');
+    return decodeURIComponent(rest || 'index.html');
+  }
+  if (currentUrl.startsWith('/api/preview/')) {
+    const withoutQuery = currentUrl.split('?')[0];
+    const rest = withoutQuery.replace(/^\/api\/preview\/?/, '');
+    return decodeURIComponent(rest || 'index.html');
+  }
+  return null;
+}
+
+export const IntegratedBrowser: React.FC<IntegratedBrowserProps> = ({
+  files,
+  activeFilePath,
+  previewSession,
+}) => {
   const defaultHtmlFile = files.find((f) => f.path.endsWith('.html'))?.path || activeFilePath || 'index.html';
   const [url, setUrl] = useState<string>(
-    defaultHtmlFile.startsWith('http') ? defaultHtmlFile : `/api/preview/${defaultHtmlFile.replace(/^\/+/, '')}`
+    defaultHtmlFile.startsWith('http://') || defaultHtmlFile.startsWith('https://')
+      ? defaultHtmlFile
+      : buildIsolatedPreviewUrl(defaultHtmlFile, previewSession)
   );
   const [inputUrl, setInputUrl] = useState<string>(url);
   const [deviceMode, setDeviceMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [key, setKey] = useState<number>(0);
 
+  useEffect(() => {
+    if (!previewSession?.previewId || !previewSession?.previewToken) return;
+    setUrl((prevUrl) => {
+      const sub = extractPreviewSubpath(prevUrl);
+      if (sub === null) return prevUrl;
+      const nextUrl = buildIsolatedPreviewUrl(sub, previewSession);
+      if (nextUrl === prevUrl) return prevUrl;
+      setInputUrl(nextUrl);
+      setKey((prev) => prev + 1);
+      return nextUrl;
+    });
+  }, [previewSession]);
+
   const handleNavigate = (e: React.FormEvent) => {
     e.preventDefault();
     let target = inputUrl.trim();
-    if (!target.startsWith('http') && !target.startsWith('/api/preview')) {
-      target = `/api/preview/${target.replace(/^\/+/, '')}`;
+    if (!target) return;
+    if (/^(?:javascript|data|vbscript|file):/i.test(target)) {
+      return;
+    }
+    if (target.startsWith('http://') || target.startsWith('https://')) {
+      setUrl(target);
+      setInputUrl(target);
+      setKey((prev) => prev + 1);
+      return;
+    }
+    if (!target.startsWith('/api/preview')) {
+      target = buildIsolatedPreviewUrl(target, previewSession);
+    } else if (previewSession && !target.startsWith('/api/preview/s/')) {
+      const sub = extractPreviewSubpath(target) || 'index.html';
+      target = buildIsolatedPreviewUrl(sub, previewSession);
     }
     setUrl(target);
     setInputUrl(target);
@@ -32,7 +100,7 @@ export const IntegratedBrowser: React.FC<IntegratedBrowserProps> = ({ files, act
   };
 
   const handleQuickSelect = (path: string) => {
-    const previewUrl = `/api/preview/${path.replace(/^\/+/, '')}`;
+    const previewUrl = buildIsolatedPreviewUrl(path, previewSession);
     setUrl(previewUrl);
     setInputUrl(previewUrl);
     setKey((prev) => prev + 1);

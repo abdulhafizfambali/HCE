@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { detectLanguageFromPath } from '../src/utils/languageRegistry.ts';
 import type { WorkspaceFile } from '../src/types/ide.ts';
+import { buildSanitizedChildEnv } from './security.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -240,7 +241,7 @@ async function createGitCredentialArgsAndEnv(
   if (!cleanToken) {
     return {
       gitPrefixArgs: [],
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: buildSanitizedChildEnv(tempRoot),
     };
   }
   if (/[\r\n]/.test(cleanToken)) {
@@ -254,11 +255,7 @@ async function createGitCredentialArgsAndEnv(
   );
   return {
     gitPrefixArgs: ['-c', `credential.helper=${helperPath}`],
-    env: {
-      ...process.env,
-      GIT_TERMINAL_PROMPT: '0',
-      HCE_GIT_TOKEN: cleanToken,
-    },
+    env: buildSanitizedChildEnv(tempRoot, { HCE_GIT_TOKEN: cleanToken }),
   };
 }
 

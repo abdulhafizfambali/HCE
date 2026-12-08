@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,13 +18,14 @@ const CHROME_CANDIDATES = [
 
 export interface SnapshotSession {
   id: string;
+  token: string;
   files: Map<string, string>;
   createdAt: number;
 }
 
 const activeSnapshots = new Map<string, SnapshotSession>();
 
-export function registerSnapshotSession(filesMap: Map<string, string>): string {
+export function registerSnapshotSession(filesMap: Map<string, string>): { id: string; token: string } {
   // Prune snapshots older than 10 minutes
   const cutoff = Date.now() - 10 * 60 * 1000;
   for (const [key, sess] of activeSnapshots.entries()) {
@@ -31,19 +33,32 @@ export function registerSnapshotSession(filesMap: Map<string, string>): string {
       activeSnapshots.delete(key);
     }
   }
-  const id = crypto.randomBytes(8).toString('hex');
+  const id = crypto.randomBytes(12).toString('hex');
+  const token = crypto.randomBytes(16).toString('hex');
   activeSnapshots.set(id, {
     id,
+    token,
     files: new Map(filesMap),
     createdAt: Date.now(),
   });
-  return id;
+  return { id, token };
+}
+
+export function verifySnapshotToken(snapId: string, candidateToken: string | undefined | null): boolean {
+  const sess = activeSnapshots.get(snapId);
+  if (!sess || typeof candidateToken !== 'string' || !candidateToken) return false;
+  const a = Buffer.from(sess.token, 'utf8');
+  const b = Buffer.from(candidateToken.trim(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 export function getSnapshotFile(snapId: string, relPath: string): string | undefined {
   const sess = activeSnapshots.get(snapId);
   if (!sess) return undefined;
-  const clean = relPath.replace(/^\/+/, '');
+  const checked = validateWorkspaceRelativePath(relPath, { allowEmpty: true, allowDotDir: true });
+  if (!checked.ok) return undefined;
+  const clean = checked.path || 'index.html';
   return (
     sess.files.get(clean) ??
     sess.files.get(`public/${clean}`) ??
@@ -168,9 +183,22 @@ export async function captureUiScreenshot(params: {
     };
   }
 
-  const snapId = registerSnapshotSession(params.filesMap);
+  const checkedEntry = validateWorkspaceRelativePath(resolvedEntry);
+  if (!checkedEntry.ok) {
+    return {
+      captured: false,
+      entryPath: resolvedEntry,
+      width,
+      height,
+      layoutAudit,
+      error: checkedEntry.error,
+    };
+  }
+
+  const { id: snapId, token: snapToken } = registerSnapshotSession(params.filesMap);
   const outPng = path.join(os.tmpdir(), `hce-snap-${snapId}.png`);
-  const targetUrl = `http://127.0.0.1:${params.serverPort}/api/preview-snap/${snapId}/${resolvedEntry}`;
+  const encodedEntry = checkedEntry.path.split('/').map(encodeURIComponent).join('/');
+  const targetUrl = `http://127.0.0.1:${params.serverPort}/api/preview-snap/${snapId}/${encodedEntry}?st=${encodeURIComponent(snapToken)}`;
 
   try {
     await execFileAsync(
@@ -184,7 +212,10 @@ export async function captureUiScreenshot(params: {
         `--screenshot=${outPng}`,
         targetUrl,
       ],
-      { timeout: 15000 }
+      {
+        timeout: 15000,
+        env: buildSanitizedChildEnv(os.tmpdir()),
+      }
     );
     const pngBuffer = await fs.readFile(outPng);
     return {

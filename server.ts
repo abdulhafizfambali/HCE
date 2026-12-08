@@ -1,13 +1,14 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI, Type } from '@google/genai';
-import type { Content, FunctionDeclaration, Part } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
+import type { Content, Part } from '@google/genai';
 import {
   DEFAULT_GEMINI_MODEL_LABEL,
   generateWithModelFallback,
@@ -20,7 +21,13 @@ import {
   pushGitHubRepository,
   verifyGitHubToken,
 } from './server/gitWorkspace.ts';
-import { resolveConfinedWorkspacePath, runWorkspaceCommand } from './server/terminalRunner.ts';
+import {
+  classifyCommandSensitivity,
+  parseCommandSegments,
+  resolveConfinedWorkspacePath,
+  runWorkspaceCommand,
+  validateArgsForSandbox,
+} from './server/terminalRunner.ts';
 import { checkShariahCompliance, SHARIAH_POLICY_INSTRUCTION } from './server/agentSafety.ts';
 import {
   assessProjectCompleteness,
@@ -46,7 +53,7 @@ import {
   readFileLinesWindow,
   searchCodebaseRegex,
 } from './server/workspaceTools.ts';
-import { captureUiScreenshot, getSnapshotFile } from './server/uiSnapshot.ts';
+import { captureUiScreenshot, getSnapshotFile, verifySnapshotToken } from './server/uiSnapshot.ts';
 import {
   buildDeliverablePackage,
   buildHcePythonDesktopInstallerKit,
@@ -57,6 +64,21 @@ import {
 import { applyStagedChangesToVirtualMap } from './server/projectVerifier.ts';
 import { AGENT_ENGINEERING_TRAINING } from './server/agentTrainingKnowledge.ts';
 import { compactAgentConversationContents } from './server/contextCompactor.ts';
+import { ACTIVE_HCE_TOOL_DECLARATIONS } from './server/toolRegistry.ts';
+import {
+  createRateLimiter,
+  enforceSameOriginMutation,
+  extractBearerToken,
+  isAccessCodeRequired,
+  issueScopedToken,
+  issueSessionToken,
+  requireApiSession,
+  validateWorkspaceRelativePath,
+  verifyOptionalAccessCode,
+  verifyScopedToken,
+  verifySessionToken,
+  type AuthenticatedRequest,
+} from './server/security.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -158,653 +180,7 @@ function createGeminiClient(): GoogleGenAI | null {
   });
 }
 
-const listTreeTool: FunctionDeclaration = {
-  name: 'list_workspace_tree',
-  description:
-    'List every folder and file in the current project workspace along with language and line count.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      directoryPrefix: {
-        type: Type.STRING,
-        description: 'Optional subfolder prefix to filter results, e.g. "src/". Leave empty for entire project.',
-      },
-    },
-  },
-};
 
-const readFileTool: FunctionDeclaration = {
-  name: 'read_file',
-  description:
-    'Read the contents of any file in the project workspace. Optionally specify 1-based startLine and endLine for large files.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: {
-        type: Type.STRING,
-        description: 'Exact workspace-relative path, e.g. "src/utils/math.ts".',
-      },
-      startLine: {
-        type: Type.INTEGER,
-        description: 'Optional 1-based start line.',
-      },
-      endLine: {
-        type: Type.INTEGER,
-        description: 'Optional 1-based end line.',
-      },
-    },
-    required: ['path'],
-  },
-};
-
-const searchWorkspaceTool: FunctionDeclaration = {
-  name: 'search_workspace',
-  description: 'Search for a text substring or regex pattern across all project files.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      query: {
-        type: Type.STRING,
-        description: 'Search text or pattern.',
-      },
-      caseSensitive: {
-        type: Type.BOOLEAN,
-        description: 'Whether search should be case-sensitive.',
-      },
-    },
-    required: ['query'],
-  },
-};
-
-const proposeEditFileTool: FunctionDeclaration = {
-  name: 'propose_edit_file',
-  description:
-    'Propose modifying an existing file in the project. The user must explicitly approve the diff before it is applied. Always read_file first so newContent preserves the full updated file accurately.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: {
-        type: Type.STRING,
-        description: 'Exact path of the existing file to modify.',
-      },
-      newContent: {
-        type: Type.STRING,
-        description: 'Complete updated content of the file.',
-      },
-      rationale: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence explanation of why this change is proposed.',
-      },
-    },
-    required: ['path', 'newContent', 'rationale'],
-  },
-};
-
-const proposeCreateFileTool: FunctionDeclaration = {
-  name: 'propose_create_file',
-  description:
-    'Propose creating a new file in the project workspace. The user must approve the proposal before creation.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: {
-        type: Type.STRING,
-        description: 'Workspace-relative path for the new file (use subfolders like "src/...", "server/...", "styles/..." when building structured projects).',
-      },
-      content: {
-        type: Type.STRING,
-        description: 'Complete, enriched implementation content for the new file.',
-      },
-      rationale: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence explanation of why this file is needed.',
-      },
-    },
-    required: ['path', 'content', 'rationale'],
-  },
-};
-
-const proposeCreateFolderTool: FunctionDeclaration = {
-  name: 'propose_create_folder',
-  description:
-    'Create/initialize a workspace root folder (when no workspace folder is open yet) or create a project subfolder (e.g. "src/components", "server/routes"). Use this at the start of new project builds unless the user requested no folders.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      folderPath: {
-        type: Type.STRING,
-        description:
-          'Folder name or workspace-relative path (e.g. "school-social-chat" when isWorkspaceRoot is true, or "src/components" for a subfolder).',
-      },
-      isWorkspaceRoot: {
-        type: Type.BOOLEAN,
-        description:
-          'Set true when initializing the top-level project workspace folder for a brand-new project (especially when Workspace Name is empty).',
-      },
-      rationale: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence explanation of this folder in the project architecture.',
-      },
-    },
-    required: ['folderPath', 'rationale'],
-  },
-};
-
-const setImplementationPlanTool: FunctionDeclaration = {
-  name: 'set_implementation_plan',
-  description:
-    'Draft the initial architectural & step-by-step implementation plan (Pass 1/5) AFTER reading the user prompt and inspecting existing files. Immediately follow with at least 4 sequential review_implementation_plan passes checking the plan against every requirement in the user prompt.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      architectureSummary: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence summary of the overall system design and architecture.',
-      },
-      plannedFiles: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description: 'List of files and folders that will be created or updated.',
-      },
-      plannedTasks: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description: 'Ordered list of atomic implementation tasks to refine and tackle in 5-loop cycles.',
-      },
-      verificationStrategy: {
-        type: Type.STRING,
-        description: 'Command or checks planned to verify the finished project works cleanly.',
-      },
-    },
-    required: ['architectureSummary', 'plannedFiles'],
-  },
-};
-
-const reviewImplementationPlanTool: FunctionDeclaration = {
-  name: 'review_implementation_plan',
-  description:
-    'Review and refine the implementation plan against every requirement in the user prompt. MUST be run in a sequential loop at least 5 times (combined with set_implementation_plan) before creating or editing any files.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      iteration: {
-        type: Type.INTEGER,
-        description: '1-based review loop pass number (continue until at least 5 passes complete).',
-      },
-      prompt_coverage_audit: {
-        type: Type.STRING,
-        description:
-          'Critique comparing the current plan against every explicit and implicit requirement in the user prompt.',
-      },
-      gaps_found: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description:
-          'List of gaps, missing files, edge cases, API/auth concerns, or missing tests spotted in this review pass (empty array when zero gaps remain).',
-      },
-      refined_plan_items: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description:
-          'Updated ordered list of small, concrete work items to execute one by one after planning is approved.',
-      },
-      satisfied: {
-        type: Type.BOOLEAN,
-        description:
-          'True ONLY when at least 5 review passes are complete, gaps_found is empty, and the plan fully satisfies the user prompt.',
-      },
-    },
-    required: ['iteration', 'prompt_coverage_audit', 'gaps_found', 'refined_plan_items', 'satisfied'],
-  },
-};
-
-const iteratePlanItemTool: FunctionDeclaration = {
-  name: 'iterate_plan_item',
-  description:
-    'Log and advance one pass (Loop 1..5) while tackling an individual planned item until completely convinced it is verified and resolved.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      item_id: {
-        type: Type.STRING,
-        description: 'ID of the planned item (e.g. "item-1").',
-      },
-      item_label: {
-        type: Type.STRING,
-        description: 'Short label of the planned item currently being worked on.',
-      },
-      attempt_number: {
-        type: Type.INTEGER,
-        description: 'Loop pass number from 1 to 5 for this item.',
-      },
-      action_summary: {
-        type: Type.STRING,
-        description: 'Concise summary of code written, inspected, refined, or tested in this pass.',
-      },
-      verification_evidence: {
-        type: Type.STRING,
-        description:
-          'Concrete verification result (e.g. read_file_lines check, verify_workspace_project passed, unit tests passed) supporting resolution.',
-      },
-      issues_remaining: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description: 'Remaining bugs, missing edge cases, or unverified parts for this item (empty when none remain).',
-      },
-      resolved: {
-        type: Type.BOOLEAN,
-        description:
-          'True ONLY after independent verification/refinement passes confirm zero remaining issues for this item.',
-      },
-    },
-    required: ['item_label', 'attempt_number', 'action_summary', 'issues_remaining', 'resolved'],
-  },
-};
-
-const proposeDeleteFileTool: FunctionDeclaration = {
-  name: 'propose_delete_file',
-  description:
-    'Propose deleting a file from the project workspace. Requires explicit user approval.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: {
-        type: Type.STRING,
-        description: 'Workspace-relative path of the file to delete.',
-      },
-      rationale: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence explanation of why this file should be deleted.',
-      },
-    },
-    required: ['path', 'rationale'],
-  },
-};
-
-const proposeDeleteBulkTool: FunctionDeclaration = {
-  name: 'propose_delete_bulk',
-  description:
-    'Propose deleting either an entire folder (and all files/subfolders inside it) OR all files and folders in the current workspace. Requires explicit user permission before anything is deleted.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      scope: {
-        type: Type.STRING,
-        description: 'Must be "all" (delete every file and folder in the workspace) or "folder" (delete one folder and all its contents).',
-      },
-      folderPath: {
-        type: Type.STRING,
-        description: 'Required when scope is "folder": workspace-relative folder path to delete, e.g. "public" or "Git/mingw64".',
-      },
-      rationale: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence explanation of why this bulk deletion is proposed.',
-      },
-    },
-    required: ['scope', 'rationale'],
-  },
-};
-
-const proposeRunCommandTool: FunctionDeclaration = {
-  name: 'propose_run_command',
-  description:
-    'Propose running a terminal command in the project root directory (e.g., running python3, node, tests, linters, or git commands). The user must explicitly approve execution before it runs.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      command: {
-        type: Type.STRING,
-        description: 'Command line to run inside the workspace terminal, e.g. "python3 app.py" or "node scripts/benchmark.js".',
-      },
-      cwd: {
-        type: Type.STRING,
-        description: 'Optional relative directory inside project root. Leave empty for project root.',
-      },
-      rationale: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence explanation of why running this command helps.',
-      },
-    },
-    required: ['command', 'rationale'],
-  },
-};
-
-const verifyWorkspaceTool: FunctionDeclaration = {
-  name: 'verify_workspace_project',
-  description:
-    'Automatically verify all existing and newly proposed project files (syntax check for TS/JS/JSX/TSX/JSON/Python) and optionally run a sandboxed verification command (e.g., unit tests, node script, python3 script) BEFORE finishing. Always call this after creating/editing project files to confirm the project works with zero errors.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      verifyCommand: {
-        type: Type.STRING,
-        description:
-          'Optional command to test the staged project in the sandbox (e.g. "node index.js", "node --test", "python3 main.py").',
-      },
-    },
-  },
-};
-
-const listDirectoryTreeTool: FunctionDeclaration = {
-  name: 'list_directory_tree',
-  description:
-    'Recursively retrieve all files and folders in the workspace (automatically ignoring .git, build, node_modules, and .gradle).',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: { type: Type.STRING, description: 'Optional subfolder path (default root "").' },
-      max_depth: { type: Type.INTEGER, description: 'Max recursion depth (default 6).' },
-    },
-  },
-};
-
-const searchCodebaseTool: FunctionDeclaration = {
-  name: 'search_codebase',
-  description:
-    'Run a regex grep across the codebase, returning matching file paths and exact 1-based line numbers.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      regex_pattern: { type: Type.STRING, description: 'Regular expression pattern to match.' },
-      file_extension_filter: {
-        type: Type.STRING,
-        description: 'Optional comma-separated extensions, e.g. "ts,tsx" or "kt,kts" or "py".',
-      },
-    },
-    required: ['regex_pattern'],
-  },
-};
-
-const readFileLinesTool: FunctionDeclaration = {
-  name: 'read_file_lines',
-  description:
-    'Read a precise 1-based line window of a file without token bloat.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: { type: Type.STRING, description: 'Workspace-relative file path.' },
-      start_line: { type: Type.INTEGER, description: '1-based start line.' },
-      end_line: { type: Type.INTEGER, description: '1-based end line.' },
-    },
-    required: ['path'],
-  },
-};
-
-const writeFileContentTool: FunctionDeclaration = {
-  name: 'write_file_content',
-  description:
-    'Create a new file or completely replace an existing file in the workspace (staged for user approval while immediately visible in virtual sandbox verification).',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: { type: Type.STRING, description: 'Workspace-relative file path.' },
-      content: { type: Type.STRING, description: 'Complete file content (never leave TODO stubs).' },
-      rationale: { type: Type.STRING, description: 'Concise 1-sentence reason for creating/writing this file.' },
-    },
-    required: ['path', 'content'],
-  },
-};
-
-const patchFileContentTool: FunctionDeclaration = {
-  name: 'patch_file_content',
-  description:
-    'Perform a surgical diff-based patch on a single contiguous block of code in an existing file.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: { type: Type.STRING, description: 'Exact workspace-relative path.' },
-      target_block: { type: Type.STRING, description: 'Exact existing contiguous code block to replace.' },
-      replacement_block: { type: Type.STRING, description: 'New replacement block.' },
-      rationale: { type: Type.STRING, description: 'Concise 1-sentence reason for this patch.' },
-    },
-    required: ['path', 'target_block', 'replacement_block'],
-  },
-};
-
-const deleteFileOrFolderTool: FunctionDeclaration = {
-  name: 'delete_file_or_folder',
-  description:
-    'Propose deleting a file or folder tree (requires explicit user confirmation card).',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: { type: Type.STRING, description: 'Workspace-relative file or folder path to delete.' },
-      rationale: { type: Type.STRING, description: 'Concise 1-sentence explanation.' },
-    },
-    required: ['path'],
-  },
-};
-
-const renameFileOrFolderTool: FunctionDeclaration = {
-  name: 'rename_file_or_folder',
-  description:
-    'Propose renaming or moving a file or folder in place (requires explicit user approval card).',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      path: { type: Type.STRING, description: 'Current workspace-relative file or folder path.' },
-      new_name: { type: Type.STRING, description: 'New workspace-relative path or filename.' },
-      rationale: { type: Type.STRING, description: 'Concise 1-sentence explanation.' },
-    },
-    required: ['path', 'new_name'],
-  },
-};
-
-const runShellCommandTool: FunctionDeclaration = {
-  name: 'run_shell_command',
-  description:
-    'Execute a sandboxed shell command (e.g. gradle assembleDebug, gradle testDebugUnitTest, npm run build, pytest, python3, tsc, node --test) inside the virtual project container and capture stdout, stderr, and exit code.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      command: { type: Type.STRING, description: 'Command string to run in the sandbox.' },
-      working_directory: { type: Type.STRING, description: 'Optional relative subfolder (default root "").' },
-      timeout_ms: { type: Type.INTEGER, description: 'Execution timeout in milliseconds (default 25000).' },
-    },
-    required: ['command'],
-  },
-};
-
-const getCompilerDiagnosticsTool: FunctionDeclaration = {
-  name: 'get_compiler_diagnostics',
-  description:
-    'Parse recent Gradle/Kotlin, TypeScript, esbuild, or Python build/test logs into structured error diagnostics (file_path, line_number, error_code, error_message).',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {},
-  },
-};
-
-const captureUiScreenshotTool: FunctionDeclaration = {
-  name: 'capture_ui_screenshot',
-  description:
-    'Render the staged web/UI entry page in headless Chromium, capture a screenshot PNG into multimodal context, and audit accessibility & layout invariants.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      entry_path: { type: Type.STRING, description: 'Optional HTML entry path (defaults to index.html).' },
-      viewport_width: { type: Type.INTEGER, description: 'Viewport width in pixels (default 1280).' },
-      viewport_height: { type: Type.INTEGER, description: 'Viewport height in pixels (default 800).' },
-    },
-  },
-};
-
-const runAutomatedTestsTool: FunctionDeclaration = {
-  name: 'run_automated_tests',
-  description:
-    'Run project unit tests in the sandbox (e.g. node --test, pytest, gradle :app:testDebugUnitTest) and return pass/fail metrics and diagnostics.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      test_command: {
-        type: Type.STRING,
-        description: 'Optional test command (auto-detects node --test or pytest if omitted).',
-      },
-    },
-  },
-};
-
-const searchPackageRegistryTool: FunctionDeclaration = {
-  name: 'search_package_registry',
-  description:
-    'Query npm, PyPI, or Maven Central for official, compatible library names and latest stable version numbers.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      ecosystem: { type: Type.STRING, description: 'One of "npm", "pypi", or "maven".' },
-      query: { type: Type.STRING, description: 'Package or library name to look up.' },
-    },
-    required: ['ecosystem', 'query'],
-  },
-};
-
-const updateExecutionChecklistTool: FunctionDeclaration = {
-  name: 'update_execution_checklist',
-  description:
-    'Update the live 4-to-6 step progress checklist shown to the user during execution.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      items: {
-        type: Type.ARRAY,
-        description: 'Checklist steps with id, label, and status ("pending" | "in_progress" | "completed" | "failed").',
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            id: { type: Type.STRING },
-            label: { type: Type.STRING },
-            status: { type: Type.STRING },
-          },
-          required: ['label', 'status'],
-        },
-      },
-    },
-    required: ['items'],
-  },
-};
-
-const replanTaskTool: FunctionDeclaration = {
-  name: 'replan_task',
-  description:
-    'Decompose a problem into smaller divide-and-conquer sub-problems or revise your plan after diagnosing a build/test failure. Always call this when hitting an obstacle or replanning next steps.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      goal: { type: Type.STRING, description: 'High-level goal being solved.' },
-      root_cause: {
-        type: Type.STRING,
-        description: 'Root cause identified from reading files or compiler/test diagnostics (if fixing an issue).',
-      },
-      divide_and_conquer_parts: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description: 'List of small, atomic, independently verifiable sub-parts.',
-      },
-      next_part_to_execute: {
-        type: Type.STRING,
-        description: 'The single small sub-part you will tackle immediately next.',
-      },
-      updated_checklist: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            id: { type: Type.STRING },
-            label: { type: Type.STRING },
-            status: { type: Type.STRING },
-          },
-          required: ['label', 'status'],
-        },
-        description: 'Optional revised execution checklist items matching the new plan.',
-      },
-    },
-    required: ['goal', 'divide_and_conquer_parts', 'next_part_to_execute'],
-  },
-};
-
-const proposeFirebaseSetupTool: FunctionDeclaration = {
-  name: 'propose_firebase_setup',
-  description:
-    'Stage a permission-gated Firebase Project Creation & Connection proposal that presents the exact Firestore Security Rules for explicit user agreement BEFORE writing Firebase config, blueprint, rules, or SDK initialization files.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      project_id: {
-        type: Type.STRING,
-        description: 'Lowercase Firebase project ID (letters, digits, hyphens, e.g. "my-app-prod").',
-      },
-      project_name: {
-        type: Type.STRING,
-        description: 'Human-readable Firebase project display name.',
-      },
-      platform: {
-        type: Type.STRING,
-        description: 'One of "web", "android", "python", or "fullstack".',
-      },
-      database_id: {
-        type: Type.STRING,
-        description: 'Optional Firestore database ID (defaults to "(default)").',
-      },
-      firestore_rules: {
-        type: Type.STRING,
-        description: 'Complete hardened Firestore Security Rules (`rules_version = \'2\'; ...`) for the user to review and agree to.',
-      },
-      blueprint_json: {
-        type: Type.STRING,
-        description: 'Optional `firebase-blueprint.json` schema JSON string.',
-      },
-      firebase_json: {
-        type: Type.STRING,
-        description: 'Optional `firebase.json` string configuring firestore rules.',
-      },
-      sdk_init_path: {
-        type: Type.STRING,
-        description: 'Workspace-relative file path for Firebase SDK initialization (e.g. "src/firebase.ts").',
-      },
-      sdk_init_content: {
-        type: Type.STRING,
-        description: 'Complete Firebase SDK initialization module.',
-      },
-      config_file_path: {
-        type: Type.STRING,
-        description: 'Config file path such as "firebase-applet-config.json" or ".env.example".',
-      },
-      config_file_content: {
-        type: Type.STRING,
-        description: 'Config file content.',
-      },
-      cli_commands: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description: 'Recommended Firebase CLI commands (e.g. "npx firebase-tools projects:create <id>", "npx firebase-tools deploy --only firestore:rules").',
-      },
-      rationale: {
-        type: Type.STRING,
-        description: 'Concise 1-sentence explanation of why this Firebase setup and security rule set is proposed.',
-      },
-    },
-    required: ['project_id', 'project_name', 'platform', 'firestore_rules', 'rationale'],
-  },
-};
-
-const buildDeliverablePackageTool: FunctionDeclaration = {
-  name: 'build_deliverable_package',
-  description:
-    'Compile/validate the project and package a downloadable deliverable artifact (.apk binary or Gradle Android Studio/GitHub Actions APK Kit, Python PyInstaller+InnoSetup Windows Desktop Installer Kit, Electron NSIS .exe/.dmg/.AppImage kit, or source .zip) with direct download URL and install instructions.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      target: {
-        type: Type.STRING,
-        description: 'One of "android-apk", "windows-exe", "desktop-python", "macos-dmg", "linux-appimage", "source-zip".',
-      },
-      app_name: { type: Type.STRING, description: 'Display name of the application.' },
-      package_id: { type: Type.STRING, description: 'Optional Android package ID (e.g. "com.example.myapp").' },
-      entry_path: { type: Type.STRING, description: 'Optional main entry file (e.g. "main.py" or "index.html").' },
-    },
-    required: ['target'],
-  },
-};
 
 const HCE_APP_KNOWLEDGE = `
 Hafiz Code Editor (HCE) Complete Product Knowledge (use this to answer any user question about HCE accurately):
@@ -857,6 +233,40 @@ function getAppOrigin(req: express.Request): string {
   return `${proto.split(',')[0].trim()}://${host.split(',')[0].trim()}`;
 }
 
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getPreviewMimeType(cleanPath: string): string {
+  const lower = cleanPath.toLowerCase();
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html; charset=utf-8';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'application/javascript; charset=utf-8';
+  if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
+  if (lower.endsWith('.svg')) return 'image/svg+xml; charset=utf-8';
+  if (lower.endsWith('.png')) return 'image/png';
+  return 'text/plain; charset=utf-8';
+}
+
+function isAllowedAutomatedTestCommand(cmd: string): boolean {
+  const segments = parseCommandSegments(cmd);
+  if (segments.length !== 1) return false;
+  const seg = segments[0];
+  if (seg.redirectOut) return false;
+  if (seg.cmd === 'node' && seg.args.includes('--test')) return true;
+  if ((seg.cmd === 'python3' || seg.cmd === 'python') && seg.args[0] === '-m' && (seg.args[1] === 'unittest' || seg.args[1] === 'pytest')) return true;
+  if (seg.cmd === 'pytest') return true;
+  if (seg.cmd === 'npm' && (seg.args[0] === 'test' || (seg.args[0] === 'run' && seg.args[1] === 'test'))) return true;
+  if (seg.cmd === 'npx' && seg.args[0] === 'vitest' && seg.args[1] === 'run') return true;
+  if (seg.cmd === 'gradle' && seg.args.some((a) => a === 'test' || a.includes('testDebugUnitTest'))) return true;
+  return false;
+}
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const portArgIdx = process.argv.indexOf('--port');
@@ -870,15 +280,88 @@ async function startServer() {
 
   const app = express();
   app.use(express.json({ limit: '50mb' }));
+  app.use('/api', enforceSameOriginMutation);
+
+  const authRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'auth' });
+  const aiRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'ai' });
+  const execRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'exec' });
+  const gitRateLimiter = createRateLimiter({ windowMs: 60_000, max: 25, keyPrefix: 'git' });
+  const buildRateLimiter = createRateLimiter({ windowMs: 60_000, max: 15, keyPrefix: 'build' });
+
+  const buildOwners = new Map<string, string>();
+  const usedOAuthStateNonces = new Map<string, number>();
+
+  interface IsolatedPreviewSession {
+    id: string;
+    ownerSid: string;
+    files: Map<string, string>;
+    updatedAt: number;
+  }
+  const previewSessions = new Map<string, IsolatedPreviewSession>();
+  const PREVIEW_TTL_MS = 4 * 60 * 60 * 1000;
+  const MAX_PREVIEW_SESSIONS = 100;
+  const MAX_PREVIEW_FILES = 500;
+  const MAX_PREVIEW_TOTAL_BYTES = 25 * 1024 * 1024;
+
+  const prunePreviewSessions = () => {
+    const now = Date.now();
+    for (const [id, sess] of previewSessions.entries()) {
+      if (now - sess.updatedAt > PREVIEW_TTL_MS) {
+        previewSessions.delete(id);
+      }
+    }
+    while (previewSessions.size > MAX_PREVIEW_SESSIONS) {
+      const oldestKey = previewSessions.keys().next().value;
+      if (!oldestKey) break;
+      previewSessions.delete(oldestKey);
+    }
+  };
+
+  const attachDownloadToken = (deliverable: BuildDeliverableMeta, ownerSid: string): BuildDeliverableMeta => {
+    if (buildOwners.size > 500) {
+      const firstKey = buildOwners.keys().next().value;
+      if (firstKey) buildOwners.delete(firstKey);
+    }
+    buildOwners.set(deliverable.buildId, ownerSid);
+    const dlToken = issueScopedToken({
+      typ: 'download',
+      sid: ownerSid,
+      buildId: deliverable.buildId,
+      filename: deliverable.filename,
+    });
+    const sep = deliverable.url.includes('?') ? '&' : '?';
+    return {
+      ...deliverable,
+      url: `${deliverable.url}${sep}token=${encodeURIComponent(dlToken)}`,
+    };
+  };
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'hafiz-code-editor' });
   });
 
-  app.get('/api/desktop/installer-kit', async (req, res) => {
+  app.get('/api/auth/session/config', (_req, res) => {
+    res.json({ accessCodeRequired: isAccessCodeRequired() });
+  });
+
+  app.post('/api/auth/session', authRateLimiter, (req, res) => {
+    const accessCode = (req.body as { accessCode?: unknown } | undefined)?.accessCode;
+    if (!verifyOptionalAccessCode(accessCode)) {
+      res.status(401).json({
+        error: 'Valid workspace access code is required.',
+        requiresAccessCode: true,
+      });
+      return;
+    }
+    const issued = issueSessionToken();
+    res.json({ ok: true, ...issued });
+  });
+
+  app.get('/api/desktop/installer-kit', requireApiSession, buildRateLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const origin = getAppOrigin(req);
-      const deliverable = await buildHcePythonDesktopInstallerKit(origin);
+      const rawDeliverable = await buildHcePythonDesktopInstallerKit(origin);
+      const deliverable = attachDownloadToken(rawDeliverable, req.hceSession!.sid);
       res.json({ ok: true, deliverable });
     } catch (err) {
       res.status(500).json({
@@ -887,7 +370,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/builds/package', async (req, res) => {
+  app.post('/api/builds/package', requireApiSession, buildRateLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const body = req.body as {
         target?: unknown;
@@ -905,26 +388,47 @@ async function startServer() {
         'linux-appimage',
         'source-zip',
       ];
-      const target: DeliverableTarget = validTargets.includes(rawTarget as DeliverableTarget)
-        ? (rawTarget as DeliverableTarget)
-        : 'windows-exe';
+      if (!validTargets.includes(rawTarget as DeliverableTarget)) {
+        res.status(400).json({ error: `Unsupported build target: ${rawTarget}` });
+        return;
+      }
+      const target = rawTarget as DeliverableTarget;
 
       const filesMap = new Map<string, string>();
+      const addValidatedFile = (rawPath: unknown, content: string): string | null => {
+        const checked = validateWorkspaceRelativePath(rawPath);
+        if (!checked.ok) return checked.error;
+        filesMap.set(checked.path, content);
+        return null;
+      };
+
       if (Array.isArray(body?.files)) {
         for (const item of body.files) {
           if (item && typeof item === 'object') {
             const rec = item as { path?: unknown; content?: unknown };
             if (typeof rec.path === 'string' && typeof rec.content === 'string') {
-              filesMap.set(rec.path.replace(/^\/+/, ''), rec.content);
+              const pathErr = addValidatedFile(rec.path, rec.content);
+              if (pathErr) {
+                res.status(400).json({ error: pathErr });
+                return;
+              }
             }
           }
         }
       } else if (body?.files && typeof body.files === 'object') {
         for (const [k, v] of Object.entries(body.files as Record<string, unknown>)) {
           if (typeof v === 'string') {
-            filesMap.set(k.replace(/^\/+/, ''), v);
+            const pathErr = addValidatedFile(k, v);
+            if (pathErr) {
+              res.status(400).json({ error: pathErr });
+              return;
+            }
           } else if (v && typeof v === 'object' && typeof (v as { content?: unknown }).content === 'string') {
-            filesMap.set(k.replace(/^\/+/, ''), (v as { content: string }).content);
+            const pathErr = addValidatedFile(k, (v as { content: string }).content);
+            if (pathErr) {
+              res.status(400).json({ error: pathErr });
+              return;
+            }
           }
         }
       }
@@ -941,6 +445,9 @@ async function startServer() {
         packageId: typeof body?.packageId === 'string' ? body.packageId : undefined,
         entryPath: typeof body?.entryPath === 'string' ? body.entryPath : undefined,
       });
+      if (result.ok && result.deliverable) {
+        result.deliverable = attachDownloadToken(result.deliverable, req.hceSession!.sid);
+      }
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(500).json({
@@ -951,6 +458,24 @@ async function startServer() {
 
   app.get('/api/builds/:buildId/download/:filename', (req, res) => {
     const { buildId, filename } = req.params;
+    const ownerSid = buildOwners.get(buildId);
+    const bearerPayload = verifySessionToken(extractBearerToken(req));
+    const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+    const dlPayload = verifyScopedToken(queryToken, 'download');
+
+    const authorizedViaBearer = Boolean(bearerPayload && (!ownerSid || ownerSid === bearerPayload.sid));
+    const authorizedViaToken = Boolean(
+      dlPayload &&
+        dlPayload.buildId === buildId &&
+        dlPayload.filename === filename &&
+        (!ownerSid || ownerSid === dlPayload.sid)
+    );
+
+    if (!authorizedViaBearer && !authorizedViaToken) {
+      res.status(401).json({ error: 'Unauthorized download request.' });
+      return;
+    }
+
     const safePath = resolveSafeBuildArtifactPath(buildId, filename);
     if (!safePath || !fs.existsSync(safePath)) {
       res.status(404).json({ error: 'Build artifact not found or expired.' });
@@ -1100,7 +625,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/auth/github/url', (req, res) => {
+  app.get('/api/auth/github/url', requireApiSession, authRateLimiter, (req: AuthenticatedRequest, res) => {
     const clientId = process.env.GITHUB_CLIENT_ID;
     if (!clientId) {
       res.status(400).json({
@@ -1110,7 +635,14 @@ async function startServer() {
     }
     const origin = getAppOrigin(req);
     const redirectUri = `${origin}/auth/callback`;
-    const state = Math.random().toString(36).slice(2);
+    const state = issueScopedToken(
+      {
+        typ: 'oauth_state',
+        sid: req.hceSession!.sid,
+        nonce: crypto.randomBytes(12).toString('hex'),
+      },
+      10 * 60_000
+    );
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -1124,14 +656,17 @@ async function startServer() {
 
   const handleGitHubOAuthCallback = async (req: express.Request, res: express.Response) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
     const oauthError = typeof req.query.error_description === 'string'
       ? req.query.error_description
       : typeof req.query.error === 'string'
         ? req.query.error
         : '';
+    const expectedOrigin = getAppOrigin(req);
 
     const renderCallbackHtml = (payload: Record<string, unknown>) => {
       const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+      const safeTargetOrigin = JSON.stringify(expectedOrigin).replace(/</g, '\\u003c');
       return `<!doctype html>
 <html>
   <head><meta charset="utf-8"><title>GitHub Sign-In — HCE</title></head>
@@ -1141,7 +676,7 @@ async function startServer() {
       <script>
         try {
           if (window.opener) {
-            window.opener.postMessage(${safeJson}, '*');
+            window.opener.postMessage(${safeJson}, ${safeTargetOrigin});
           }
         } catch (e) {}
         window.close();
@@ -1150,6 +685,24 @@ async function startServer() {
   </body>
 </html>`;
     };
+
+    const now = Date.now();
+    for (const [k, exp] of usedOAuthStateNonces.entries()) {
+      if (exp <= now) usedOAuthStateNonces.delete(k);
+    }
+
+    const verifiedState = verifyScopedToken(state, 'oauth_state');
+    if (!verifiedState || !verifiedState.nonce || usedOAuthStateNonces.has(verifiedState.nonce)) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(400).send(
+        renderCallbackHtml({
+          type: 'HCE_GITHUB_AUTH_ERROR',
+          error: 'Invalid or expired OAuth state parameter. Please try signing in again.',
+        })
+      );
+      return;
+    }
+    usedOAuthStateNonces.set(verifiedState.nonce, verifiedState.exp);
 
     if (oauthError || !code) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -1210,7 +763,7 @@ async function startServer() {
   app.get('/auth/callback', handleGitHubOAuthCallback);
   app.get('/auth/callback/', handleGitHubOAuthCallback);
 
-  app.post('/api/git/auth/verify', async (req, res) => {
+  app.post('/api/git/auth/verify', requireApiSession, gitRateLimiter, async (req, res) => {
     try {
       const body = req.body as { token?: unknown };
       const token = typeof body?.token === 'string' ? body.token.trim() : '';
@@ -1229,16 +782,13 @@ async function startServer() {
     }
   });
 
-  app.post('/api/git/repos', async (req, res) => {
+  app.post('/api/git/repos', requireApiSession, gitRateLimiter, async (req, res) => {
     try {
-      const authHeader = req.headers.authorization;
-      const bearerToken =
-        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-          ? authHeader.slice(7).trim()
-          : '';
       const body = req.body as { token?: unknown };
+      const githubTokenHeader = req.headers['x-github-token'];
       const token =
-        bearerToken || (typeof body?.token === 'string' ? body.token.trim() : '');
+        (typeof body?.token === 'string' ? body.token.trim() : '') ||
+        (typeof githubTokenHeader === 'string' ? githubTokenHeader.trim() : '');
       const repos = await listGitHubRepositories(token);
       res.json({ repos });
     } catch (err) {
@@ -1248,38 +798,130 @@ async function startServer() {
     }
   });
 
-  const livePreviewFiles = new Map<string, string>();
-
-  app.post('/api/preview/sync', (req, res) => {
+  app.post('/api/preview/sync', requireApiSession, execRateLimiter, (req: AuthenticatedRequest, res) => {
     try {
+      prunePreviewSessions();
       const body = req.body as {
+        previewId?: unknown;
         replace?: boolean;
         files?: Array<{ path: string; content: string }> | Record<string, string>;
       };
+
+      const requestedId =
+        typeof body?.previewId === 'string' && /^[a-f0-9]{16,32}$/.test(body.previewId.trim())
+          ? body.previewId.trim()
+          : '';
+      const existingSess = requestedId ? previewSessions.get(requestedId) : undefined;
+      const canReuse = Boolean(existingSess && existingSess.ownerSid === req.hceSession!.sid);
+      const previewId = canReuse ? existingSess!.id : crypto.randomBytes(12).toString('hex');
+      const session: IsolatedPreviewSession =
+        canReuse && body?.replace !== false
+          ? { id: previewId, ownerSid: req.hceSession!.sid, files: new Map(), updatedAt: Date.now() }
+          : canReuse
+            ? existingSess!
+            : { id: previewId, ownerSid: req.hceSession!.sid, files: new Map(), updatedAt: Date.now() };
+
+      const entriesToSet: Array<[string, string]> = [];
       if (Array.isArray(body?.files)) {
-        if (body.replace !== false) {
-          livePreviewFiles.clear();
-        }
         for (const f of body.files) {
           if (f && typeof f.path === 'string' && typeof f.content === 'string') {
-            livePreviewFiles.set(f.path.replace(/^\/+/, ''), f.content);
+            entriesToSet.push([f.path, f.content]);
           }
         }
       } else if (body?.files && typeof body.files === 'object') {
-        if (body.replace !== false) {
-          livePreviewFiles.clear();
-        }
         for (const [k, v] of Object.entries(body.files)) {
           if (typeof v === 'string') {
-            livePreviewFiles.set(k.replace(/^\/+/, ''), v);
+            entriesToSet.push([k, v]);
           }
         }
       }
-      res.json({ ok: true, count: livePreviewFiles.size });
+
+      let totalBytes = 0;
+      for (const content of session.files.values()) {
+        totalBytes += Buffer.byteLength(content, 'utf8');
+      }
+
+      for (const [rawPath, content] of entriesToSet) {
+        const checked = validateWorkspaceRelativePath(rawPath);
+        if (!checked.ok) {
+          res.status(400).json({ error: `Invalid preview file path: ${checked.error}` });
+          return;
+        }
+        if (session.files.size >= MAX_PREVIEW_FILES && !session.files.has(checked.path)) {
+          res.status(400).json({ error: `Preview file limit (${MAX_PREVIEW_FILES}) exceeded.` });
+          return;
+        }
+        const prev = session.files.get(checked.path);
+        const nextBytes =
+          totalBytes -
+          (prev !== undefined ? Buffer.byteLength(prev, 'utf8') : 0) +
+          Buffer.byteLength(content, 'utf8');
+        if (nextBytes > MAX_PREVIEW_TOTAL_BYTES) {
+          res.status(413).json({ error: 'Preview session size limit exceeded.' });
+          return;
+        }
+        totalBytes = nextBytes;
+        session.files.set(checked.path, content);
+      }
+
+      session.updatedAt = Date.now();
+      previewSessions.set(previewId, session);
+      const previewToken = issueScopedToken({
+        typ: 'preview',
+        sid: req.hceSession!.sid,
+        previewId,
+      });
+      res.json({ ok: true, previewId, previewToken, count: session.files.size });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to sync preview files.' });
     }
   });
+
+  function extractPreviewAccess(req: AuthenticatedRequest): { previewId?: string; sid?: string } | null {
+    const bearer = verifySessionToken(extractBearerToken(req));
+    if (bearer) {
+      return { sid: bearer.sid };
+    }
+    const headerToken = typeof req.headers['x-hce-preview-token'] === 'string' ? req.headers['x-hce-preview-token'] : '';
+    const queryToken = typeof req.query.pt === 'string' ? req.query.pt : '';
+    let refererToken = '';
+    if (typeof req.headers.referer === 'string' && req.headers.referer.trim()) {
+      try {
+        const refUrl = new URL(req.headers.referer);
+        const reqHost = req.get('host');
+        if (!reqHost || refUrl.host === reqHost) {
+          refererToken = refUrl.searchParams.get('pt') || '';
+        }
+      } catch {
+        // ignore invalid referer
+      }
+    }
+    const candidate = headerToken || queryToken || refererToken;
+    const verified = verifyScopedToken(candidate, 'preview');
+    if (!verified || !verified.previewId) return null;
+    const sess = previewSessions.get(verified.previewId);
+    if (!sess || sess.ownerSid !== verified.sid) return null;
+    return { previewId: verified.previewId, sid: verified.sid };
+  }
+
+  function requirePreviewOrApiSession(
+    req: AuthenticatedRequest,
+    res: express.Response,
+    next: express.NextFunction
+  ): void {
+    const access = extractPreviewAccess(req);
+    if (!access) {
+      res.status(401).json({ error: 'Authentication required. Missing or expired session or preview token.' });
+      return;
+    }
+    req.hceSession = {
+      typ: 'session',
+      sid: access.sid || 'preview',
+      iat: Date.now(),
+      exp: Date.now() + 60_000,
+    };
+    next();
+  }
 
   async function handlePreviewAiRequest(req: express.Request, res: express.Response) {
     try {
@@ -1348,60 +990,88 @@ async function startServer() {
       '/api/tutor/*',
       '/api/preview/*',
     ],
+    requirePreviewOrApiSession,
+    aiRateLimiter,
     handlePreviewAiRequest
   );
 
   app.get('/api/preview-snap/:snapId/*', (req, res) => {
     const params = req.params as Record<string, string>;
     const snapId = params.snapId || '';
+    const stToken = typeof req.query.st === 'string' ? req.query.st : '';
+    if (!verifySnapshotToken(snapId, stToken)) {
+      res.status(401).send('Unauthorized snapshot access.');
+      return;
+    }
     const subpath = params[0] || 'index.html';
-    const cleanPath = subpath.replace(/^\/+/, '');
+    const checkedPath = validateWorkspaceRelativePath(subpath, { allowEmpty: true, allowDotDir: true });
+    if (!checkedPath.ok) {
+      res.status(400).send('Invalid snapshot file path.');
+      return;
+    }
+    const cleanPath = checkedPath.path || 'index.html';
     const content = getSnapshotFile(snapId, cleanPath);
     if (content === undefined) {
       res.status(404).send('Snapshot not found.');
       return;
     }
-    if (cleanPath.endsWith('.html') || cleanPath.endsWith('.htm')) {
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    } else if (cleanPath.endsWith('.js') || cleanPath.endsWith('.mjs')) {
-      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    } else if (cleanPath.endsWith('.css')) {
-      res.setHeader('Content-Type', 'text/css; charset=utf-8');
-    } else if (cleanPath.endsWith('.json')) {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    } else if (cleanPath.endsWith('.svg')) {
-      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
-    }
+    res.setHeader('Content-Type', getPreviewMimeType(cleanPath));
     res.send(content);
   });
 
-  app.get('/api/preview/*', (req, res) => {
-    const params = req.params as Record<string, string>;
-    const subpath = params[0] || 'index.html';
-    const cleanPath = subpath.replace(/^\/+/, '');
-    const content = livePreviewFiles.get(cleanPath);
+  const serveIsolatedPreviewSession = (
+    req: AuthenticatedRequest,
+    res: express.Response,
+    previewId: string,
+    rawSubpath: string
+  ) => {
+    if (!/^[a-f0-9]{16,32}$/.test(previewId)) {
+      res.status(400).send('Invalid preview session ID.');
+      return;
+    }
+    const session = previewSessions.get(previewId);
+    if (!session) {
+      res.status(404).send('Preview session not found or expired.');
+      return;
+    }
+
+    const queryPt = typeof req.query.pt === 'string' ? req.query.pt : '';
+    const ptPayload = verifyScopedToken(queryPt, 'preview');
+    const bearerPayload = verifySessionToken(extractBearerToken(req));
+    const accessFromRefOrHeader = extractPreviewAccess(req);
+    const authorized =
+      Boolean(ptPayload && ptPayload.previewId === previewId && ptPayload.sid === session.ownerSid) ||
+      Boolean(bearerPayload && bearerPayload.sid === session.ownerSid) ||
+      Boolean(
+        accessFromRefOrHeader &&
+          accessFromRefOrHeader.previewId === previewId &&
+          accessFromRefOrHeader.sid === session.ownerSid
+      );
+
+    if (!authorized) {
+      res.status(401).send('Unauthorized preview session access.');
+      return;
+    }
+
+    const checked = validateWorkspaceRelativePath(rawSubpath, { allowEmpty: true, allowDotDir: true });
+    if (!checked.ok) {
+      res.status(400).send('Invalid preview path.');
+      return;
+    }
+    const cleanPath = checked.path || 'index.html';
+    session.updatedAt = Date.now();
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'same-origin');
+
+    const content = session.files.get(cleanPath) ?? session.files.get(`public/${cleanPath}`);
     if (content !== undefined) {
-      if (cleanPath.endsWith('.html') || cleanPath.endsWith('.htm')) {
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      } else if (cleanPath.endsWith('.js') || cleanPath.endsWith('.mjs')) {
-        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-      } else if (cleanPath.endsWith('.css')) {
-        res.setHeader('Content-Type', 'text/css; charset=utf-8');
-      } else if (cleanPath.endsWith('.json')) {
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      } else if (cleanPath.endsWith('.svg')) {
-        res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
-      } else if (cleanPath.endsWith('.png')) {
-        res.setHeader('Content-Type', 'image/png');
-      } else {
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      }
+      res.setHeader('Content-Type', getPreviewMimeType(cleanPath));
       res.send(content);
       return;
     }
 
-    const fallbackHtml = livePreviewFiles.get('index.html') || livePreviewFiles.get('public/index.html');
-    if (fallbackHtml) {
+    const fallbackHtml = session.files.get('index.html') ?? session.files.get('public/index.html');
+    if (fallbackHtml !== undefined && (cleanPath === 'index.html' || !path.extname(cleanPath))) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.send(fallbackHtml);
       return;
@@ -1412,14 +1082,37 @@ async function startServer() {
         <head><title>HCE Live Server - 404 Not Found</title></head>
         <body style="font-family:sans-serif;padding:40px;background:#1e1e1e;color:#d4d4d4;">
           <h2 style="color:#f87171;">HCE Live Server: File Not Found</h2>
-          <p>Could not find file: <code>${cleanPath}</code></p>
+          <p>Could not find file: <code>${escapeHtmlText(cleanPath)}</code></p>
           <p>Make sure you have created an <code>index.html</code> file or selected the correct preview page in Hafiz Code Editor.</p>
         </body>
       </html>
     `);
+  };
+
+  app.get('/api/preview/s/:previewId', (req: AuthenticatedRequest, res) => {
+    serveIsolatedPreviewSession(req, res, req.params.previewId || '', 'index.html');
   });
 
-  app.post('/api/git/clone', async (req, res) => {
+  app.get('/api/preview/s/:previewId/*', (req: AuthenticatedRequest, res) => {
+    const params = req.params as Record<string, string>;
+    serveIsolatedPreviewSession(req, res, params.previewId || '', params[0] || 'index.html');
+  });
+
+  app.get('/api/preview/*', (req: AuthenticatedRequest, res) => {
+    const access = extractPreviewAccess(req);
+    if (!access) {
+      res.status(401).send('Authentication required for live preview.');
+      return;
+    }
+    const params = req.params as Record<string, string>;
+    if (access.previewId) {
+      serveIsolatedPreviewSession(req, res, access.previewId, params[0] || 'index.html');
+      return;
+    }
+    res.status(404).send('Use an isolated preview session URL (/api/preview/s/<previewId>/...).');
+  });
+
+  app.post('/api/git/clone', requireApiSession, gitRateLimiter, async (req, res) => {
     try {
       const body = req.body as { repoUrl?: unknown; branch?: unknown; token?: unknown };
       const repoUrl = typeof body?.repoUrl === 'string' ? body.repoUrl : '';
@@ -1446,7 +1139,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/git/pull', async (req, res) => {
+  app.post('/api/git/pull', requireApiSession, gitRateLimiter, async (req, res) => {
     try {
       const body = req.body as {
         repoUrl?: unknown;
@@ -1470,9 +1163,14 @@ async function startServer() {
           if (val && typeof val === 'object') {
             const v = val as { path?: unknown; content?: unknown; originalContent?: unknown };
             if (typeof v.content === 'string') {
-              const p = typeof v.path === 'string' ? v.path : key;
-              existingFiles[p] = {
-                path: p,
+              const rawPath = typeof v.path === 'string' ? v.path : key;
+              const checked = validateWorkspaceRelativePath(rawPath);
+              if (!checked.ok) {
+                res.status(400).json({ error: `Invalid file path: ${checked.error}` });
+                return;
+              }
+              existingFiles[checked.path] = {
+                path: checked.path,
                 content: v.content,
                 originalContent:
                   typeof v.originalContent === 'string' ? v.originalContent : v.content,
@@ -1501,7 +1199,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/git/push', async (req, res) => {
+  app.post('/api/git/push', requireApiSession, gitRateLimiter, async (req, res) => {
     try {
       const body = req.body as {
         repoUrl?: unknown;
@@ -1539,7 +1237,12 @@ async function startServer() {
         if (item && typeof item === 'object') {
           const f = item as { path?: unknown; content?: unknown };
           if (typeof f.path === 'string' && typeof f.content === 'string') {
-            filesList.push({ path: f.path, content: f.content });
+            const checked = validateWorkspaceRelativePath(f.path);
+            if (!checked.ok) {
+              res.status(400).json({ error: `Invalid file path: ${checked.error}` });
+              return;
+            }
+            filesList.push({ path: checked.path, content: f.content });
           }
         }
       }
@@ -1566,7 +1269,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/terminal/exec', async (req, res) => {
+  app.post('/api/terminal/exec', requireApiSession, execRateLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const body = req.body as {
         sessionId?: unknown;
@@ -1582,15 +1285,23 @@ async function startServer() {
         res.status(400).json({ error: 'Command cannot be empty.' });
         return;
       }
-      const sessionId =
+      const clientSessionId =
         typeof body?.sessionId === 'string' && body.sessionId.trim()
           ? body.sessionId.trim()
           : 'default';
+      const sessionId = `${req.hceSession!.sid}:${clientSessionId}`;
       const workspaceName =
         typeof body?.workspaceName === 'string' && body.workspaceName.trim()
           ? body.workspaceName.trim()
           : 'workspace';
-      const cwd = typeof body?.cwd === 'string' ? body.cwd : '';
+      const rawCwd = typeof body?.cwd === 'string' ? body.cwd : '';
+      const checkedCwd = validateWorkspaceRelativePath(rawCwd, { allowEmpty: true, allowDotDir: true });
+      if (!checkedCwd.ok) {
+        res.status(400).json({ error: `Invalid cwd: ${checkedCwd.error}` });
+        return;
+      }
+      const cwd = checkedCwd.path;
+
       const rawFiles = body?.files;
       const filesList: Array<{ path: string; content: string }> = [];
       const originalContents: Record<string, string> = {};
@@ -1603,15 +1314,30 @@ async function startServer() {
         if (item && typeof item === 'object') {
           const f = item as { path?: unknown; content?: unknown; originalContent?: unknown };
           if (typeof f.path === 'string' && typeof f.content === 'string') {
-            filesList.push({ path: f.path, content: f.content });
-            originalContents[f.path] =
+            const checkedFile = validateWorkspaceRelativePath(f.path);
+            if (!checkedFile.ok) {
+              res.status(400).json({ error: `Invalid file path: ${checkedFile.error}` });
+              return;
+            }
+            filesList.push({ path: checkedFile.path, content: f.content });
+            originalContents[checkedFile.path] =
               typeof f.originalContent === 'string' ? f.originalContent : f.content;
           }
         }
       }
-      const folders = Array.isArray(body?.folders)
-        ? body.folders.filter((f): f is string => typeof f === 'string')
-        : [];
+      const folders: string[] = [];
+      if (Array.isArray(body?.folders)) {
+        for (const f of body.folders) {
+          if (typeof f === 'string') {
+            const checkedFolder = validateWorkspaceRelativePath(f, { allowEmpty: true });
+            if (!checkedFolder.ok) {
+              res.status(400).json({ error: `Invalid folder path: ${checkedFolder.error}` });
+              return;
+            }
+            if (checkedFolder.path) folders.push(checkedFolder.path);
+          }
+        }
+      }
       let gitContext:
         | {
             repoUrl: string;
@@ -1673,7 +1399,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/agent/transcribe', async (req, res) => {
+  app.post('/api/agent/transcribe', requireApiSession, aiRateLimiter, async (req, res) => {
     try {
       const body = req.body as { audioBase64?: unknown; mimeType?: unknown };
       const audioBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
@@ -1705,7 +1431,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/agent/inline-completion', async (req, res) => {
+  app.post('/api/agent/inline-completion', requireApiSession, aiRateLimiter, async (req, res) => {
     try {
       const body = req.body as {
         filePath?: unknown;
@@ -1766,7 +1492,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/agent/chat', async (req, res) => {
+  app.post('/api/agent/chat', requireApiSession, aiRateLimiter, async (req: AuthenticatedRequest, res) => {
     const wantsStream = req.body?.stream !== false;
     let streamStarted = false;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -1846,6 +1572,21 @@ async function startServer() {
       const buildIntent = detectProjectBuildIntent(prompt);
       const enforcePlanningLoops = requiresStructuredPlanningLoop(prompt);
       const planManager = new IterativePlanManager();
+
+      for (const f of workspace.files) {
+        const checked = validateWorkspaceRelativePath(f.path);
+        if (!checked.ok) {
+          res.status(400).json({ error: `Invalid workspace file path: ${checked.error}` });
+          return;
+        }
+      }
+      for (const fld of workspace.folders ?? []) {
+        const checkedFld = validateWorkspaceRelativePath(fld, { allowEmpty: true });
+        if (!checkedFld.ok) {
+          res.status(400).json({ error: `Invalid workspace folder path: ${checkedFld.error}` });
+          return;
+        }
+      }
 
       const fileMap = new Map<string, IncomingWorkspaceFile>();
       for (const f of workspace.files) {
@@ -1967,31 +1708,9 @@ async function startServer() {
           : 'Answer clearly and use read-only inspection tools.',
       ].join('\n\n');
 
-      const tools: Array<{ functionDeclarations: FunctionDeclaration[] }> = [
+      const tools = [
         {
-          functionDeclarations: [
-            listDirectoryTreeTool,
-            searchCodebaseTool,
-            readFileLinesTool,
-            proposeCreateFolderTool,
-            writeFileContentTool,
-            patchFileContentTool,
-            deleteFileOrFolderTool,
-            renameFileOrFolderTool,
-            runShellCommandTool,
-            getCompilerDiagnosticsTool,
-            captureUiScreenshotTool,
-            runAutomatedTestsTool,
-            searchPackageRegistryTool,
-            updateExecutionChecklistTool,
-            setImplementationPlanTool,
-            reviewImplementationPlanTool,
-            iteratePlanItemTool,
-            replanTaskTool,
-            proposeFirebaseSetupTool,
-            buildDeliverablePackageTool,
-            verifyWorkspaceTool,
-          ],
+          functionDeclarations: ACTIVE_HCE_TOOL_DECLARATIONS,
         },
       ];
 
@@ -2154,55 +1873,7 @@ async function startServer() {
           });
           let toolResult: Record<string, unknown>;
 
-          if (callName === 'list_workspace_tree') {
-            const prefix = typeof args.directoryPrefix === 'string' ? args.directoryPrefix : '';
-            const matchingFiles = workspace.files
-              .filter((f) => !prefix || f.path.startsWith(prefix))
-              .map((f) => ({
-                path: f.path,
-                language: f.language,
-                lines: f.content.split('\n').length,
-              }));
-            const matchingFolders = workspace.folders.filter(
-              (folder) => !prefix || folder.startsWith(prefix)
-            );
-            pushTrace('list_workspace_tree', `Listed ${matchingFiles.length} files${prefix ? ` in ${prefix}` : ''}`);
-            toolResult = {
-              folders: matchingFolders,
-              files: matchingFiles,
-            };
-          } else if (callName === 'read_file') {
-            const filePath = typeof args.path === 'string' ? args.path : '';
-            const stagedLatest = [...proposals]
-              .reverse()
-              .find((p) => (p.action === 'create' || p.action === 'edit') && p.path === filePath);
-            const target = stagedLatest
-              ? { path: filePath, content: stagedLatest.proposedContent, language: 'staged' }
-              : fileMap.get(filePath);
-            if (!target) {
-              pushTrace('read_file', `Attempted to read missing file ${filePath}`);
-              toolResult = { error: `File not found: ${filePath}` };
-            } else {
-              readFilesCount++;
-              const allLines = target.content.split('\n');
-              const startLine =
-                typeof args.startLine === 'number' && args.startLine >= 1 ? args.startLine : 1;
-              const endLine =
-                typeof args.endLine === 'number' && args.endLine >= startLine
-                  ? Math.min(allLines.length, args.endLine)
-                  : Math.min(allLines.length, startLine + 499);
-              const slice = allLines.slice(startLine - 1, endLine).join('\n');
-              pushTrace('read_file', `Read ${filePath} (lines ${startLine}–${endLine} of ${allLines.length})`);
-              toolResult = {
-                path: target.path,
-                language: target.language,
-                totalLines: allLines.length,
-                startLine,
-                endLine,
-                content: slice,
-              };
-            }
-          } else if (callName === 'set_implementation_plan' && mode === 'agent') {
+          if (callName === 'set_implementation_plan' && mode === 'agent') {
             hasPlan = true;
             const summary =
               typeof args.architectureSummary === 'string' ? args.architectureSummary.trim() : '';
@@ -2288,332 +1959,96 @@ async function startServer() {
               );
             }
             toolResult = iterRes as unknown as Record<string, unknown>;
-          } else if (callName === 'search_workspace') {
-            const query = typeof args.query === 'string' ? args.query : '';
-            const caseSensitive = Boolean(args.caseSensitive);
-            const matches: Array<{ path: string; line: number; text: string }> = [];
-            const needle = caseSensitive ? query : query.toLowerCase();
-
-            if (needle) {
-              for (const f of workspace.files) {
-                const lines = f.content.split('\n');
-                for (let i = 0; i < lines.length; i++) {
-                  const hay = caseSensitive ? lines[i] : lines[i].toLowerCase();
-                  if (hay.includes(needle)) {
-                    matches.push({ path: f.path, line: i + 1, text: lines[i].trim() });
-                    if (matches.length >= 50) break;
-                  }
-                }
-                if (matches.length >= 50) break;
-              }
-            }
-            pushTrace('search_workspace', `Searched "${query}" (${matches.length} matches)`);
-            toolResult = { query, matches };
           } else if (callName === 'propose_create_folder' && mode === 'agent') {
             const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
             if (!mutGate.allowed) {
               toolResult = { error: mutGate.reason };
             } else {
-              const rawFolder = typeof args.folderPath === 'string' ? args.folderPath.trim() : '';
-              const cleanFolder = rawFolder.replace(/^\/+|\/+$/g, '');
+              const checkedFolder = validateWorkspaceRelativePath(args.folderPath);
               const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
-              const rationale =
-                typeof args.rationale === 'string'
-                  ? args.rationale
-                  : isWorkspaceRoot
-                    ? `Initialize workspace root folder "${cleanFolder}".`
-                    : `Create project subfolder "${cleanFolder}".`;
+              if (!checkedFolder.ok) {
+                toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
+              } else {
+                const cleanFolder = checkedFolder.path;
+                const rationale =
+                  typeof args.rationale === 'string'
+                    ? args.rationale
+                    : isWorkspaceRoot
+                      ? `Initialize workspace root folder "${cleanFolder}".`
+                      : `Create project subfolder "${cleanFolder}".`;
 
-              if (!cleanFolder) {
-                toolResult = { error: 'folderPath cannot be empty.' };
-              } else {
-              if (isWorkspaceRoot && !suggestedWorkspaceName) {
-                suggestedWorkspaceName = cleanFolder.split('/')[0];
-              }
-              const existingFolderIdx = proposals.findIndex(
-                (p) => p.action === 'create_folder' && p.path === cleanFolder
-              );
-              const proposalId =
-                existingFolderIdx !== -1
-                  ? proposals[existingFolderIdx].id
-                  : `prop-${Date.now()}-${proposals.length + 1}`;
-              const nextProp: StagedProposal = {
-                id: proposalId,
-                action: 'create_folder',
-                path: cleanFolder,
-                isWorkspaceRoot,
-                rationale,
-                originalContent: '',
-                proposedContent: '',
-                status: 'pending',
-              };
-              if (existingFolderIdx !== -1) {
-                proposals[existingFolderIdx] = nextProp;
-              } else {
-                proposals.push(nextProp);
-              }
-              pushTrace(
-                'propose_create_folder',
-                isWorkspaceRoot
-                  ? `Staged workspace root folder "${cleanFolder}"`
-                  : `Staged folder "${cleanFolder}/"`
-              );
-              toolResult = {
-                status: 'pending_user_permission',
-                proposalId,
-                folderPath: cleanFolder,
-                isWorkspaceRoot,
-                message: isWorkspaceRoot
-                  ? 'Workspace root folder staged for user approval.'
-                  : 'Project subfolder staged for user approval.',
-              };
-            }
-            }
-          } else if (callName === 'propose_edit_file' && mode === 'agent') {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
-            } else {
-            const filePath = typeof args.path === 'string' ? args.path.trim().replace(/^\/+/, '') : '';
-            const newContent = typeof args.newContent === 'string' ? args.newContent : '';
-            const rationale =
-              typeof args.rationale === 'string' ? args.rationale : 'Proposed file update.';
-            const existing = fileMap.get(filePath);
-            if (!existing) {
-              // If the file was already staged via propose_create_file in this turn, update that staged proposal!
-              const existingCreateIdx = proposals.findIndex(
-                (p) => p.action === 'create' && p.path === filePath
-              );
-              if (existingCreateIdx !== -1) {
-                proposals[existingCreateIdx] = {
-                  ...proposals[existingCreateIdx],
-                  proposedContent: newContent,
-                  rationale,
-                };
-                lastVerifyAfterFinalEdit = false;
-                pushTrace('propose_edit_file', `Updated staged new file ${filePath}`);
-                toolResult = {
-                  status: 'pending_user_permission',
-                  proposalId: proposals[existingCreateIdx].id,
-                  path: filePath,
-                  message: 'Updated staged new file proposal.',
-                };
-              } else {
-                toolResult = { error: `Cannot edit non-existent file: ${filePath}. Use propose_create_file instead.` };
-              }
-            } else {
-              const existingEditIdx = proposals.findIndex(
-                (p) => p.action === 'edit' && p.path === filePath
-              );
-              const proposalId =
-                existingEditIdx !== -1
-                  ? proposals[existingEditIdx].id
-                  : `prop-${Date.now()}-${proposals.length + 1}`;
-              const nextProp: StagedProposal = {
-                id: proposalId,
-                action: 'edit',
-                path: filePath,
-                rationale,
-                originalContent: existing.content,
-                proposedContent: newContent,
-                status: 'pending',
-              };
-              if (existingEditIdx !== -1) {
-                proposals[existingEditIdx] = nextProp;
-              } else {
-                proposals.push(nextProp);
-              }
-              lastVerifyAfterFinalEdit = false;
-              pushTrace('propose_edit_file', `Staged edit proposal for ${filePath}`);
-              toolResult = {
-                status: 'pending_user_permission',
-                proposalId,
-                path: filePath,
-                message: 'Edit staged for explicit user approval.',
-              };
-            }
-            }
-          } else if (callName === 'propose_create_file' && mode === 'agent') {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
-            } else {
-            const filePath = typeof args.path === 'string' ? args.path.trim().replace(/^\/+/, '') : '';
-            const content = typeof args.content === 'string' ? args.content : '';
-            const rationale =
-              typeof args.rationale === 'string' ? args.rationale : 'Proposed new file.';
-            const existingCreateIdx = proposals.findIndex(
-              (p) => p.action === 'create' && p.path === filePath
-            );
-            const proposalId =
-              existingCreateIdx !== -1
-                ? proposals[existingCreateIdx].id
-                : `prop-${Date.now()}-${proposals.length + 1}`;
-            const nextProp: StagedProposal = {
-              id: proposalId,
-              action: 'create',
-              path: filePath,
-              rationale,
-              originalContent: '',
-              proposedContent: content,
-              status: 'pending',
-            };
-            if (existingCreateIdx !== -1) {
-              proposals[existingCreateIdx] = nextProp;
-            } else {
-              proposals.push(nextProp);
-            }
-            lastVerifyAfterFinalEdit = false;
-            pushTrace('propose_create_file', `Staged new file proposal ${filePath}`);
-            toolResult = {
-              status: 'pending_user_permission',
-              proposalId,
-              path: filePath,
-              message: 'New file staged for explicit user approval.',
-            };
-            }
-          } else if (callName === 'propose_delete_file' && mode === 'agent') {
-            const filePath = typeof args.path === 'string' ? args.path : '';
-            const rationale =
-              typeof args.rationale === 'string' ? args.rationale : 'Proposed file removal.';
-            const existing = fileMap.get(filePath);
-            if (!existing) {
-              toolResult = { error: `File does not exist: ${filePath}` };
-            } else {
-              const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-              proposals.push({
-                id: proposalId,
-                action: 'delete',
-                path: filePath,
-                rationale,
-                originalContent: existing.content,
-                proposedContent: '',
-                status: 'pending',
-              });
-              lastVerifyAfterFinalEdit = false;
-              pushTrace('propose_delete_file', `Staged delete proposal for ${filePath}`);
-              toolResult = {
-                status: 'pending_user_permission',
-                proposalId,
-                path: filePath,
-                message: 'Deletion staged for explicit user approval.',
-              };
-            }
-          } else if (callName === 'propose_delete_bulk' && mode === 'agent') {
-            const scope = args.scope === 'folder' ? 'folder' : 'all';
-            const rawFolder = typeof args.folderPath === 'string' ? args.folderPath.trim() : '';
-            const cleanFolder = rawFolder.replace(/^\/+|\/+$/g, '');
-            const rationale =
-              typeof args.rationale === 'string'
-                ? args.rationale
-                : scope === 'all'
-                  ? 'Delete all files and folders in the current workspace.'
-                  : `Delete folder "${cleanFolder}" and all of its contents.`;
-
-            if (scope === 'folder' && !cleanFolder) {
-              toolResult = { error: 'folderPath is required when scope is "folder".' };
-            } else {
-              const targetFiles =
-                scope === 'all'
-                  ? workspace.files.map((f) => f.path)
-                  : workspace.files
-                      .filter((f) => f.path === cleanFolder || f.path.startsWith(`${cleanFolder}/`))
-                      .map((f) => f.path);
-              const targetFolders =
-                scope === 'all'
-                  ? workspace.folders
-                  : workspace.folders.filter(
-                      (fld) => fld === cleanFolder || fld.startsWith(`${cleanFolder}/`)
-                    );
-
-              if (targetFiles.length === 0 && targetFolders.length === 0) {
-                toolResult = {
-                  error:
-                    scope === 'all'
-                      ? 'The workspace is already empty.'
-                      : `No files or folder found matching "${cleanFolder}".`,
-                };
-              } else {
-                const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-                const previewList = targetFiles.slice(0, 30).join('\n');
-                const moreSuffix =
-                  targetFiles.length > 30
-                    ? `\n... and ${targetFiles.length - 30} more files`
-                    : '';
-                proposals.push({
+                if (isWorkspaceRoot && !suggestedWorkspaceName) {
+                  suggestedWorkspaceName = cleanFolder.split('/')[0];
+                }
+                const existingFolderIdx = proposals.findIndex(
+                  (p) => p.action === 'create_folder' && p.path === cleanFolder
+                );
+                const proposalId =
+                  existingFolderIdx !== -1
+                    ? proposals[existingFolderIdx].id
+                    : `prop-${Date.now()}-${proposals.length + 1}`;
+                const nextProp: StagedProposal = {
                   id: proposalId,
-                  action: 'delete_bulk',
-                  path: scope === 'all' ? workspace.name || 'entire-workspace' : cleanFolder,
-                  deleteScope: scope,
-                  affectedCount: targetFiles.length,
+                  action: 'create_folder',
+                  path: cleanFolder,
+                  isWorkspaceRoot,
                   rationale,
-                  originalContent: `${previewList}${moreSuffix}`,
+                  originalContent: '',
                   proposedContent: '',
                   status: 'pending',
-                });
-                lastVerifyAfterFinalEdit = false;
+                };
+                if (existingFolderIdx !== -1) {
+                  proposals[existingFolderIdx] = nextProp;
+                } else {
+                  proposals.push(nextProp);
+                }
                 pushTrace(
-                  'propose_delete_bulk',
-                  scope === 'all'
-                    ? `Staged workspace clear (${targetFiles.length} files)`
-                    : `Staged folder deletion "${cleanFolder}" (${targetFiles.length} files)`
+                  'propose_create_folder',
+                  isWorkspaceRoot
+                    ? `Staged workspace root folder "${cleanFolder}"`
+                    : `Staged folder "${cleanFolder}/"`
                 );
                 toolResult = {
                   status: 'pending_user_permission',
                   proposalId,
-                  scope,
-                  affectedFiles: targetFiles.length,
-                  affectedFolders: targetFolders.length,
-                  message: 'Bulk deletion staged as a permission card for explicit user approval.',
-                };
-              }
-            }
-          } else if (callName === 'propose_run_command' && mode === 'agent') {
-            const command = typeof args.command === 'string' ? args.command.trim() : '';
-            const rawCwd = typeof args.cwd === 'string' ? args.cwd.trim() : '';
-            const rationale =
-              typeof args.rationale === 'string' ? args.rationale : 'Proposed terminal command execution.';
-            if (!command) {
-              toolResult = { error: 'Command cannot be empty.' };
-            } else {
-              let safeCwd = '';
-              let cwdError: string | null = null;
-              if (rawCwd) {
-                try {
-                  resolveConfinedWorkspacePath('/workspace', rawCwd);
-                  safeCwd = rawCwd.replace(/^\/+|\/+$/g, '');
-                } catch (e) {
-                  cwdError = e instanceof Error ? e.message : 'Invalid working directory.';
-                }
-              }
-              if (cwdError) {
-                toolResult = { error: cwdError };
-              } else {
-                const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-                proposals.push({
-                  id: proposalId,
-                  action: 'command',
-                  path: safeCwd || workspace.name || '.',
-                  command,
-                  cwd: safeCwd,
-                  rationale,
-                  originalContent: '',
-                  proposedContent: command,
-                  status: 'pending',
-                });
-                pushTrace('propose_run_command', `Staged terminal command "${command}"`);
-                toolResult = {
-                  status: 'pending_user_permission',
-                  proposalId,
-                  command,
-                  cwd: safeCwd || '.',
-                  message: 'Terminal command staged for explicit user permission.',
+                  folderPath: cleanFolder,
+                  isWorkspaceRoot,
+                  message: isWorkspaceRoot
+                    ? 'Workspace root folder staged for user approval.'
+                    : 'Project subfolder staged for user approval.',
                 };
               }
             }
           } else if (callName === 'verify_workspace_project' && mode === 'agent') {
             const verifyCommand =
               typeof args.verifyCommand === 'string' ? args.verifyCommand.trim() : undefined;
+            if (verifyCommand) {
+              const sens = classifyCommandSensitivity(verifyCommand);
+              const allowedSingleScript = (() => {
+                try {
+                  const segs = parseCommandSegments(verifyCommand);
+                  if (segs.length !== 1 || segs[0].redirectOut) return false;
+                  const s = segs[0];
+                  validateArgsForSandbox(s.cmd, s.args, '/workspace', '/workspace');
+                  return (
+                    isAllowedAutomatedTestCommand(verifyCommand) ||
+                    ((s.cmd === 'node' || s.cmd === 'python3' || s.cmd === 'python') && s.args.length >= 1)
+                  );
+                } catch {
+                  return false;
+                }
+              })();
+              if (sens.requiresApproval && !allowedSingleScript) {
+                toolResult = {
+                  passed: false,
+                  error: `verifyCommand "${verifyCommand}" requires explicit user approval via run_shell_command.`,
+                };
+                functionResponseParts.push({
+                  functionResponse: { id: call.id, name: callName, response: toolResult },
+                });
+                continue;
+              }
+            }
             const verifyRes = await verifyVirtualWorkspaceProject({
               baseFiles: workspace.files,
               proposals,
@@ -2664,241 +2099,306 @@ async function startServer() {
             if (!mutGate.allowed) {
               toolResult = { error: mutGate.reason };
             } else {
-            const filePath = typeof args.path === 'string' ? args.path.trim().replace(/^\/+/, '') : '';
-            const content = typeof args.content === 'string' ? args.content : '';
-            const rationale =
-              typeof args.rationale === 'string' && args.rationale.trim()
-                ? args.rationale.trim()
-                : `Write ${filePath}`;
-            if (!filePath) {
-              toolResult = { error: 'path cannot be empty.' };
-            } else {
-              const existingBase = fileMap.get(filePath);
-              const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
-              const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
-              if (existingBase) {
-                const propId = existingEditIdx !== -1 ? proposals[existingEditIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                const nextProp: StagedProposal = {
-                  id: propId,
-                  action: 'edit',
-                  path: filePath,
-                  rationale,
-                  originalContent: existingBase.content,
-                  proposedContent: content,
-                  status: 'pending',
-                };
-                if (existingEditIdx !== -1) proposals[existingEditIdx] = nextProp;
-                else proposals.push(nextProp);
-                pushTrace('write_file_content', `Staged update to ${filePath}`);
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const content = typeof args.content === 'string' ? args.content : '';
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
               } else {
-                const propId = existingCreateIdx !== -1 ? proposals[existingCreateIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                const nextProp: StagedProposal = {
-                  id: propId,
-                  action: 'create',
+                const filePath = checkedPath.path;
+                const rationale =
+                  typeof args.rationale === 'string' && args.rationale.trim()
+                    ? args.rationale.trim()
+                    : `Write ${filePath}`;
+                const existingBase = fileMap.get(filePath);
+                const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
+                const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
+                if (existingBase) {
+                  const propId = existingEditIdx !== -1 ? proposals[existingEditIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
+                  const nextProp: StagedProposal = {
+                    id: propId,
+                    action: 'edit',
+                    path: filePath,
+                    rationale,
+                    originalContent: existingBase.content,
+                    proposedContent: content,
+                    status: 'pending',
+                  };
+                  if (existingEditIdx !== -1) proposals[existingEditIdx] = nextProp;
+                  else proposals.push(nextProp);
+                  pushTrace('write_file_content', `Staged update to ${filePath}`);
+                } else {
+                  const propId = existingCreateIdx !== -1 ? proposals[existingCreateIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
+                  const nextProp: StagedProposal = {
+                    id: propId,
+                    action: 'create',
+                    path: filePath,
+                    rationale,
+                    originalContent: '',
+                    proposedContent: content,
+                    status: 'pending',
+                  };
+                  if (existingCreateIdx !== -1) proposals[existingCreateIdx] = nextProp;
+                  else proposals.push(nextProp);
+                  pushTrace('write_file_content', `Staged new file ${filePath}`);
+                }
+                lastVerifyAfterFinalEdit = false;
+                toolResult = {
+                  status: 'pending_user_permission',
                   path: filePath,
-                  rationale,
-                  originalContent: '',
-                  proposedContent: content,
-                  status: 'pending',
+                  message: 'File staged for user approval and active in virtual workspace.',
                 };
-                if (existingCreateIdx !== -1) proposals[existingCreateIdx] = nextProp;
-                else proposals.push(nextProp);
-                pushTrace('write_file_content', `Staged new file ${filePath}`);
               }
-              lastVerifyAfterFinalEdit = false;
-              toolResult = {
-                status: 'pending_user_permission',
-                path: filePath,
-                message: 'File staged for user approval and active in virtual workspace.',
-              };
-            }
             }
           } else if (callName === 'patch_file_content') {
             const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
             if (!mutGate.allowed) {
               toolResult = { error: mutGate.reason };
             } else {
-            const filePath = typeof args.path === 'string' ? args.path.trim().replace(/^\/+/, '') : '';
-            const targetBlock = typeof args.target_block === 'string' ? args.target_block : '';
-            const replacementBlock = typeof args.replacement_block === 'string' ? args.replacement_block : '';
-            const rationale =
-              typeof args.rationale === 'string' && args.rationale.trim()
-                ? args.rationale.trim()
-                : `Patch ${filePath}`;
-            const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-            if (currentVirtualContent === undefined) {
-              toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
-            } else {
-              const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
-              if (!patched.ok) {
-                toolResult = { error: patched.error };
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const targetBlock = typeof args.target_block === 'string' ? args.target_block : '';
+              const replacementBlock = typeof args.replacement_block === 'string' ? args.replacement_block : '';
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
               } else {
-                const existingBase = fileMap.get(filePath);
-                const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
-                const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
-                if (!existingBase && existingCreateIdx !== -1) {
-                  proposals[existingCreateIdx] = {
-                    ...proposals[existingCreateIdx],
-                    proposedContent: patched.updatedContent,
-                    rationale,
-                  };
-                } else if (existingEditIdx !== -1) {
-                  proposals[existingEditIdx] = {
-                    ...proposals[existingEditIdx],
-                    proposedContent: patched.updatedContent,
-                    rationale,
-                  };
+                const filePath = checkedPath.path;
+                const rationale =
+                  typeof args.rationale === 'string' && args.rationale.trim()
+                    ? args.rationale.trim()
+                    : `Patch ${filePath}`;
+                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+                if (currentVirtualContent === undefined) {
+                  toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
                 } else {
-                  proposals.push({
-                    id: `prop-${Date.now()}-${proposals.length + 1}`,
-                    action: 'edit',
-                    path: filePath,
-                    rationale,
-                    originalContent: existingBase?.content ?? currentVirtualContent,
-                    proposedContent: patched.updatedContent,
-                    status: 'pending',
-                  });
+                  const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
+                  if (!patched.ok) {
+                    toolResult = { error: patched.error };
+                  } else {
+                    const existingBase = fileMap.get(filePath);
+                    const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
+                    const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
+                    if (!existingBase && existingCreateIdx !== -1) {
+                      proposals[existingCreateIdx] = {
+                        ...proposals[existingCreateIdx],
+                        proposedContent: patched.updatedContent,
+                        rationale,
+                      };
+                    } else if (existingEditIdx !== -1) {
+                      proposals[existingEditIdx] = {
+                        ...proposals[existingEditIdx],
+                        proposedContent: patched.updatedContent,
+                        rationale,
+                      };
+                    } else {
+                      proposals.push({
+                        id: `prop-${Date.now()}-${proposals.length + 1}`,
+                        action: 'edit',
+                        path: filePath,
+                        rationale,
+                        originalContent: existingBase?.content ?? currentVirtualContent,
+                        proposedContent: patched.updatedContent,
+                        status: 'pending',
+                      });
+                    }
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace('patch_file_content', `Patched ${filePath}`);
+                    toolResult = {
+                      status: 'pending_user_permission',
+                      path: filePath,
+                      message: 'Patch staged for user approval and applied in virtual workspace.',
+                    };
+                  }
                 }
-                lastVerifyAfterFinalEdit = false;
-                pushTrace('patch_file_content', `Patched ${filePath}`);
-                toolResult = {
-                  status: 'pending_user_permission',
-                  path: filePath,
-                  message: 'Patch staged for user approval and applied in virtual workspace.',
-                };
               }
             }
-            }
           } else if (callName === 'delete_file_or_folder') {
-            const rawPath = typeof args.path === 'string' ? args.path.trim().replace(/^\/+|\/+$/g, '') : '';
-            const rationale =
-              typeof args.rationale === 'string' && args.rationale.trim()
-                ? args.rationale.trim()
-                : `Delete ${rawPath}`;
-            const existing = fileMap.get(rawPath);
-            if (existing) {
-              const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-              proposals.push({
-                id: proposalId,
-                action: 'delete',
-                path: rawPath,
-                rationale,
-                originalContent: existing.content,
-                proposedContent: '',
-                status: 'pending',
-              });
-              lastVerifyAfterFinalEdit = false;
-              pushTrace('delete_file_or_folder', `Staged file deletion ${rawPath} (awaiting approval)`);
-              toolResult = { status: 'pending_user_permission', proposalId, path: rawPath };
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid path: ${checkedPath.error}` };
             } else {
-              const folderFiles = workspace.files
-                .filter((f) => f.path === rawPath || f.path.startsWith(`${rawPath}/`))
-                .map((f) => f.path);
-              const folderMatch = workspace.folders.some(
-                (fld) => fld === rawPath || fld.startsWith(`${rawPath}/`)
-              );
-              if (folderFiles.length === 0 && !folderMatch) {
-                toolResult = { error: `No file or folder found matching "${rawPath}".` };
-              } else {
+              const rawPath = checkedPath.path;
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Delete ${rawPath}`;
+              const existing = fileMap.get(rawPath);
+              if (existing) {
                 const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
                 proposals.push({
                   id: proposalId,
-                  action: 'delete_bulk',
+                  action: 'delete',
                   path: rawPath,
-                  deleteScope: 'folder',
-                  affectedCount: folderFiles.length,
                   rationale,
-                  originalContent: folderFiles.slice(0, 30).join('\n'),
+                  originalContent: existing.content,
                   proposedContent: '',
                   status: 'pending',
                 });
                 lastVerifyAfterFinalEdit = false;
-                pushTrace('delete_file_or_folder', `Staged folder deletion ${rawPath}/ (${folderFiles.length} files)`);
-                toolResult = {
-                  status: 'pending_user_permission',
-                  proposalId,
-                  path: rawPath,
-                  affectedFiles: folderFiles.length,
-                };
+                pushTrace('delete_file_or_folder', `Staged file deletion ${rawPath} (awaiting approval)`);
+                toolResult = { status: 'pending_user_permission', proposalId, path: rawPath };
+              } else {
+                const folderFiles = workspace.files
+                  .filter((f) => f.path === rawPath || f.path.startsWith(`${rawPath}/`))
+                  .map((f) => f.path);
+                const folderMatch = workspace.folders.some(
+                  (fld) => fld === rawPath || fld.startsWith(`${rawPath}/`)
+                );
+                if (folderFiles.length === 0 && !folderMatch) {
+                  toolResult = { error: `No file or folder found matching "${rawPath}".` };
+                } else {
+                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                  proposals.push({
+                    id: proposalId,
+                    action: 'delete_bulk',
+                    path: rawPath,
+                    deleteScope: 'folder',
+                    affectedCount: folderFiles.length,
+                    rationale,
+                    originalContent: folderFiles.slice(0, 30).join('\n'),
+                    proposedContent: '',
+                    status: 'pending',
+                  });
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace('delete_file_or_folder', `Staged folder deletion ${rawPath}/ (${folderFiles.length} files)`);
+                  toolResult = {
+                    status: 'pending_user_permission',
+                    proposalId,
+                    path: rawPath,
+                    affectedFiles: folderFiles.length,
+                  };
+                }
               }
             }
           } else if (callName === 'rename_file_or_folder') {
-            const oldPath = typeof args.path === 'string' ? args.path.trim().replace(/^\/+|\/+$/g, '') : '';
-            const newRaw = typeof args.new_name === 'string' ? args.new_name.trim().replace(/^\/+|\/+$/g, '') : '';
-            const rationale =
-              typeof args.rationale === 'string' && args.rationale.trim()
-                ? args.rationale.trim()
-                : `Rename ${oldPath} to ${newRaw}`;
-            const mergedNow = getMergedWorkspaceMap();
-            const hasExact = mergedNow.has(oldPath);
-            const hasPrefix = Array.from(mergedNow.keys()).some((k) => k.startsWith(`${oldPath}/`));
-            if (!oldPath || !newRaw || (!hasExact && !hasPrefix)) {
-              toolResult = { error: `Cannot rename missing file or folder: "${oldPath}".` };
+            const checkedOld = validateWorkspaceRelativePath(args.path);
+            const checkedNew = validateWorkspaceRelativePath(args.new_name);
+            if (!checkedOld.ok) {
+              toolResult = { error: `Invalid path: ${checkedOld.error}` };
+            } else if (!checkedNew.ok) {
+              toolResult = { error: `Invalid new_name: ${checkedNew.error}` };
             } else {
-              const targetNewPath =
-                !newRaw.includes('/') && oldPath.includes('/')
-                  ? `${oldPath.slice(0, oldPath.lastIndexOf('/'))}/${newRaw}`
-                  : newRaw;
-              const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-              proposals.push({
-                id: proposalId,
-                action: 'rename',
-                path: oldPath,
-                newPath: targetNewPath,
-                rationale,
-                originalContent: oldPath,
-                proposedContent: targetNewPath,
-                status: 'pending',
-              });
-              lastVerifyAfterFinalEdit = false;
-              pushTrace('rename_file_or_folder', `Staged rename ${oldPath} → ${targetNewPath}`);
-              toolResult = {
-                status: 'pending_user_permission',
-                proposalId,
-                oldPath,
-                newPath: targetNewPath,
-              };
+              const oldPath = checkedOld.path;
+              const newRaw = checkedNew.path;
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Rename ${oldPath} to ${newRaw}`;
+              const mergedNow = getMergedWorkspaceMap();
+              const hasExact = mergedNow.has(oldPath);
+              const hasPrefix = Array.from(mergedNow.keys()).some((k) => k.startsWith(`${oldPath}/`));
+              if (!hasExact && !hasPrefix) {
+                toolResult = { error: `Cannot rename missing file or folder: "${oldPath}".` };
+              } else {
+                const targetNewPath =
+                  !newRaw.includes('/') && oldPath.includes('/')
+                    ? `${oldPath.slice(0, oldPath.lastIndexOf('/'))}/${newRaw}`
+                    : newRaw;
+                const checkedTargetNew = validateWorkspaceRelativePath(targetNewPath);
+                if (!checkedTargetNew.ok) {
+                  toolResult = { error: `Invalid target path: ${checkedTargetNew.error}` };
+                } else {
+                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                  proposals.push({
+                    id: proposalId,
+                    action: 'rename',
+                    path: oldPath,
+                    newPath: checkedTargetNew.path,
+                    rationale,
+                    originalContent: oldPath,
+                    proposedContent: checkedTargetNew.path,
+                    status: 'pending',
+                  });
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace('rename_file_or_folder', `Staged rename ${oldPath} → ${checkedTargetNew.path}`);
+                  toolResult = {
+                    status: 'pending_user_permission',
+                    proposalId,
+                    oldPath,
+                    newPath: checkedTargetNew.path,
+                  };
+                }
+              }
             }
           } else if (callName === 'run_shell_command') {
             const command = typeof args.command === 'string' ? args.command.trim() : '';
-            const cwd = typeof args.working_directory === 'string' ? args.working_directory.trim() : '';
+            const rawCwd = typeof args.working_directory === 'string' ? args.working_directory.trim() : '';
+            const rationale =
+              typeof args.rationale === 'string' && args.rationale.trim()
+                ? args.rationale.trim()
+                : '';
             const timeoutMs = typeof args.timeout_ms === 'number' ? args.timeout_ms : 25000;
+            const checkedCwd = validateWorkspaceRelativePath(rawCwd, { allowEmpty: true, allowDotDir: true });
+
             if (!command) {
               toolResult = { error: 'command cannot be empty.' };
+            } else if (!checkedCwd.ok) {
+              toolResult = { error: `Invalid working_directory: ${checkedCwd.error}` };
             } else {
-              const mergedMap = getMergedWorkspaceMap();
-              const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
+              const safeCwd = checkedCwd.path;
               try {
-                const execRes = await runWorkspaceCommand({
-                  sessionId: `agent-sandbox-${Date.now()}`,
-                  workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
-                  command,
-                  cwd,
-                  files: filesForRunner,
-                  folders: getMergedWorkspaceFolders(),
-                  timeoutMs,
-                });
-                const combinedLog = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
-                if (combinedLog) recentBuildLogs.push(combinedLog);
-                latestDiagnostics = parseCompilerDiagnostics(combinedLog);
-                if (execRes.exitCode !== 0) buildFailureLoops++;
-                pushTrace(
-                  'run_shell_command',
-                  `Ran "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? '' : ' — failed'}`
-                );
-                toolResult = {
-                  exitCode: execRes.exitCode,
-                  stdout: execRes.stdout,
-                  stderr: execRes.stderr,
-                  diagnosticsCount: latestDiagnostics.length,
-                  retryAttemptsRemaining: Math.max(0, 5 - buildFailureLoops),
-                };
+                const segments = parseCommandSegments(command);
+                const cwdAbs = safeCwd ? resolveConfinedWorkspacePath('/workspace', safeCwd) : '/workspace';
+                for (const seg of segments) {
+                  validateArgsForSandbox(seg.cmd, seg.args, '/workspace', cwdAbs);
+                }
+
+                const sensitivity = classifyCommandSensitivity(command);
+                if (sensitivity.requiresApproval) {
+                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                  proposals.push({
+                    id: proposalId,
+                    action: 'command',
+                    path: safeCwd || workspace.name || '.',
+                    command,
+                    cwd: safeCwd,
+                    rationale: rationale || sensitivity.reason,
+                    originalContent: '',
+                    proposedContent: command,
+                    status: 'pending',
+                  });
+                  pushTrace('run_shell_command', `Staged command "${command}" for explicit user approval`);
+                  toolResult = {
+                    status: 'pending_user_permission',
+                    proposalId,
+                    command,
+                    cwd: safeCwd || '.',
+                    requiresApproval: true,
+                    reason: sensitivity.reason,
+                    message: 'Command staged for explicit user approval before execution.',
+                  };
+                } else {
+                  const mergedMap = getMergedWorkspaceMap();
+                  const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
+                  const execRes = await runWorkspaceCommand({
+                    sessionId: `${req.hceSession!.sid}:agent-${Date.now()}`,
+                    workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
+                    command,
+                    cwd: safeCwd,
+                    files: filesForRunner,
+                    folders: getMergedWorkspaceFolders(),
+                    timeoutMs,
+                  });
+                  const combinedLog = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
+                  if (combinedLog) recentBuildLogs.push(combinedLog);
+                  latestDiagnostics = parseCompilerDiagnostics(combinedLog);
+                  if (execRes.exitCode !== 0) buildFailureLoops++;
+                  pushTrace(
+                    'run_shell_command',
+                    `Ran read-only "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? '' : ' — failed'}`
+                  );
+                  toolResult = {
+                    exitCode: execRes.exitCode,
+                    stdout: execRes.stdout,
+                    stderr: execRes.stderr,
+                    diagnosticsCount: latestDiagnostics.length,
+                    retryAttemptsRemaining: Math.max(0, 5 - buildFailureLoops),
+                  };
+                }
               } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 recentBuildLogs.push(msg);
                 latestDiagnostics = parseCompilerDiagnostics(msg);
                 buildFailureLoops++;
-                toolResult = { exitCode: 1, stdout: '', stderr: msg };
+                toolResult = { exitCode: 1, stdout: '', stderr: msg, error: msg };
               }
             }
           } else if (callName === 'get_compiler_diagnostics') {
@@ -2916,36 +2416,45 @@ async function startServer() {
             const explicitCmd = typeof args.test_command === 'string' ? args.test_command.trim() : '';
             const hasPyTests = Array.from(mergedMap.keys()).some((k) => /test.*\.py$/i.test(k));
             const inferredCmd = explicitCmd || (hasPyTests ? 'python3 -m unittest' : 'node --test');
-            const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
-            try {
-              const execRes = await runWorkspaceCommand({
-                sessionId: `agent-tests-${Date.now()}`,
-                workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
-                command: inferredCmd,
-                cwd: '',
-                files: filesForRunner,
-                folders: getMergedWorkspaceFolders(),
-                timeoutMs: 30000,
-              });
-              const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
-              if (combined) recentBuildLogs.push(combined);
-              latestDiagnostics = parseCompilerDiagnostics(combined);
-              if (execRes.exitCode !== 0) buildFailureLoops++;
-              pushTrace(
-                'run_automated_tests',
-                `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? 'passed' : `failed (exit ${execRes.exitCode})`}`
-              );
+            if (explicitCmd && !isAllowedAutomatedTestCommand(explicitCmd)) {
               toolResult = {
-                passed: execRes.exitCode === 0,
-                command: inferredCmd,
-                exitCode: execRes.exitCode,
-                output: combined,
-                diagnostics: latestDiagnostics,
+                passed: false,
+                command: explicitCmd,
+                exitCode: 1,
+                output: 'Custom shell commands are not permitted in run_automated_tests. Stage custom commands with run_shell_command for user approval.',
               };
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              buildFailureLoops++;
-              toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
+            } else {
+              const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
+              try {
+                const execRes = await runWorkspaceCommand({
+                  sessionId: `${req.hceSession!.sid}:agent-tests-${Date.now()}`,
+                  workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
+                  command: inferredCmd,
+                  cwd: '',
+                  files: filesForRunner,
+                  folders: getMergedWorkspaceFolders(),
+                  timeoutMs: 30000,
+                });
+                const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
+                if (combined) recentBuildLogs.push(combined);
+                latestDiagnostics = parseCompilerDiagnostics(combined);
+                if (execRes.exitCode !== 0) buildFailureLoops++;
+                pushTrace(
+                  'run_automated_tests',
+                  `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? 'passed' : `failed (exit ${execRes.exitCode})`}`
+                );
+                toolResult = {
+                  passed: execRes.exitCode === 0,
+                  command: inferredCmd,
+                  exitCode: execRes.exitCode,
+                  output: combined,
+                  diagnostics: latestDiagnostics,
+                };
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                buildFailureLoops++;
+                toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
+              }
             }
           } else if (callName === 'capture_ui_screenshot') {
             const entryPath = typeof args.entry_path === 'string' ? args.entry_path : undefined;
@@ -3014,7 +2523,7 @@ async function startServer() {
             }
             toolResult = { ok: true, count: executionChecklist.length };
           } else if (callName === 'build_deliverable_package') {
-            const rawTarget = typeof args.target === 'string' ? args.target.trim() : 'windows-exe';
+            const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
             const validTargets: DeliverableTarget[] = [
               'android-apk',
               'windows-exe',
@@ -3023,33 +2532,39 @@ async function startServer() {
               'linux-appimage',
               'source-zip',
             ];
-            const target: DeliverableTarget = validTargets.includes(rawTarget as DeliverableTarget)
-              ? (rawTarget as DeliverableTarget)
-              : 'windows-exe';
-            const buildRes = await buildDeliverablePackage({
-              filesMap: getMergedWorkspaceMap(),
-              target,
-              appName:
-                (typeof args.app_name === 'string' && args.app_name.trim()) ||
-                suggestedWorkspaceName ||
-                workspace.name ||
-                'HCE App',
-              packageId: typeof args.package_id === 'string' ? args.package_id : undefined,
-              entryPath: typeof args.entry_path === 'string' ? args.entry_path : undefined,
-            });
-            if (buildRes.ok && buildRes.deliverable) {
-              deliverables.push(buildRes.deliverable);
-              sendEvent({ type: 'deliverables', items: deliverables });
-              lastVerifyPassed = true;
-              lastVerifyAfterFinalEdit = true;
-              pushTrace('build_deliverable_package', `Packaged ${buildRes.deliverable.filename}`);
+            if (!validTargets.includes(rawTarget as DeliverableTarget)) {
+              toolResult = {
+                ok: false,
+                errors: [`Unsupported build target "${rawTarget}". Valid targets: ${validTargets.join(', ')}.`],
+              };
             } else {
-              buildFailureLoops++;
-              if (buildRes.commandOutput) recentBuildLogs.push(buildRes.commandOutput);
-              latestDiagnostics = buildRes.diagnostics;
-              pushTrace('build_deliverable_package', `Packaging failed (${buildRes.errors.length} error(s))`);
+              const target = rawTarget as DeliverableTarget;
+              const buildRes = await buildDeliverablePackage({
+                filesMap: getMergedWorkspaceMap(),
+                target,
+                appName:
+                  (typeof args.app_name === 'string' && args.app_name.trim()) ||
+                  suggestedWorkspaceName ||
+                  workspace.name ||
+                  'HCE App',
+                packageId: typeof args.package_id === 'string' ? args.package_id : undefined,
+                entryPath: typeof args.entry_path === 'string' ? args.entry_path : undefined,
+              });
+              if (buildRes.ok && buildRes.deliverable) {
+                buildRes.deliverable = attachDownloadToken(buildRes.deliverable, req.hceSession!.sid);
+                deliverables.push(buildRes.deliverable);
+                sendEvent({ type: 'deliverables', items: deliverables });
+                lastVerifyPassed = true;
+                lastVerifyAfterFinalEdit = true;
+                pushTrace('build_deliverable_package', `Packaged ${buildRes.deliverable.filename}`);
+              } else {
+                buildFailureLoops++;
+                if (buildRes.commandOutput) recentBuildLogs.push(buildRes.commandOutput);
+                latestDiagnostics = buildRes.diagnostics;
+                pushTrace('build_deliverable_package', `Packaging failed (${buildRes.errors.length} error(s))`);
+              }
+              toolResult = buildRes as unknown as Record<string, unknown>;
             }
-            toolResult = buildRes as unknown as Record<string, unknown>;
           } else if (callName === 'replan_task') {
             hasPlan = true;
             const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
@@ -3116,117 +2631,139 @@ async function startServer() {
             if (!mutGate.allowed) {
               toolResult = { error: mutGate.reason };
             } else {
-            const rawProjectId =
-              typeof args.project_id === 'string' ? args.project_id.trim().toLowerCase() : '';
-            const projectId = rawProjectId.replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'hce-firebase-app';
-            const projectName =
-              typeof args.project_name === 'string' && args.project_name.trim()
-                ? args.project_name.trim()
-                : projectId;
-            const rawPlatform = typeof args.platform === 'string' ? args.platform.trim().toLowerCase() : 'web';
-            const platform: 'web' | 'android' | 'python' | 'fullstack' =
-              rawPlatform === 'android' || rawPlatform === 'python' || rawPlatform === 'fullstack'
-                ? rawPlatform
-                : 'web';
-            const databaseId =
-              typeof args.database_id === 'string' && args.database_id.trim()
-                ? args.database_id.trim()
-                : '(default)';
-            const firestoreRules =
-              typeof args.firestore_rules === 'string' ? args.firestore_rules.trim() : '';
-            const blueprintJson =
-              typeof args.blueprint_json === 'string' ? args.blueprint_json.trim() : undefined;
-            const firebaseJson =
-              typeof args.firebase_json === 'string' && args.firebase_json.trim()
-                ? args.firebase_json.trim()
-                : JSON.stringify(
-                    {
-                      firestore: {
-                        rules: 'firestore.rules',
-                        indexes: 'firestore.indexes.json',
+              const rawProjectId =
+                typeof args.project_id === 'string' ? args.project_id.trim().toLowerCase() : '';
+              const projectId = rawProjectId.replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'hce-firebase-app';
+              const projectName =
+                typeof args.project_name === 'string' && args.project_name.trim()
+                  ? args.project_name.trim()
+                  : projectId;
+              const rawPlatform = typeof args.platform === 'string' ? args.platform.trim().toLowerCase() : 'web';
+              const platform: 'web' | 'android' | 'python' | 'fullstack' =
+                rawPlatform === 'android' || rawPlatform === 'python' || rawPlatform === 'fullstack'
+                  ? rawPlatform
+                  : 'web';
+              const databaseId =
+                typeof args.database_id === 'string' && args.database_id.trim()
+                  ? args.database_id.trim()
+                  : '(default)';
+              const firestoreRules =
+                typeof args.firestore_rules === 'string' ? args.firestore_rules.trim() : '';
+              const blueprintJson =
+                typeof args.blueprint_json === 'string' ? args.blueprint_json.trim() : undefined;
+              const firebaseJson =
+                typeof args.firebase_json === 'string' && args.firebase_json.trim()
+                  ? args.firebase_json.trim()
+                  : JSON.stringify(
+                      {
+                        firestore: {
+                          rules: 'firestore.rules',
+                          indexes: 'firestore.indexes.json',
+                        },
                       },
-                    },
-                    null,
-                    2
-                  );
-            const firebasercJson = JSON.stringify({ projects: { default: projectId } }, null, 2);
-            const sdkInitPath =
-              typeof args.sdk_init_path === 'string' ? args.sdk_init_path.trim().replace(/^\/+/, '') : undefined;
-            const sdkInitContent =
-              typeof args.sdk_init_content === 'string' ? args.sdk_init_content : undefined;
-            const configFilePath =
-              typeof args.config_file_path === 'string'
-                ? args.config_file_path.trim().replace(/^\/+/, '')
-                : 'firebase-applet-config.json';
-            const configFileContent =
-              typeof args.config_file_content === 'string' && args.config_file_content.trim()
-                ? args.config_file_content.trim()
-                : JSON.stringify(
-                    {
-                      projectId,
-                      appId: `1:000000000000:${platform}:${projectId}`,
-                      apiKey: '',
-                      authDomain: `${projectId}.firebaseapp.com`,
-                      firestoreDatabaseId: databaseId,
-                      storageBucket: `${projectId}.firebasestorage.app`,
-                    },
-                    null,
-                    2
-                  );
-            const cliCommands = Array.isArray(args.cli_commands)
-              ? args.cli_commands.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-              : [
-                  'npx firebase-tools login',
-                  `npx firebase-tools projects:create ${projectId} --display-name "${projectName}"`,
-                  `npx firebase-tools use ${projectId}`,
-                  'npx firebase-tools deploy --only firestore:rules',
-                ];
-            const rationale =
-              typeof args.rationale === 'string' && args.rationale.trim()
-                ? args.rationale.trim()
-                : `Configure Firebase project "${projectId}" and deploy Firestore Security Rules with explicit user agreement.`;
+                      null,
+                      2
+                    );
+              const firebasercJson = JSON.stringify({ projects: { default: projectId } }, null, 2);
 
-            if (!firestoreRules) {
-              toolResult = { error: 'firestore_rules is required so the user can review and agree to the security rules before connecting.' };
-            } else {
-              const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-              proposals.push({
-                id: proposalId,
-                action: 'firebase_setup',
-                path: projectId,
-                firebaseConfig: {
+              let sdkInitPath: string | undefined;
+              if (typeof args.sdk_init_path === 'string' && args.sdk_init_path.trim()) {
+                const checkedSdk = validateWorkspaceRelativePath(args.sdk_init_path);
+                if (!checkedSdk.ok) {
+                  toolResult = { error: `Invalid sdk_init_path: ${checkedSdk.error}` };
+                  functionResponseParts.push({
+                    functionResponse: { id: call.id, name: callName, response: toolResult },
+                  });
+                  continue;
+                }
+                sdkInitPath = checkedSdk.path;
+              }
+              const sdkInitContent =
+                typeof args.sdk_init_content === 'string' ? args.sdk_init_content : undefined;
+
+              const rawCfgPath =
+                typeof args.config_file_path === 'string' && args.config_file_path.trim()
+                  ? args.config_file_path
+                  : 'firebase-applet-config.json';
+              const checkedCfg = validateWorkspaceRelativePath(rawCfgPath);
+              if (!checkedCfg.ok) {
+                toolResult = { error: `Invalid config_file_path: ${checkedCfg.error}` };
+                functionResponseParts.push({
+                  functionResponse: { id: call.id, name: callName, response: toolResult },
+                });
+                continue;
+              }
+              const configFilePath = checkedCfg.path;
+
+              const configFileContent =
+                typeof args.config_file_content === 'string' && args.config_file_content.trim()
+                  ? args.config_file_content.trim()
+                  : JSON.stringify(
+                      {
+                        projectId,
+                        appId: `1:000000000000:${platform}:${projectId}`,
+                        apiKey: '',
+                        authDomain: `${projectId}.firebaseapp.com`,
+                        firestoreDatabaseId: databaseId,
+                        storageBucket: `${projectId}.firebasestorage.app`,
+                      },
+                      null,
+                      2
+                    );
+              const cliCommands = Array.isArray(args.cli_commands)
+                ? args.cli_commands.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+                : [
+                    'npx firebase-tools login',
+                    `npx firebase-tools projects:create ${projectId} --display-name "${projectName}"`,
+                    `npx firebase-tools use ${projectId}`,
+                    'npx firebase-tools deploy --only firestore:rules',
+                  ];
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Configure Firebase project "${projectId}" and deploy Firestore Security Rules with explicit user agreement.`;
+
+              if (!firestoreRules) {
+                toolResult = { error: 'firestore_rules is required so the user can review and agree to the security rules before connecting.' };
+              } else {
+                const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                proposals.push({
+                  id: proposalId,
+                  action: 'firebase_setup',
+                  path: projectId,
+                  firebaseConfig: {
+                    projectId,
+                    projectName,
+                    platform,
+                    databaseId,
+                    firestoreRules,
+                    blueprintJson,
+                    firebaseJson,
+                    firebasercJson,
+                    sdkInitPath,
+                    sdkInitContent,
+                    configFilePath,
+                    configFileContent,
+                    cliCommands,
+                  },
+                  rationale,
+                  originalContent: '',
+                  proposedContent: firestoreRules,
+                  status: 'pending',
+                });
+                lastVerifyAfterFinalEdit = false;
+                pushTrace('propose_firebase_setup', `Staged Firebase project "${projectId}" & Firestore Rules for user agreement`);
+                toolResult = {
+                  status: 'pending_user_permission',
+                  proposalId,
                   projectId,
-                  projectName,
-                  platform,
-                  databaseId,
-                  firestoreRules,
-                  blueprintJson,
-                  firebaseJson,
-                  firebasercJson,
-                  sdkInitPath,
-                  sdkInitContent,
-                  configFilePath,
-                  configFileContent,
-                  cliCommands,
-                },
-                rationale,
-                originalContent: '',
-                proposedContent: firestoreRules,
-                status: 'pending',
-              });
-              lastVerifyAfterFinalEdit = false;
-              pushTrace('propose_firebase_setup', `Staged Firebase project "${projectId}" & Firestore Rules for user agreement`);
-              toolResult = {
-                status: 'pending_user_permission',
-                proposalId,
-                projectId,
-                message:
-                  'Firebase project configuration and firestore.rules staged for explicit user agreement before creating/writing config files.',
-              };
-            }
+                  message:
+                    'Firebase project configuration and firestore.rules staged for explicit user agreement before creating/writing config files.',
+                };
+              }
             }
           } else {
-            toolResult = { error: `Tool "${callName}" is unavailable in ${mode} mode.` };
+            toolResult = { error: `Tool "${callName}" is unavailable or unsupported.` };
           }
 
           functionResponseParts.push({

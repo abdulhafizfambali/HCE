@@ -1,0 +1,330 @@
+import crypto from 'node:crypto';
+import type { NextFunction, Request, Response } from 'express';
+
+const SESSION_SECRET_KEY =
+  (process.env.HCE_SESSION_SECRET && process.env.HCE_SESSION_SECRET.trim()) ||
+  crypto.randomBytes(32).toString('hex');
+
+const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+export interface HceSessionPayload {
+  typ: 'session';
+  sid: string;
+  iat: number;
+  exp: number;
+}
+
+export interface HceScopedTokenPayload {
+  typ: 'preview' | 'download' | 'oauth_state';
+  sid: string;
+  previewId?: string;
+  buildId?: string;
+  filename?: string;
+  nonce?: string;
+  iat: number;
+  exp: number;
+}
+
+export interface AuthenticatedRequest extends Request {
+  hceSession?: HceSessionPayload;
+}
+
+function toBase64Url(input: string | Buffer): string {
+  return Buffer.from(input).toString('base64url');
+}
+
+function signEncodedPayload(encodedPayload: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET_KEY).update(encodedPayload).digest('base64url');
+}
+
+function constantTimeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function createSessionId(): string {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+export function signHceToken<T extends { iat: number; exp: number }>(payload: T): string {
+  const encoded = toBase64Url(JSON.stringify(payload));
+  const sig = signEncodedPayload(encoded);
+  return `${encoded}.${sig}`;
+}
+
+export function verifySignedHceToken<T extends { iat?: number; exp?: number }>(
+  token: string | undefined | null
+): T | null {
+  if (!token || typeof token !== 'string') return null;
+  const trimmed = token.trim();
+  const dotIdx = trimmed.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === trimmed.length - 1) return null;
+
+  const encoded = trimmed.slice(0, dotIdx);
+  const sig = trimmed.slice(dotIdx + 1);
+  if (!encoded || !sig || sig.includes('.')) return null;
+
+  const expectedSig = signEncodedPayload(encoded);
+  if (!constantTimeEqualString(sig, expectedSig)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function issueSessionToken(sid = createSessionId(), ttlMs = DEFAULT_SESSION_TTL_MS): {
+  token: string;
+  sid: string;
+  expiresAt: number;
+} {
+  const now = Date.now();
+  const expiresAt = now + ttlMs;
+  const payload: HceSessionPayload = {
+    typ: 'session',
+    sid,
+    iat: now,
+    exp: expiresAt,
+  };
+  return { token: signHceToken(payload), sid, expiresAt };
+}
+
+export function verifySessionToken(token: string | undefined | null): HceSessionPayload | null {
+  const parsed = verifySignedHceToken<HceSessionPayload>(token);
+  if (!parsed || parsed.typ !== 'session' || typeof parsed.sid !== 'string' || !parsed.sid) {
+    return null;
+  }
+  return parsed;
+}
+
+export function issueScopedToken(
+  params: Omit<HceScopedTokenPayload, 'iat' | 'exp'>,
+  ttlMs = DEFAULT_SESSION_TTL_MS
+): string {
+  const now = Date.now();
+  return signHceToken<HceScopedTokenPayload>({
+    ...params,
+    iat: now,
+    exp: now + ttlMs,
+  });
+}
+
+export function verifyScopedToken(
+  token: string | undefined | null,
+  expectedType: HceScopedTokenPayload['typ']
+): HceScopedTokenPayload | null {
+  const parsed = verifySignedHceToken<HceScopedTokenPayload>(token);
+  if (!parsed || parsed.typ !== expectedType || typeof parsed.sid !== 'string' || !parsed.sid) {
+    return null;
+  }
+  return parsed;
+}
+
+export function verifyOptionalAccessCode(candidate: unknown): boolean {
+  const configured = process.env.HCE_ACCESS_CODE;
+  if (!configured || !configured.trim()) return true;
+  if (typeof candidate !== 'string') return false;
+  return constantTimeEqualString(candidate.trim(), configured.trim());
+}
+
+export function isAccessCodeRequired(): boolean {
+  return Boolean(process.env.HCE_ACCESS_CODE && process.env.HCE_ACCESS_CODE.trim());
+}
+
+export function extractBearerToken(req: Request): string {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return '';
+  if (!header.startsWith('Bearer ')) return '';
+  return header.slice(7).trim();
+}
+
+export function getExpectedRequestHost(req: Request): string {
+  const forwarded = req.headers['x-forwarded-host'];
+  const rawHost =
+    (Array.isArray(forwarded) ? forwarded[0] : forwarded) || req.get('host') || '';
+  return rawHost.split(',')[0].trim().toLowerCase();
+}
+
+export function isSameOriginOrNonBrowser(req: Request): boolean {
+  const expectedHost = getExpectedRequestHost(req);
+  const originHeader = req.headers.origin;
+
+  if (typeof originHeader === 'string' && originHeader.trim()) {
+    try {
+      const originUrl = new URL(originHeader.trim());
+      return Boolean(expectedHost) && originUrl.host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  const refererHeader = req.headers.referer;
+  if (typeof refererHeader === 'string' && refererHeader.trim()) {
+    try {
+      const refUrl = new URL(refererHeader.trim());
+      return Boolean(expectedHost) && refUrl.host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function enforceSameOriginMutation(req: Request, res: Response, next: NextFunction): void {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+  if (!isSameOriginOrNonBrowser(req)) {
+    res.status(403).json({ error: 'Cross-origin mutation request rejected.' });
+    return;
+  }
+  next();
+}
+
+export function requireApiSession(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  const bearer = extractBearerToken(req);
+  const verified = verifySessionToken(bearer);
+  if (!verified) {
+    res.status(401).json({
+      error: 'Authentication required. Missing or expired HCE session token.',
+    });
+    return;
+  }
+  req.hceSession = verified;
+  next();
+}
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+export function createRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  keyPrefix: string;
+}) {
+  const buckets = new Map<string, RateBucket>();
+  let lastCleanup = Date.now();
+
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    if (now - lastCleanup > Math.max(options.windowMs, 30_000) || buckets.size > 5000) {
+      for (const [k, b] of buckets.entries()) {
+        if (b.resetAt <= now) buckets.delete(k);
+      }
+      lastCleanup = now;
+    }
+
+    const identity = req.hceSession?.sid || req.ip || req.socket.remoteAddress || 'anon';
+    const key = `${options.keyPrefix}:${identity}`;
+    const existing = buckets.get(key);
+
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      res.setHeader('X-RateLimit-Limit', String(options.max));
+      res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.max - 1)));
+      next();
+      return;
+    }
+
+    if (existing.count >= options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.setHeader('X-RateLimit-Limit', String(options.max));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.status(429).json({
+        error: `Rate limit exceeded. Please wait ${retryAfterSec}s before retrying.`,
+      });
+      return;
+    }
+
+    existing.count += 1;
+    res.setHeader('X-RateLimit-Limit', String(options.max));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.max - existing.count)));
+    next();
+  };
+}
+
+export function validateWorkspaceRelativePath(
+  rawPath: unknown,
+  options: { allowEmpty?: boolean; allowDotDir?: boolean } = {}
+): { ok: true; path: string } | { ok: false; error: string } {
+  if (typeof rawPath !== 'string') {
+    return { ok: false, error: 'Path must be a string.' };
+  }
+  if (/[\0\r\n]/.test(rawPath)) {
+    return { ok: false, error: 'Path contains invalid control characters.' };
+  }
+
+  let normalized = rawPath.trim().replace(/\\/g, '/');
+  if (normalized === '.' && options.allowDotDir) {
+    normalized = '';
+  }
+  normalized = normalized.replace(/^\/+|\/+$/g, '');
+
+  if (!normalized) {
+    if (options.allowEmpty) return { ok: true, path: '' };
+    return { ok: false, error: 'Path cannot be empty.' };
+  }
+
+  if (normalized.length > 512) {
+    return { ok: false, error: 'Path exceeds maximum length (512 characters).' };
+  }
+
+  if (rawPath.trim().startsWith('/') || rawPath.trim().startsWith('\\') || /^[A-Za-z]:/.test(normalized)) {
+    return { ok: false, error: `Absolute paths are not allowed: ${rawPath}` };
+  }
+
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') {
+      return { ok: false, error: `Invalid or unsafe path segment in "${rawPath}".` };
+    }
+  }
+
+  return { ok: true, path: segments.join('/') };
+}
+
+export function buildSanitizedChildEnv(
+  sandboxRoot: string,
+  extraAllowedEnv: Record<string, string> = {}
+): NodeJS.ProcessEnv {
+  const safePathEntries = (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin')
+    .split(':')
+    .map((p) => p.trim())
+    .filter((p) => p === '/usr/local/bin' || p === '/usr/bin' || p === '/bin' || p === '/usr/local/sbin' || p === '/usr/sbin');
+  const safePath = safePathEntries.length > 0 ? safePathEntries.join(':') : '/usr/local/bin:/usr/bin:/bin';
+
+  return {
+    PATH: safePath,
+    HOME: sandboxRoot,
+    TMPDIR: sandboxRoot,
+    TEMP: sandboxRoot,
+    TMP: sandboxRoot,
+    LANG: 'C.UTF-8',
+    LC_ALL: 'C.UTF-8',
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONNOUSERSITE: '1',
+    NODE_OPTIONS: '',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    ...extraAllowedEnv,
+  };
+}
