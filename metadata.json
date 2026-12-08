@@ -1,0 +1,6 @@
+{
+  "name": "Hafiz Code Editor (HCE)",
+  "description": "A desktop-class code editor with multi-language syntax highlighting, integrated terminal, and a permission-gated AI coding agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

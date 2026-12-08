@@ -1,0 +1,196 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root,
+[data-theme="obsidian"] {
+  --hce-bg: #0d1117;
+  --hce-chrome: #090c10;
+  --hce-surface: #161b22;
+  --hce-surface-hover: #1f2630;
+  --hce-border: #21262d;
+  --hce-text: #e6edf3;
+  --hce-text-muted: #8b949e;
+  --hce-accent: #3b82f6;
+  --hce-accent-hover: #2563eb;
+  --hce-accent-soft: rgba(59, 130, 246, 0.14);
+  --hce-success: #22c55e;
+  --hce-warning: #f59e0b;
+  --hce-danger: #ef4444;
+  --hce-diff-add-bg: rgba(34, 197, 94, 0.12);
+  --hce-diff-del-bg: rgba(239, 68, 68, 0.12);
+}
+
+[data-theme="tokyo-night"] {
+  --hce-bg: #13151f;
+  --hce-chrome: #0e1018;
+  --hce-surface: #1a1d2b;
+  --hce-surface-hover: #24283b;
+  --hce-border: #292e42;
+  --hce-text: #c0caf5;
+  --hce-text-muted: #787c99;
+  --hce-accent: #7aa2f7;
+  --hce-accent-hover: #5d8af0;
+  --hce-accent-soft: rgba(122, 162, 247, 0.15);
+  --hce-success: #9ece6a;
+  --hce-warning: #e0af68;
+  --hce-danger: #f7768e;
+  --hce-diff-add-bg: rgba(158, 206, 106, 0.14);
+  --hce-diff-del-bg: rgba(247, 118, 142, 0.14);
+}
+
+[data-theme="nordic-light"] {
+  --hce-bg: #ffffff;
+  --hce-chrome: #f1f5f9;
+  --hce-surface: #f8fafc;
+  --hce-surface-hover: #e2e8f0;
+  --hce-border: #cbd5e1;
+  --hce-text: #0f172a;
+  --hce-text-muted: #475569;
+  --hce-accent: #2563eb;
+  --hce-accent-hover: #1d4ed8;
+  --hce-accent-soft: rgba(37, 99, 235, 0.1);
+  --hce-success: #16a34a;
+  --hce-warning: #d97706;
+  --hce-danger: #dc2626;
+  --hce-diff-add-bg: rgba(22, 163, 74, 0.1);
+  --hce-diff-del-bg: rgba(220, 38, 38, 0.1);
+}
+
+[data-theme="warm-paper"] {
+  --hce-bg: #faf9f6;
+  --hce-chrome: #f0eee9;
+  --hce-surface: #f5f3ee;
+  --hce-surface-hover: #e6e2da;
+  --hce-border: #d6d1c7;
+  --hce-text: #1c1917;
+  --hce-text-muted: #57534e;
+  --hce-accent: #1d4ed8;
+  --hce-accent-hover: #1e40af;
+  --hce-accent-soft: rgba(29, 78, 216, 0.1);
+  --hce-success: #15803d;
+  --hce-warning: #b45309;
+  --hce-danger: #b91c1c;
+  --hce-diff-add-bg: rgba(21, 128, 61, 0.1);
+  --hce-diff-del-bg: rgba(185, 28, 28, 0.1);
+}
+
+[data-theme="dracula"] {
+  --hce-bg: #282a36;
+  --hce-chrome: #21222c;
+  --hce-surface: #2d303e;
+  --hce-surface-hover: #383b4d;
+  --hce-border: #44475a;
+  --hce-text: #f8f8f2;
+  --hce-text-muted: #9ea6c9;
+  --hce-accent: #bd93f9;
+  --hce-accent-hover: #a87bf7;
+  --hce-accent-soft: rgba(189, 147, 249, 0.16);
+  --hce-success: #50fa7b;
+  --hce-warning: #f1fa8c;
+  --hce-danger: #ff5555;
+  --hce-diff-add-bg: rgba(80, 250, 123, 0.12);
+  --hce-diff-del-bg: rgba(255, 85, 85, 0.14);
+}
+
+[data-theme="github-dark"] {
+  --hce-bg: #0d1117;
+  --hce-chrome: #010409;
+  --hce-surface: #161b22;
+  --hce-surface-hover: #21262d;
+  --hce-border: #30363d;
+  --hce-text: #f0f6fc;
+  --hce-text-muted: #8b949e;
+  --hce-accent: #2f81f7;
+  --hce-accent-hover: #1f6feb;
+  --hce-accent-soft: rgba(47, 129, 247, 0.16);
+  --hce-success: #3fb950;
+  --hce-warning: #d29922;
+  --hce-danger: #f85149;
+  --hce-diff-add-bg: rgba(63, 185, 80, 0.14);
+  --hce-diff-del-bg: rgba(248, 81, 73, 0.14);
+}
+
+[data-theme="one-dark-pro"] {
+  --hce-bg: #282c34;
+  --hce-chrome: #21252b;
+  --hce-surface: #2c313c;
+  --hce-surface-hover: #353b45;
+  --hce-border: #3b4048;
+  --hce-text: #abb2bf;
+  --hce-text-muted: #7f848e;
+  --hce-accent: #61afef;
+  --hce-accent-hover: #4d9ee0;
+  --hce-accent-soft: rgba(97, 175, 239, 0.16);
+  --hce-success: #98c379;
+  --hce-warning: #e5c07b;
+  --hce-danger: #e06c75;
+  --hce-diff-add-bg: rgba(152, 195, 121, 0.14);
+  --hce-diff-del-bg: rgba(224, 108, 117, 0.14);
+}
+
+:root {
+  --hce-font-code: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', 'Segoe UI Mono', Consolas, 'Courier New', 'Noto Sans Mono', 'Noto Sans Arabic', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', monospace;
+  --hce-font-ui: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', 'Noto Sans', 'Noto Sans Arabic', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--hce-font-ui);
+  background-color: var(--hce-chrome);
+  color: var(--hce-text);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.font-mono-code {
+  font-family: var(--hce-font-code);
+  font-variant-numeric: tabular-nums;
+  unicode-bidi: plaintext;
+}
+
+.cm-editor {
+  font-family: var(--hce-font-code) !important;
+}
+
+.cm-line {
+  unicode-bidi: plaintext;
+}
+
+.cm-content {
+  font-family: var(--hce-font-code) !important;
+}
+
+/* Crisp IDE scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 148, 158, 0.28);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 148, 158, 0.48);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
