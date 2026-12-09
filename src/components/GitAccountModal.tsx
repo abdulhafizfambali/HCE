@@ -216,7 +216,7 @@ export const GitAccountModal: React.FC<GitAccountModalProps> = ({
           ) : (
             <div className="space-y-4">
               <p className="leading-relaxed" style={{ color: 'var(--hce-text-muted)' }}>
-                Sign in to GitHub to commit and push code from Source Control and Terminal just like VS Code.
+                Sign in to GitHub to commit and push code directly from Source Control and Terminal.
               </p>
 
               {oauthAvailable && (

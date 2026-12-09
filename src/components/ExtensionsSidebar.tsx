@@ -66,7 +66,7 @@ export const ExtensionsSidebar: React.FC<ExtensionsSidebarProps> = ({
     const q = query.trim().toLowerCase();
     const localFiltered = extensions.filter((ext) => {
       if (viewTab === 'installed' && !ext.installed) return false;
-      if (viewTab === 'marketplace' && ext.source !== 'vscode-marketplace') return false;
+      if (viewTab === 'marketplace' && ext.source === 'builtin') return false;
       if (category !== 'All' && ext.category !== category) return false;
       if (!q) return true;
       return (
@@ -116,8 +116,8 @@ export const ExtensionsSidebar: React.FC<ExtensionsSidebarProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search VS Code Marketplace..."
-            aria-label="Search VS Code Extensions Marketplace"
+            placeholder="Search Extensions Marketplace..."
+            aria-label="Search Extensions Marketplace"
             className="w-full bg-transparent text-xs outline-none"
             style={{ color: 'var(--hce-text)' }}
           />
@@ -128,7 +128,7 @@ export const ExtensionsSidebar: React.FC<ExtensionsSidebarProps> = ({
           {(
             [
               { id: 'all', label: 'All' },
-              { id: 'marketplace', label: 'VS Code Registry' },
+              { id: 'marketplace', label: 'Extensions Registry' },
               { id: 'installed', label: 'Installed' },
             ] as const
           ).map((t) => (
@@ -171,7 +171,7 @@ export const ExtensionsSidebar: React.FC<ExtensionsSidebarProps> = ({
       <div className="flex-1 overflow-y-auto divide-y" style={{ borderColor: 'var(--hce-border)' }}>
         {displayedExtensions.length === 0 ? (
           <div className="p-4 text-xs" style={{ color: 'var(--hce-text-muted)' }}>
-            No matching VS Code extensions found.
+            No matching extensions found.
           </div>
         ) : (
           displayedExtensions.map((ext) => {
@@ -185,8 +185,8 @@ export const ExtensionsSidebar: React.FC<ExtensionsSidebarProps> = ({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-semibold truncate">{ext.name}</span>
-                      {ext.source === 'vscode-marketplace' && (
-                        <span title="VS Code Marketplace / Open VSX" className="inline-flex shrink-0">
+                      {ext.source !== 'builtin' && (
+                        <span title="Extensions Registry / Open VSX" className="inline-flex shrink-0">
                           <Store
                             className="w-3 h-3"
                             style={{ color: 'var(--hce-accent)' }}

@@ -264,7 +264,7 @@ export interface ExtensionItem {
   iconUrl?: string;
   downloadCount?: number;
   marketplaceUrl?: string;
-  source?: 'builtin' | 'vscode-marketplace';
+  source?: 'builtin' | 'marketplace';
 }
 
 export interface CommitSnapshot {

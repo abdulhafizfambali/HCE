@@ -8,6 +8,7 @@ import JSZip from 'jszip';
 import { parseCompilerDiagnostics, type CompilerDiagnosticItem } from './compilerDiagnostics.ts';
 import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
 import { resolveConfinedWorkspacePath } from './terminalRunner.ts';
+import { buildSafeSpawnCommand, commandExistsOnHost, resolveExecutable } from './toolchain.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -85,14 +86,7 @@ export function resolveSafeBuildArtifactPath(buildId: string, filename: string):
   return resolvedFile;
 }
 
-async function commandExistsOnHost(bin: string): Promise<boolean> {
-  try {
-    await execFileAsync('which', [bin], { timeout: 3000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
+// Cross-platform command discovery imported from ./toolchain.ts
 
 function sanitizeAppDisplayName(raw: string | undefined): string {
   const cleaned = (raw || 'HCE App')
@@ -117,13 +111,20 @@ async function validatePythonFiles(
   const pyCheckRoot = path.join(tempDir, 'pycheck');
   await fs.mkdir(pyCheckRoot, { recursive: true });
 
+  const pyResolved = await resolveExecutable('python3');
+  if (!pyResolved) {
+    return { errors, diagnostics };
+  }
+
   for (const [relPath, content] of pyEntries.slice(0, 30)) {
     const dest = resolveConfinedWorkspacePath(pyCheckRoot, relPath);
     await fs.mkdir(path.dirname(dest), { recursive: true });
     await fs.writeFile(dest, content, 'utf8');
     try {
-      await execFileAsync('python3', ['-m', 'py_compile', dest], {
+      const spec = await buildSafeSpawnCommand(pyResolved, ['-m', 'py_compile', dest]);
+      await execFileAsync(spec.command, spec.args, {
         timeout: 5000,
+        windowsHide: true,
         env: buildSanitizedChildEnv(pyCheckRoot),
       });
     } catch (err) {
@@ -752,8 +753,12 @@ export async function buildDeliverablePackage(params: {
         packageId,
       });
 
-      const hasGradle = (await commandExistsOnHost('gradle')) && Boolean(process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT);
-      if (hasGradle) {
+      const gradleResolved =
+        process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT
+          ? await resolveExecutable('gradle')
+          : null;
+      const hasGradle = Boolean(gradleResolved) && (await commandExistsOnHost('gradle'));
+      if (hasGradle && gradleResolved) {
         for (const [rel, content] of bundleMap.entries()) {
           const dest = resolveConfinedWorkspacePath(workTmp, rel);
           await fs.mkdir(path.dirname(dest), { recursive: true });
@@ -764,9 +769,15 @@ export async function buildDeliverablePackage(params: {
           if (process.env.ANDROID_HOME) androidExtraEnv.ANDROID_HOME = process.env.ANDROID_HOME;
           if (process.env.ANDROID_SDK_ROOT) androidExtraEnv.ANDROID_SDK_ROOT = process.env.ANDROID_SDK_ROOT;
           if (process.env.JAVA_HOME) androidExtraEnv.JAVA_HOME = process.env.JAVA_HOME;
-          await execFileAsync('gradle', ['assembleDebug', '--no-daemon'], {
+          const gradleSpec = await buildSafeSpawnCommand(gradleResolved, [
+            'assembleDebug',
+            '--no-daemon',
+          ]);
+          await execFileAsync(gradleSpec.command, gradleSpec.args, {
             cwd: workTmp,
             timeout: 120000,
+            windowsHide: true,
+            windowsVerbatimArguments: gradleSpec.windowsVerbatimArguments,
             env: buildSanitizedChildEnv(workTmp, androidExtraEnv),
           });
           const apkCandidate = path.join(workTmp, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');

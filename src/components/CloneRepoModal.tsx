@@ -226,7 +226,7 @@ export const CloneRepoModal: React.FC<CloneRepoModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="p-4 space-y-4 text-xs overflow-y-auto">
-          {/* Primary URL / Shorthand Bar (VS Code style) */}
+          {/* Primary URL / Shorthand Bar */}
           <div className="space-y-1.5">
             <label htmlFor="clone-repo-url" className="block font-medium">
               Provide repository URL or pick a repository from GitHub below

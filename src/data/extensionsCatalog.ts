@@ -133,7 +133,7 @@ export const INITIAL_EXTENSIONS: ExtensionItem[] = [
   },
 ];
 
-export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
+export const EXTENSIONS_MARKETPLACE_CURATED: ExtensionItem[] = [
   {
     id: 'esbenp.prettier-vscode',
     name: 'Prettier - Code formatter',
@@ -145,7 +145,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     enabled: false,
     downloadCount: 51200000,
     marketplaceUrl: 'https://open-vsx.org/extension/esbenp/prettier-vscode',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'dbaeumer.vscode-eslint',
@@ -158,7 +158,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     enabled: false,
     downloadCount: 39400000,
     marketplaceUrl: 'https://open-vsx.org/extension/dbaeumer/vscode-eslint',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'ms-python.python',
@@ -171,7 +171,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     enabled: false,
     downloadCount: 145000000,
     marketplaceUrl: 'https://open-vsx.org/extension/ms-python/python',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'bradlc.vscode-tailwindcss',
@@ -184,7 +184,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     enabled: false,
     downloadCount: 17800000,
     marketplaceUrl: 'https://open-vsx.org/extension/bradlc/vscode-tailwindcss',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'eamodio.gitlens',
@@ -197,7 +197,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     enabled: false,
     downloadCount: 36500000,
     marketplaceUrl: 'https://open-vsx.org/extension/eamodio/gitlens',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'ritwickdey.LiveServer',
@@ -210,7 +210,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     enabled: false,
     downloadCount: 54000000,
     marketplaceUrl: 'https://open-vsx.org/extension/ritwickdey/LiveServer',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'dracula-theme.theme-dracula',
@@ -224,7 +224,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     themeId: 'dracula',
     downloadCount: 7800000,
     marketplaceUrl: 'https://open-vsx.org/extension/dracula-theme/theme-dracula',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'GitHub.github-vscode-theme',
@@ -232,13 +232,13 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     publisher: 'GitHub',
     version: '6.3.5',
     category: 'Themes',
-    description: 'GitHub Dark Default color theme for VS Code.',
+    description: 'GitHub Dark Default color theme.',
     installed: false,
     enabled: false,
     themeId: 'github-dark',
     downloadCount: 16200000,
     marketplaceUrl: 'https://open-vsx.org/extension/GitHub/github-vscode-theme',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'zhuangtongfa.material-theme',
@@ -246,13 +246,13 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     publisher: 'binaryify',
     version: '3.18.2',
     category: 'Themes',
-    description: "Atom's iconic One Dark theme for Visual Studio Code.",
+    description: 'The iconic One Dark color theme.',
     installed: false,
     enabled: false,
     themeId: 'one-dark-pro',
     downloadCount: 10900000,
     marketplaceUrl: 'https://open-vsx.org/extension/zhuangtongfa/material-theme',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'rust-lang.rust-analyzer',
@@ -265,7 +265,7 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     enabled: false,
     downloadCount: 6500000,
     marketplaceUrl: 'https://open-vsx.org/extension/rust-lang/rust-analyzer',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'golang.go',
@@ -273,12 +273,12 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     publisher: 'golang',
     version: '0.44.0',
     category: 'Languages',
-    description: 'Rich Go language support for Visual Studio Code.',
+    description: 'Rich Go language support with diagnostics and IntelliSense.',
     installed: false,
     enabled: false,
     downloadCount: 11200000,
     marketplaceUrl: 'https://open-vsx.org/extension/golang/Go',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
   {
     id: 'PKief.material-icon-theme',
@@ -286,11 +286,11 @@ export const VSCODE_MARKETPLACE_CURATED: ExtensionItem[] = [
     publisher: 'PKief',
     version: '5.14.1',
     category: 'Productivity',
-    description: 'Material Design Icons for Visual Studio Code Explorer.',
+    description: 'Material Design Icons for the file explorer.',
     installed: false,
     enabled: false,
     downloadCount: 25800000,
     marketplaceUrl: 'https://open-vsx.org/extension/PKief/material-icon-theme',
-    source: 'vscode-marketplace',
+    source: 'marketplace',
   },
 ];

@@ -8,13 +8,42 @@ import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './securit
 
 const execFileAsync = promisify(execFile);
 
-const CHROME_CANDIDATES = [
-  '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
-  process.env.CHROME_PATH || '',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-].filter(Boolean);
+export function getChromeCandidates(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const explicit = env.CHROME_PATH?.trim() || '';
+  if (platform === 'win32') {
+    const programFiles = env.ProgramFiles || env.ProgramW6432 || 'C:\\Program Files';
+    const programFilesX86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localAppData = env.LOCALAPPDATA || '';
+    return [
+      explicit,
+      localAppData ? path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
+      path.win32.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.win32.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.win32.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.win32.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      localAppData ? path.win32.join(localAppData, 'Chromium', 'Application', 'chrome.exe') : '',
+    ].filter(Boolean);
+  }
+  if (platform === 'darwin') {
+    return [
+      explicit,
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ].filter(Boolean);
+  }
+  return [
+    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+    explicit,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/microsoft-edge',
+  ].filter(Boolean);
+}
 
 export interface SnapshotSession {
   id: string;
@@ -68,7 +97,7 @@ export function getSnapshotFile(snapId: string, relPath: string): string | undef
 }
 
 async function findHeadlessBrowserBinary(): Promise<string | null> {
-  for (const candidate of CHROME_CANDIDATES) {
+  for (const candidate of getChromeCandidates()) {
     try {
       await fs.access(candidate);
       return candidate;

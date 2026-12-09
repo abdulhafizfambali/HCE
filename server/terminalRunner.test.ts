@@ -114,7 +114,7 @@ test('runWorkspaceCommand strips parent secrets from Python/Node child env and b
     files: [
       {
         path: 'make_sym.py',
-        content: 'import os\nos.symlink("/etc/hosts", "leak.txt")\n',
+        content: 'import os\nif os.path.lexists("leak.txt"): os.unlink("leak.txt")\nos.symlink("/etc/hosts", "leak.txt")\n',
       },
     ],
     folders: [],
@@ -144,7 +144,7 @@ test('runWorkspaceCommand executes python3 from project root and syncs newly cre
   assert.equal(result.updatedFiles.some((f) => f.path === 'result.txt' && f.content === '42'), true);
 });
 
-test('runWorkspaceCommand supports VS Code aliases (cls, dir) and git add/commit/branch', async () => {
+test('runWorkspaceCommand supports command aliases (cls, dir) and git add/commit/branch', async () => {
   const clsRes = await runWorkspaceCommand({
     sessionId: 'test-alias-cls',
     workspaceName: 'TestProj',

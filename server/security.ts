@@ -301,18 +301,147 @@ export function validateWorkspaceRelativePath(
   return { ok: true, path: segments.join('/') };
 }
 
+export interface SanitizedChildEnvOptions {
+  platform?: NodeJS.Platform;
+  parentEnv?: NodeJS.ProcessEnv;
+  prependedPathEntries?: string[];
+  allowPythonUserSite?: boolean;
+}
+
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
+  if (env[targetKey] !== undefined) return env[targetKey];
+  const lowerTarget = targetKey.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lowerTarget && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+const WINDOWS_SAFE_SYSTEM_VARS = [
+  'SystemRoot',
+  'WINDIR',
+  'SystemDrive',
+  'ComSpec',
+  'PATHEXT',
+  'OS',
+  'PROCESSOR_ARCHITECTURE',
+  'NUMBER_OF_PROCESSORS',
+  'ProgramFiles',
+  'ProgramFiles(x86)',
+  'ProgramW6432',
+  'CommonProgramFiles',
+  'CommonProgramFiles(x86)',
+  'ProgramData',
+  'LOCALAPPDATA',
+  'APPDATA',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+] as const;
+
 export function buildSanitizedChildEnv(
   sandboxRoot: string,
-  extraAllowedEnv: Record<string, string> = {}
+  extraAllowedEnv: Record<string, string> = {},
+  options: SanitizedChildEnvOptions = {}
 ): NodeJS.ProcessEnv {
-  const safePathEntries = (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin')
+  const platform = options.platform ?? process.platform;
+  const parentEnv = options.parentEnv ?? process.env;
+  const prepended = (options.prependedPathEntries ?? []).filter(
+    (entry) => Boolean(entry && !/[\0\r\n"']/.test(entry))
+  );
+
+  if (platform === 'win32') {
+    const rawPath = getEnvCaseInsensitive(parentEnv, 'PATH') ?? '';
+    const systemRoot = getEnvCaseInsensitive(parentEnv, 'SystemRoot') || 'C:\\Windows';
+    const system32 = `${systemRoot.replace(/[\\/]+$/, '')}\\System32`;
+
+    const existingParts = rawPath
+      .split(';')
+      .map((p) => p.trim().replace(/^"(.*)"$/, '$1'))
+      .filter((p) => {
+        if (!p || /[\0\r\n;"']/.test(p)) return false;
+        // Require rooted/drive Windows path (e.g. C:\...)
+        return /^[A-Za-z]:[\\/]/.test(p);
+      });
+
+    const dedupedPath: string[] = [];
+    const seen = new Set<string>();
+    const addPath = (entry: string) => {
+      const cleaned = entry.trim();
+      if (!cleaned) return;
+      const key = cleaned.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        dedupedPath.push(cleaned);
+      }
+    };
+
+    for (const p of prepended) addPath(p);
+    for (const p of existingParts) addPath(p);
+    addPath(system32);
+    addPath(systemRoot);
+
+    const winEnv: NodeJS.ProcessEnv = {
+      PATH: dedupedPath.join(';'),
+      PATHEXT:
+        getEnvCaseInsensitive(parentEnv, 'PATHEXT') ||
+        '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC',
+      HOME: sandboxRoot,
+      TMPDIR: sandboxRoot,
+      TEMP: sandboxRoot,
+      TMP: sandboxRoot,
+      LANG: 'C.UTF-8',
+      LC_ALL: 'C.UTF-8',
+      PYTHONDONTWRITEBYTECODE: '1',
+      PYTHONNOUSERSITE: options.allowPythonUserSite ? '0' : '1',
+      PYTHONIOENCODING: 'utf-8',
+      NODE_OPTIONS: '',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: 'NUL',
+    };
+
+    for (const sysVar of WINDOWS_SAFE_SYSTEM_VARS) {
+      const val = getEnvCaseInsensitive(parentEnv, sysVar);
+      if (val !== undefined && val !== '') {
+        winEnv[sysVar] = val;
+      }
+    }
+    if (!winEnv.SystemRoot) winEnv.SystemRoot = systemRoot;
+    if (!winEnv.ComSpec) winEnv.ComSpec = `${system32}\\cmd.exe`;
+
+    return {
+      ...winEnv,
+      ...extraAllowedEnv,
+    };
+  }
+
+  const rawPosixPath = parentEnv.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const safePathEntries = rawPosixPath
     .split(':')
     .map((p) => p.trim())
-    .filter((p) => p === '/usr/local/bin' || p === '/usr/bin' || p === '/bin' || p === '/usr/local/sbin' || p === '/usr/sbin');
-  const safePath = safePathEntries.length > 0 ? safePathEntries.join(':') : '/usr/local/bin:/usr/bin:/bin';
+    .filter(
+      (p) =>
+        p === '/usr/local/bin' ||
+        p === '/usr/bin' ||
+        p === '/bin' ||
+        p === '/usr/local/sbin' ||
+        p === '/usr/sbin'
+    );
+
+  const combinedPosix: string[] = [];
+  const seenPosix = new Set<string>();
+  for (const p of [...prepended, ...(safePathEntries.length > 0 ? safePathEntries : ['/usr/local/bin', '/usr/bin', '/bin'])]) {
+    if (p && !seenPosix.has(p)) {
+      seenPosix.add(p);
+      combinedPosix.push(p);
+    }
+  }
 
   return {
-    PATH: safePath,
+    PATH: combinedPosix.join(':'),
     HOME: sandboxRoot,
     TMPDIR: sandboxRoot,
     TEMP: sandboxRoot,
@@ -320,7 +449,8 @@ export function buildSanitizedChildEnv(
     LANG: 'C.UTF-8',
     LC_ALL: 'C.UTF-8',
     PYTHONDONTWRITEBYTECODE: '1',
-    PYTHONNOUSERSITE: '1',
+    PYTHONNOUSERSITE: options.allowPythonUserSite ? '0' : '1',
+    PYTHONIOENCODING: 'utf-8',
     NODE_OPTIONS: '',
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',

@@ -54,7 +54,7 @@ export const WelcomeTab: React.FC<WelcomeTabProps> = ({
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Hafiz Code Editor (HCE)</h1>
           <p className="mt-1 text-xs md:text-sm" style={{ color: 'var(--hce-text-muted)' }}>
-            Lightweight polyglot code editor with fast syntax highlighting, VS Code extensions & terminal parity, GitHub Source Control, and autonomous AI coding agent.
+            Lightweight polyglot code editor with fast syntax highlighting, rich extensions & full terminal capabilities, GitHub Source Control, and autonomous AI coding agent. Created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University.
           </p>
         </div>
 

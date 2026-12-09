@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   BookOpen,
+  ChevronDown,
   Code2,
   FileDiff,
   Globe,
@@ -9,6 +10,7 @@ import {
   Save,
   Settings,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
 import type {
@@ -18,6 +20,7 @@ import type {
   WorkspaceFile,
 } from '../types/ide';
 import { getLanguageMeta } from '../utils/languageRegistry';
+import { getRunConfigForFile } from '../utils/runFileHelper';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
 import { DiffViewer } from './DiffViewer';
 import { SettingsTab } from './SettingsTab';
@@ -36,6 +39,8 @@ interface EditorPaneViewProps {
   searchTriggerNonce?: number;
   pythonExtensionEnabled?: boolean;
   previewSession?: PreviewSessionInfo | null;
+  isTerminalRunning?: boolean;
+  customRunCommands?: Record<string, string>;
   onFocusPane: () => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -43,7 +48,9 @@ interface EditorPaneViewProps {
   onCursorChange: (line: number, column: number) => void;
   onSaveFile: (path: string) => void;
   onFormatFile: (path: string) => void;
-  onRunPythonFile?: (path: string) => void;
+  onRunFile?: (path: string, customCommand?: string) => void;
+  onStopRun?: () => void;
+  onSetCustomRunCommand?: (path: string, command: string) => void;
   onUpdateSettings: (patch: Partial<EditorSettings>) => void;
   onCloseWorkspace: () => void;
   onNewFile: () => void;
@@ -135,6 +142,8 @@ export const EditorPaneView: React.FC<EditorPaneViewProps> = ({
   searchTriggerNonce = 0,
   pythonExtensionEnabled = false,
   previewSession = null,
+  isTerminalRunning = false,
+  customRunCommands = {},
   onFocusPane,
   onSelectTab,
   onCloseTab,
@@ -142,7 +151,9 @@ export const EditorPaneView: React.FC<EditorPaneViewProps> = ({
   onCursorChange,
   onSaveFile,
   onFormatFile,
-  onRunPythonFile,
+  onRunFile,
+  onStopRun,
+  onSetCustomRunCommand,
   onUpdateSettings,
   onCloseWorkspace,
   onNewFile,
@@ -154,11 +165,17 @@ export const EditorPaneView: React.FC<EditorPaneViewProps> = ({
   onToggleTerminal,
 }) => {
   const [markdownPreviewMap, setMarkdownPreviewMap] = useState<Record<string, boolean>>({});
+  const [showRunMenu, setShowRunMenu] = useState(false);
+  const [customCmdDraft, setCustomCmdDraft] = useState('');
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
   const activeFile = activeTab?.kind === 'file' ? files[activeTab.path] : undefined;
 
   const isMarkdown = activeFile?.language === 'markdown';
   const showMdPreview = Boolean(activeFile && markdownPreviewMap[activeFile.path]);
+  const runConfig = activeFile
+    ? getRunConfigForFile(activeFile.path, activeFile.language)
+    : { supported: false, shortLabel: 'Run', defaultCommand: '', presets: [] };
+  const activeCustomCmd = activeFile ? customRunCommands[activeFile.path] : undefined;
 
   return (
     <div
@@ -299,17 +316,116 @@ export const EditorPaneView: React.FC<EditorPaneViewProps> = ({
               </button>
             )}
 
-            {activeFile.language === 'python' && pythonExtensionEnabled && onRunPythonFile && (
-              <button
-                type="button"
-                onClick={() => onRunPythonFile(activeFile.path)}
-                title="Run active Python file in Terminal (Python Extension)"
-                className="px-2 py-0.5 rounded flex items-center gap-1 text-white transition-opacity hover:opacity-90"
-                style={{ backgroundColor: 'var(--hce-accent)' }}
-              >
-                <Play className="w-3 h-3" />
-                <span>Run Python</span>
-              </button>
+            {runConfig.supported && onRunFile && (
+              <div className="relative flex items-center">
+                {isTerminalRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => onStopRun?.()}
+                    title="Stop running program in Terminal"
+                    className="px-2 py-0.5 rounded flex items-center gap-1 text-white transition-opacity hover:opacity-90"
+                    style={{ backgroundColor: 'var(--hce-danger)' }}
+                  >
+                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center">
+                    <button
+                      type="button"
+                      onClick={() => onRunFile(activeFile.path, activeCustomCmd)}
+                      title={`Run: ${activeCustomCmd || runConfig.defaultCommand}`}
+                      className="px-2 py-0.5 rounded-l flex items-center gap-1 text-white transition-opacity hover:opacity-90"
+                      style={{ backgroundColor: 'var(--hce-accent)' }}
+                    >
+                      <Play className="w-3 h-3 fill-current" />
+                      <span>Run</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Run command options"
+                      title="Choose run preset or custom command"
+                      onClick={() => {
+                        setCustomCmdDraft(activeCustomCmd || runConfig.defaultCommand);
+                        setShowRunMenu((v) => !v);
+                      }}
+                      className="px-1 py-0.5 rounded-r border-l border-white/25 flex items-center text-white transition-opacity hover:opacity-90"
+                      style={{ backgroundColor: 'var(--hce-accent)' }}
+                    >
+                      <ChevronDown className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+
+                {showRunMenu && !isTerminalRunning && (
+                  <div
+                    className="absolute right-0 top-full mt-1 w-80 rounded border shadow-lg z-40 p-2 space-y-1.5"
+                    style={{
+                      backgroundColor: 'var(--hce-chrome)',
+                      borderColor: 'var(--hce-border)',
+                      color: 'var(--hce-text)',
+                    }}
+                  >
+                    <div className="text-[10px] font-semibold uppercase tracking-wider px-1" style={{ color: 'var(--hce-text-muted)' }}>
+                      Run Configurations
+                    </div>
+                    {runConfig.presets.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          onSetCustomRunCommand?.(activeFile.path, preset.command);
+                          setShowRunMenu(false);
+                          onRunFile(activeFile.path, preset.command);
+                        }}
+                        className="w-full text-left px-2 py-1.5 rounded hover:bg-[var(--hce-surface)] transition-colors"
+                      >
+                        <div className="text-[11px] font-medium">{preset.label}</div>
+                        <div className="text-[10px] font-mono-code truncate" style={{ color: 'var(--hce-text-muted)' }}>
+                          {preset.command}
+                        </div>
+                      </button>
+                    ))}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const trimmed = customCmdDraft.trim();
+                        if (!trimmed) return;
+                        onSetCustomRunCommand?.(activeFile.path, trimmed);
+                        setShowRunMenu(false);
+                        onRunFile(activeFile.path, trimmed);
+                      }}
+                      className="pt-1.5 border-t space-y-1"
+                      style={{ borderColor: 'var(--hce-border)' }}
+                    >
+                      <label className="block text-[10px]" style={{ color: 'var(--hce-text-muted)' }}>
+                        Custom Run Command
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={customCmdDraft}
+                          onChange={(e) => setCustomCmdDraft(e.target.value)}
+                          placeholder={runConfig.defaultCommand}
+                          className="flex-1 min-w-0 px-2 py-1 rounded border text-[11px] font-mono-code outline-none"
+                          style={{
+                            backgroundColor: 'var(--hce-surface)',
+                            borderColor: 'var(--hce-border)',
+                            color: 'var(--hce-text)',
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          className="px-2 py-1 rounded text-[11px] text-white shrink-0"
+                          style={{ backgroundColor: 'var(--hce-accent)' }}
+                        >
+                          Run
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+              </div>
             )}
 
             <button

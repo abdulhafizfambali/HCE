@@ -22,6 +22,7 @@ import type {
 } from './types/ide';
 import { INITIAL_EXTENSIONS } from './data/extensionsCatalog';
 import { detectLanguageFromPath, formatCodeContent } from './utils/languageRegistry';
+import { resolveRunCommand } from './utils/runFileHelper';
 import { isDarkTheme } from './utils/codemirrorSupport';
 import { dequeuePrompt, enqueuePrompt } from './utils/agentAndTerminalHelpers';
 import { createForwardedPortEntry } from './utils/bottomPanelHelpers';
@@ -52,7 +53,10 @@ import { ExtensionsSidebar } from './components/ExtensionsSidebar';
 import { EditorPaneView } from './components/EditorPaneView';
 import type { PreviewSessionInfo } from './components/IntegratedBrowser';
 import { BottomPanel } from './components/BottomPanel';
-import type { WorkspaceTerminalExecResult } from './components/BottomPanel';
+import type {
+  TerminalExecStreamCallbacks,
+  WorkspaceTerminalExecResult,
+} from './components/BottomPanel';
 import { AIAgentPanel } from './components/AIAgentPanel';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import type { PaletteCommand } from './components/CommandPaletteModal';
@@ -210,6 +214,8 @@ export default function App() {
     cwd?: string;
   } | null>(null);
   const [newTerminalNonce, setNewTerminalNonce] = useState(0);
+  const [runningTerminalSessionId, setRunningTerminalSessionId] = useState<string | null>(null);
+  const [customRunCommands, setCustomRunCommands] = useState<Record<string, string>>({});
 
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isCloneModalOpen, setIsCloneModalOpen] = useState(false);
@@ -1544,13 +1550,30 @@ export default function App() {
     [isPushingRepo, gitAccount, gitSessionToken, gitRemote, commits, files, showToast, appendLog]
   );
 
+  const handleStopWorkspaceCommand = useCallback(
+    async (sessionId: string) => {
+      try {
+        await hceFetch('/api/terminal/kill', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId }),
+        });
+      } catch {
+        // ignore stop request errors if process already ended
+      }
+    },
+    []
+  );
+
   const handleExecuteWorkspaceCommand = useCallback(
     async (
       sessionId: string,
       command: string,
-      cwd: string
+      cwd: string,
+      callbacks?: TerminalExecStreamCallbacks
     ): Promise<WorkspaceTerminalExecResult> => {
       const activeToken = gitAccount?.token || gitSessionToken;
+      const useStream = Boolean(callbacks?.onStdoutChunk || callbacks?.onStderrChunk);
       const res = await hceFetch('/api/terminal/exec', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1561,6 +1584,7 @@ export default function App() {
           cwd,
           files,
           folders,
+          stream: useStream,
           gitContext: {
             repoUrl: gitRemote?.repoUrl || '',
             branch: gitRemote?.branch,
@@ -1576,9 +1600,76 @@ export default function App() {
           },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Command failed (${res.status})`);
+
+      const contentType = res.headers.get('content-type') || '';
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let data: any = null;
+
+      if (contentType.includes('application/x-ndjson') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let streamError: string | null = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            const trimmedLine = line.trim();
+            if (!trimmedLine) continue;
+            try {
+              const ev = JSON.parse(trimmedLine) as {
+                type?: string;
+                data?: string;
+                error?: string;
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                result?: any;
+              };
+              if (ev.type === 'stdout' && typeof ev.data === 'string') {
+                callbacks?.onStdoutChunk?.(ev.data);
+              } else if (ev.type === 'stderr' && typeof ev.data === 'string') {
+                callbacks?.onStderrChunk?.(ev.data);
+              } else if (ev.type === 'done' && ev.result) {
+                data = ev.result;
+              } else if (ev.type === 'error') {
+                streamError = ev.error || 'Terminal execution error.';
+              }
+            } catch {
+              // ignore malformed stream line
+            }
+          }
+        }
+        if (buffer.trim()) {
+          try {
+            const ev = JSON.parse(buffer.trim()) as {
+              type?: string;
+              error?: string;
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              result?: any;
+            };
+            if (ev.type === 'done' && ev.result) {
+              data = ev.result;
+            } else if (ev.type === 'error') {
+              streamError = ev.error || 'Terminal execution error.';
+            }
+          } catch {
+            // ignore trailing fragment
+          }
+        }
+        if (streamError && !data) {
+          throw new Error(streamError);
+        }
+        if (!data) {
+          throw new Error('Terminal stream ended without result.');
+        }
+      } else {
+        data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `Command failed (${res.status})`);
+        }
       }
 
       if (data.clonedWorkspace && typeof data.clonedWorkspace === 'object') {
@@ -1681,6 +1772,7 @@ export default function App() {
         exitCode: typeof data.exitCode === 'number' ? data.exitCode : 0,
         newCwd: typeof data.newCwd === 'string' ? data.newCwd : undefined,
         clear: Boolean(data.clear),
+        killed: Boolean(data.killed),
       };
     },
     [
@@ -1699,17 +1791,35 @@ export default function App() {
     ]
   );
 
-  const handleRunPythonFile = useCallback(
-    (filePath: string) => {
+  const handleRunFile = useCallback(
+    async (filePath: string, customCommand?: string) => {
+      const targetFile = files[filePath];
+      if (!targetFile) return;
+
+      // Auto-save dirty file before running
+      if (targetFile.content !== targetFile.originalContent) {
+        await handleSaveFile(filePath);
+      }
+
+      const cmdToRun = resolveRunCommand(
+        filePath,
+        targetFile.language,
+        customCommand ?? customRunCommands[filePath]
+      );
+      if (!cmdToRun) {
+        showToast(`No default run configuration for ${filePath}`);
+        return;
+      }
+
       setShowBottomPanel(true);
       setBottomPanelTab('terminal');
       setQueuedTerminalCmd({
         nonce: Date.now(),
-        command: `python3 "${filePath}"`,
+        command: cmdToRun,
         cwd: '',
       });
     },
-    []
+    [files, customRunCommands, handleSaveFile, showToast]
   );
 
   const handleReplaceAllInWorkspace = useCallback(
@@ -3047,7 +3157,7 @@ export default function App() {
                       return [...prev, { ...ext, installed: true, enabled: true }];
                     });
                     showToast(`Installed extension: ${ext.name}`);
-                    appendLog(`Installed VS Code extension ${ext.id} (${ext.name})`);
+                    appendLog(`Installed extension ${ext.id} (${ext.name})`);
                   }}
                   onToggleEnable={(id) => {
                     setExtensions((prev) =>
@@ -3100,6 +3210,8 @@ export default function App() {
               searchTriggerNonce={editorSearchTriggerNonce}
               pythonExtensionEnabled={pythonExtensionEnabled}
               previewSession={previewSession}
+              isTerminalRunning={Boolean(runningTerminalSessionId)}
+              customRunCommands={customRunCommands}
               onFocusPane={() => setFocusedPane('primary')}
               onSelectTab={(id) => setPrimaryActiveTabId(id)}
               onCloseTab={(id) => closeTab('primary', id)}
@@ -3116,7 +3228,15 @@ export default function App() {
               onCursorChange={(line, column) => setCursorPos({ line, column })}
               onSaveFile={handleSaveFile}
               onFormatFile={handleFormatFile}
-              onRunPythonFile={handleRunPythonFile}
+              onRunFile={(p, cmd) => void handleRunFile(p, cmd)}
+              onStopRun={() => {
+                if (runningTerminalSessionId) {
+                  void handleStopWorkspaceCommand(runningTerminalSessionId);
+                }
+              }}
+              onSetCustomRunCommand={(p, cmd) =>
+                setCustomRunCommands((prev) => ({ ...prev, [p]: cmd }))
+              }
               onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
               onCloseWorkspace={handleCloseFolder}
               onNewFile={() =>
@@ -3148,6 +3268,8 @@ export default function App() {
                 searchTriggerNonce={editorSearchTriggerNonce}
                 pythonExtensionEnabled={pythonExtensionEnabled}
                 previewSession={previewSession}
+                isTerminalRunning={Boolean(runningTerminalSessionId)}
+                customRunCommands={customRunCommands}
                 onFocusPane={() => setFocusedPane('secondary')}
                 onSelectTab={(id) => setSecondaryActiveTabId(id)}
                 onCloseTab={(id) => closeTab('secondary', id)}
@@ -3164,7 +3286,15 @@ export default function App() {
                 onCursorChange={(line, column) => setCursorPos({ line, column })}
                 onSaveFile={handleSaveFile}
                 onFormatFile={handleFormatFile}
-                onRunPythonFile={handleRunPythonFile}
+                onRunFile={(p, cmd) => void handleRunFile(p, cmd)}
+                onStopRun={() => {
+                  if (runningTerminalSessionId) {
+                    void handleStopWorkspaceCommand(runningTerminalSessionId);
+                  }
+                }}
+                onSetCustomRunCommand={(p, cmd) =>
+                  setCustomRunCommands((prev) => ({ ...prev, [p]: cmd }))
+                }
                 onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
                 onCloseWorkspace={handleCloseFolder}
                 onNewFile={() =>
@@ -3213,6 +3343,8 @@ export default function App() {
                 setJumpTarget({ path, line, column, nonce: Date.now() });
               }}
               onRunWorkspaceCommand={handleExecuteWorkspaceCommand}
+              onStopWorkspaceCommand={handleStopWorkspaceCommand}
+              onTerminalRunningChange={setRunningTerminalSessionId}
               onClearOutput={() => setOutputLogs([])}
               onAddPort={(entry) => {
                 setCustomForwardedPorts((prev) => [...prev, entry]);

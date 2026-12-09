@@ -84,7 +84,7 @@ When the user asks how to get a Gemini API key, wants to add Gemini AI to their 
      - PII isolation & bounded queries
   2) Call \`propose_firebase_setup\` with the complete proposed \`projectId\`, \`projectName\`, \`platform\`, \`firestoreRules\`, \`blueprintJson\`, \`firebaseConfigJson\`, \`sdkInitPath\`, \`sdkInitContent\`, and \`cliCommands\`.
   3) Present the exact \`firestore.rules\` and Firebase setup clearly for the user to review and click **"Agree to Rules & Connect Firebase"**.
-  4) Do NOT declare Firebase connected until the user approves the Rules Agreement card (and if they ask to execute Firebase CLI commands like \`npx firebase-tools projects:create <id>\` or \`npx firebase-tools deploy --only firestore:rules\`, stage them with \`propose_run_command\` for user permission).
+  4) Do NOT declare Firebase connected until the user approves the Rules Agreement prompt (and if they ask to execute Firebase CLI commands like \`npx firebase-tools projects:create <id>\` or \`npx firebase-tools deploy --only firestore:rules\`, stage them with \`propose_run_command\` for user permission).
   5) When initializing Firebase SDK in TypeScript/React: ALWAYS use \`getFirestore(app, firebaseConfig.firestoreDatabaseId)\`, \`signInWithPopup\`, \`onAuthStateChanged\`, bounded \`limit(...)\` queries, and structured error handling.
 
 5. RICH CHAT FORMATTING CAPABILITIES:

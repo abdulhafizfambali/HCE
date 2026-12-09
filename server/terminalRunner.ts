@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -13,6 +13,11 @@ import {
   type ClonedWorkspaceResult,
 } from './gitWorkspace.ts';
 import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
+import {
+  buildSafeSpawnCommand,
+  detectWorkspaceVenv,
+  resolveExecutable,
+} from './toolchain.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -33,6 +38,8 @@ export interface TerminalExecResponse {
   exitCode: number;
   newCwd: string;
   clear?: boolean;
+  killed?: boolean;
+  timedOut?: boolean;
   updatedFiles: WorkspaceFile[];
   deletedPaths: string[];
   createdFolders: string[];
@@ -54,9 +61,16 @@ export interface TerminalExecResponse {
   };
 }
 
+export interface TerminalStreamCallbacks {
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+  onPhase?: (message: string) => void;
+}
+
 const ALLOWED_BINARIES = new Set([
   'python3',
   'python',
+  'py',
   'node',
   'npm',
   'npx',
@@ -74,6 +88,7 @@ const ALLOWED_BINARIES = new Set([
   'cp',
   'mv',
   'which',
+  'where',
   'pytest',
   'pip',
   'pip3',
@@ -84,6 +99,13 @@ const ALLOWED_BINARIES = new Set([
   'whoami',
   'printf',
   'tsc',
+  'tsx',
+  'vitest',
+  'jest',
+  'g++',
+  'clang++',
+  'gcc',
+  'clang',
   'gradle',
   'javac',
   'java',
@@ -92,11 +114,24 @@ const ALLOWED_BINARIES = new Set([
 ]);
 
 const TOOLCHAIN_AVAILABILITY_HINTS: Record<string, string> = {
-  gradle: 'Gradle / Android SDK is not installed in this Linux container. Use `build_deliverable_package` with target "android-apk" to bundle a validated Android Gradle & GitHub Actions APK build kit, or run locally with Android Studio.',
-  javac: 'Java JDK (javac) is not installed in this Linux container.',
-  java: 'Java Runtime (java) is not installed in this Linux container.',
-  pyinstaller: 'PyInstaller is not installed in this Linux container. Use `build_deliverable_package` with target "desktop-python" or "windows-exe" to bundle a validated PyInstaller + Inno Setup installer kit for Desktop.',
-  makensis: 'NSIS (makensis) is not installed in this Linux container. Use `build_deliverable_package` with target "windows-exe" to generate the NSIS/Inno Setup Windows installer kit.',
+  python:
+    'Python interpreter was not found on this machine. Install Python 3 from https://www.python.org/downloads/ (or create a .venv in your workspace).',
+  python3:
+    'Python 3 interpreter was not found on this machine. Install Python 3 from https://www.python.org/downloads/ (or create a .venv in your workspace).',
+  pip: 'pip is not installed in the active Python environment. On Windows, run `python -m ensurepip --upgrade` or reinstall Python with pip selected.',
+  pip3: 'pip3 is not installed in the active Python environment. Try `python -m ensurepip --upgrade` or `python -m pip`.',
+  'g++':
+    'C++ compiler (g++) is not installed on this machine. Install MinGW-w64 / MSYS2 / GCC (Windows) or g++ / build-essential (Linux/macOS).',
+  'clang++': 'C++ compiler (clang++) is not installed on this machine.',
+  gcc: 'C compiler (gcc) is not installed on this machine.',
+  javac: 'Java JDK compiler (javac) is not installed on this machine. Install JDK 17+ to compile Java files.',
+  java: 'Java Runtime (java) is not installed on this machine.',
+  gradle:
+    'Gradle / Android SDK is not installed on this host. Use `build_deliverable_package` with target "android-apk" to bundle an Android Gradle & GitHub Actions APK build kit, or install Android Studio + Gradle locally.',
+  pyinstaller:
+    'PyInstaller is not installed on this host. Run `pip install pyinstaller` or use `build_deliverable_package` with target "desktop-python".',
+  makensis:
+    'NSIS (makensis) is not installed on this host. Use `build_deliverable_package` with target "windows-exe" to generate an installer kit.',
 };
 
 const COMMAND_ALIASES: Record<string, { cmd: string; prependArgs?: string[] }> = {
@@ -127,6 +162,84 @@ const COMMAND_ALIASES: Record<string, { cmd: string; prependArgs?: string[] }> =
   sl: { cmd: 'cd' },
   'Write-Output': { cmd: 'echo' },
 };
+
+const SANDBOX_BASE_DIR = path.join(os.tmpdir(), 'hce-terminal-sandboxes');
+const SANDBOX_TTL_MS = 4 * 60 * 60 * 1000;
+const SYNC_MANIFEST_FILENAME = '.hce-sync-manifest.json';
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+
+interface ActiveProcessEntry {
+  child: ChildProcess;
+  pid: number;
+  killRequested: boolean;
+  startedAt: number;
+}
+
+const activeTerminalProcesses = new Map<string, ActiveProcessEntry>();
+
+async function terminateProcessTree(entry: ActiveProcessEntry): Promise<void> {
+  entry.killRequested = true;
+  const pid = entry.pid;
+  if (!pid || pid <= 0) return;
+
+  if (process.platform === 'win32') {
+    try {
+      await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        timeout: 4000,
+        windowsHide: true,
+      });
+      return;
+    } catch {
+      try {
+        entry.child.kill('SIGTERM');
+      } catch {
+        // already exited
+      }
+    }
+    return;
+  }
+
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      entry.child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  if (entry.child.exitCode === null && entry.child.signalCode === null) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        entry.child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export async function killWorkspaceProcess(
+  sessionId: string
+): Promise<{ killed: boolean; pid?: number }> {
+  const entry = activeTerminalProcesses.get(sessionId);
+  if (!entry) {
+    return { killed: false };
+  }
+  const pid = entry.pid;
+  await terminateProcessTree(entry);
+  return { killed: true, pid };
+}
+
+export async function killAllWorkspaceProcesses(): Promise<void> {
+  const entries = Array.from(activeTerminalProcesses.values());
+  await Promise.all(entries.map((entry) => terminateProcessTree(entry)));
+  activeTerminalProcesses.clear();
+}
 
 export function resolveConfinedWorkspacePath(rootDir: string, relativePath: string): string {
   const normalizedBase = path.resolve(rootDir);
@@ -182,6 +295,7 @@ const READ_ONLY_COMMANDS = new Set([
   'pwd',
   'tree',
   'which',
+  'where',
   'date',
   'uname',
   'whoami',
@@ -375,7 +489,16 @@ export function parseCommandSegments(rawCommand: string): ParsedCommandSegment[]
   });
 }
 
-const SAFE_PYTHON_MODULES = new Set(['unittest', 'py_compile', 'doctest', 'pytest', 'json.tool']);
+const SAFE_PYTHON_MODULES = new Set([
+  'unittest',
+  'py_compile',
+  'doctest',
+  'pytest',
+  'json.tool',
+  'venv',
+  'pip',
+  'ensurepip',
+]);
 
 function validateGitArgsForSandbox(args: string[]): void {
   for (let i = 0; i < args.length; i++) {
@@ -393,6 +516,11 @@ function validateGitArgsForSandbox(args: string[]): void {
       throw new Error(`Restricted git flag "${a}" is disabled for workspace safety.`);
     }
   }
+}
+
+function isWorkspaceCompiledBinaryInvocation(cmd: string): boolean {
+  const normalized = cmd.replace(/\\/g, '/');
+  return normalized.startsWith('./') || normalized.startsWith('.hce-bin/');
 }
 
 export function validateArgsForSandbox(
@@ -414,7 +542,7 @@ export function validateArgsForSandbox(
     validateGitArgsForSandbox(args);
   }
 
-  if (cmd === 'python3' || cmd === 'python') {
+  if (cmd === 'python3' || cmd === 'python' || cmd === 'py') {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
       if (
@@ -427,7 +555,7 @@ export function validateArgsForSandbox(
         arg.startsWith('--command=')
       ) {
         throw new Error(
-          `Inline or interactive Python execution flag "${arg}" is blocked. Write code to a workspace .py file and run python3 <file.py> instead.`
+          `Inline or interactive Python execution flag "${arg}" is blocked. Write code to a workspace .py file and run python <file.py> instead.`
         );
       }
       if (arg === '-m' || arg.startsWith('-m')) {
@@ -474,6 +602,9 @@ export function validateArgsForSandbox(
     }
   }
 
+  // Pip arguments allow package specs (==, >=, <=, extras) but still block path traversal
+  const isPipCmd = cmd === 'pip' || cmd === 'pip3' || ((cmd === 'python' || cmd === 'python3') && args[0] === '-m' && args[1] === 'pip');
+
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg.startsWith('-')) {
@@ -484,6 +615,10 @@ export function validateArgsForSandbox(
           validatePathTokenInSandbox(flagValue, sandboxRoot, cwdDir);
         }
       }
+      continue;
+    }
+
+    if (isPipCmd && !arg.includes('/') && !arg.includes('\\') && !arg.includes('..')) {
       continue;
     }
 
@@ -505,7 +640,7 @@ function validatePathTokenInSandbox(token: string, sandboxRoot: string, cwdDir: 
   }
 }
 
-const SKIP_SYNC_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv']);
+const SKIP_SYNC_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv', '.hce-bin']);
 
 async function snapshotSandboxFiles(rootDir: string): Promise<Map<string, string>> {
   const map = new Map<string, string>();
@@ -514,6 +649,7 @@ async function snapshotSandboxFiles(rootDir: string): Promise<Map<string, string
     const entries = await fs.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
+      if (entry.name === SYNC_MANIFEST_FILENAME) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       const full = resolveConfinedWorkspacePath(rootDir, rel);
       if (entry.isDirectory()) {
@@ -536,7 +672,7 @@ async function snapshotSandboxFiles(rootDir: string): Promise<Map<string, string
 async function buildDirectoryTree(dir: string, prefix = ''): Promise<string[]> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
-  const visible = entries.filter((e) => !SKIP_SYNC_DIRS.has(e.name));
+  const visible = entries.filter((e) => !SKIP_SYNC_DIRS.has(e.name) && e.name !== SYNC_MANIFEST_FILENAME);
   const lines: string[] = [];
   for (let i = 0; i < visible.length; i++) {
     const entry = visible[i];
@@ -552,6 +688,360 @@ async function buildDirectoryTree(dir: string, prefix = ''): Promise<string[]> {
   return lines;
 }
 
+async function pruneOldSandboxes(): Promise<void> {
+  try {
+    const entries = await fs.readdir(SANDBOX_BASE_DIR, { withFileTypes: true });
+    const cutoff = Date.now() - SANDBOX_TTL_MS;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const dirPath = path.join(SANDBOX_BASE_DIR, entry.name);
+      try {
+        const stat = await fs.stat(dirPath);
+        if (stat.mtimeMs < cutoff) {
+          await fs.rm(dirPath, { recursive: true, force: true }).catch(() => undefined);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // base dir may not exist yet
+  }
+}
+
+export async function cleanupWorkspaceSandboxes(): Promise<void> {
+  await killAllWorkspaceProcesses();
+  await fs.rm(SANDBOX_BASE_DIR, { recursive: true, force: true }).catch(() => undefined);
+}
+
+async function syncWorkspaceFilesToPersistentSandbox(params: {
+  sandboxParent: string;
+  sandboxRoot: string;
+  files: IncomingTerminalFile[];
+  folders: string[];
+}): Promise<Map<string, string>> {
+  await fs.mkdir(params.sandboxRoot, { recursive: true });
+  const realSandboxRoot = await fs.realpath(params.sandboxRoot);
+  const manifestPath = path.join(params.sandboxParent, SYNC_MANIFEST_FILENAME);
+
+  let prevSynced = new Set<string>();
+  try {
+    const rawManifest = await fs.readFile(manifestPath, 'utf8');
+    const parsed = JSON.parse(rawManifest) as { files?: unknown };
+    if (Array.isArray(parsed.files)) {
+      prevSynced = new Set(parsed.files.filter((x): x is string => typeof x === 'string'));
+    }
+  } catch {
+    prevSynced = new Set<string>();
+  }
+
+  const originalMap = new Map<string, string>();
+  const nextSynced = new Set<string>();
+
+  for (const f of params.files) {
+    if (!f.path || f.content.length > 1_000_000) continue;
+    const checkedPath = validateWorkspaceRelativePath(f.path);
+    if (!checkedPath.ok) {
+      throw new Error(checkedPath.error);
+    }
+    const full = resolveConfinedWorkspacePath(params.sandboxRoot, checkedPath.path);
+    await assertRealPathWithinSandbox(realSandboxRoot, full);
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    await fs.writeFile(full, f.content, 'utf8');
+    originalMap.set(checkedPath.path, f.content);
+    nextSynced.add(checkedPath.path);
+  }
+
+  // Delete previously synced source files removed from IDE without touching .venv / node_modules / build artifacts
+  for (const oldRel of prevSynced) {
+    if (!nextSynced.has(oldRel)) {
+      try {
+        const checkedOld = validateWorkspaceRelativePath(oldRel);
+        if (checkedOld.ok) {
+          const oldAbs = resolveConfinedWorkspacePath(params.sandboxRoot, checkedOld.path);
+          await assertRealPathWithinSandbox(realSandboxRoot, oldAbs);
+          await fs.rm(oldAbs, { force: true }).catch(() => undefined);
+        }
+      } catch {
+        // ignore stale invalid entries
+      }
+    }
+  }
+
+  for (const folder of params.folders) {
+    const checkedFolder = validateWorkspaceRelativePath(folder, { allowEmpty: true });
+    if (!checkedFolder.ok) {
+      throw new Error(checkedFolder.error);
+    }
+    if (!checkedFolder.path) continue;
+    const full = resolveConfinedWorkspacePath(params.sandboxRoot, checkedFolder.path);
+    await assertRealPathWithinSandbox(realSandboxRoot, full);
+    await fs.mkdir(full, { recursive: true });
+  }
+
+  await fs.writeFile(
+    manifestPath,
+    JSON.stringify({ updatedAt: Date.now(), files: Array.from(nextSynced) }),
+    'utf8'
+  );
+
+  return originalMap;
+}
+
+// Built-in Node fallbacks for basic POSIX/PowerShell file commands when absent on Windows
+async function runBuiltinFileCommandFallback(params: {
+  cmd: string;
+  args: string[];
+  sandboxRoot: string;
+  realSandboxRoot: string;
+  currentAbsCwd: string;
+}): Promise<{ handled: boolean; stdout: string; stderr: string; exitCode: number }> {
+  const { cmd, args, realSandboxRoot, currentAbsCwd } = params;
+
+  if (cmd === 'ls') {
+    const flags = args.filter((a) => a.startsWith('-')).join('');
+    const targetArg = args.find((a) => !a.startsWith('-')) ?? '.';
+    const targetAbs = resolveConfinedWorkspacePath(
+      params.sandboxRoot,
+      path.relative(params.sandboxRoot, path.resolve(currentAbsCwd, targetArg)) || '.'
+    );
+    await assertRealPathWithinSandbox(realSandboxRoot, targetAbs);
+    const entries = await fs.readdir(targetAbs, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const showAll = flags.includes('a');
+    const visible = entries.filter((e) => showAll || !e.name.startsWith('.'));
+    if (flags.includes('l')) {
+      const lines = await Promise.all(
+        visible.map(async (e) => {
+          const st = await fs.stat(path.join(targetAbs, e.name)).catch(() => null);
+          const typeChar = e.isDirectory() ? 'd' : '-';
+          const sizeStr = String(st?.size ?? 0).padStart(8, ' ');
+          return `${typeChar}rwxr-xr-x ${sizeStr} ${e.name}${e.isDirectory() ? '/' : ''}`;
+        })
+      );
+      return { handled: true, stdout: lines.join('\n'), stderr: '', exitCode: 0 };
+    }
+    return {
+      handled: true,
+      stdout: visible.map((e) => `${e.name}${e.isDirectory() ? '/' : ''}`).join('  '),
+      stderr: '',
+      exitCode: 0,
+    };
+  }
+
+  if (cmd === 'cat') {
+    const files = args.filter((a) => !a.startsWith('-'));
+    if (files.length === 0) {
+      return { handled: true, stdout: '', stderr: 'cat: missing file operand', exitCode: 1 };
+    }
+    const out: string[] = [];
+    for (const f of files) {
+      const abs = resolveConfinedWorkspacePath(
+        params.sandboxRoot,
+        path.relative(params.sandboxRoot, path.resolve(currentAbsCwd, f))
+      );
+      await assertRealPathWithinSandbox(realSandboxRoot, abs);
+      out.push(await fs.readFile(abs, 'utf8'));
+    }
+    return { handled: true, stdout: out.join('\n'), stderr: '', exitCode: 0 };
+  }
+
+  if (cmd === 'mkdir') {
+    const dirs = args.filter((a) => !a.startsWith('-'));
+    for (const d of dirs) {
+      const abs = resolveConfinedWorkspacePath(
+        params.sandboxRoot,
+        path.relative(params.sandboxRoot, path.resolve(currentAbsCwd, d))
+      );
+      await assertRealPathWithinSandbox(realSandboxRoot, abs);
+      await fs.mkdir(abs, { recursive: true });
+    }
+    return { handled: true, stdout: '', stderr: '', exitCode: 0 };
+  }
+
+  if (cmd === 'touch') {
+    const files = args.filter((a) => !a.startsWith('-'));
+    for (const f of files) {
+      const abs = resolveConfinedWorkspacePath(
+        params.sandboxRoot,
+        path.relative(params.sandboxRoot, path.resolve(currentAbsCwd, f))
+      );
+      await assertRealPathWithinSandbox(realSandboxRoot, abs);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      try {
+        await fs.access(abs);
+        const now = new Date();
+        await fs.utimes(abs, now, now);
+      } catch {
+        await fs.writeFile(abs, '', 'utf8');
+      }
+    }
+    return { handled: true, stdout: '', stderr: '', exitCode: 0 };
+  }
+
+  if (cmd === 'rm') {
+    const recursive = args.some((a) => a.startsWith('-') && (a.includes('r') || a.includes('R')));
+    const force = args.some((a) => a.startsWith('-') && a.includes('f'));
+    const targets = args.filter((a) => !a.startsWith('-'));
+    for (const t of targets) {
+      const abs = resolveConfinedWorkspacePath(
+        params.sandboxRoot,
+        path.relative(params.sandboxRoot, path.resolve(currentAbsCwd, t))
+      );
+      if (abs === path.resolve(params.sandboxRoot)) {
+        return { handled: true, stdout: '', stderr: 'rm: refusing to delete project root', exitCode: 1 };
+      }
+      await assertRealPathWithinSandbox(realSandboxRoot, abs);
+      await fs.rm(abs, { recursive, force });
+    }
+    return { handled: true, stdout: '', stderr: '', exitCode: 0 };
+  }
+
+  if (cmd === 'mv' || cmd === 'cp') {
+    const positional = args.filter((a) => !a.startsWith('-'));
+    if (positional.length < 2) {
+      return { handled: true, stdout: '', stderr: `${cmd}: missing source or destination`, exitCode: 1 };
+    }
+    const srcAbs = resolveConfinedWorkspacePath(
+      params.sandboxRoot,
+      path.relative(params.sandboxRoot, path.resolve(currentAbsCwd, positional[0]))
+    );
+    const dstAbs = resolveConfinedWorkspacePath(
+      params.sandboxRoot,
+      path.relative(params.sandboxRoot, path.resolve(currentAbsCwd, positional[1]))
+    );
+    await assertRealPathWithinSandbox(realSandboxRoot, srcAbs);
+    await assertRealPathWithinSandbox(realSandboxRoot, dstAbs);
+    await fs.mkdir(path.dirname(dstAbs), { recursive: true });
+    if (cmd === 'mv') {
+      await fs.rename(srcAbs, dstAbs);
+    } else {
+      await fs.cp(srcAbs, dstAbs, { recursive: true });
+    }
+    return { handled: true, stdout: '', stderr: '', exitCode: 0 };
+  }
+
+  return { handled: false, stdout: '', stderr: '', exitCode: 127 };
+}
+
+async function spawnStreamedSegment(params: {
+  sessionId: string;
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  captureOnlyStdout?: boolean;
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+}): Promise<{ stdout: string; stderr: string; exitCode: number; killed: boolean; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const child = spawn(params.command, params.args, {
+      cwd: params.cwd,
+      env: params.env,
+      windowsHide: true,
+      windowsVerbatimArguments: params.windowsVerbatimArguments,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const entry: ActiveProcessEntry = {
+      child,
+      pid: child.pid ?? 0,
+      killRequested: false,
+      startedAt: Date.now(),
+    };
+    activeTerminalProcesses.set(params.sessionId, entry);
+
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let outputTruncated = false;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void terminateProcessTree(entry);
+    }, params.timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      if (stdoutBytes < MAX_OUTPUT_BYTES) {
+        const remaining = MAX_OUTPUT_BYTES - stdoutBytes;
+        const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining).toString('utf8') : text;
+        stdoutBytes += Buffer.byteLength(slice, 'utf8');
+        stdoutBuf += slice;
+        if (!params.captureOnlyStdout) {
+          params.onStdout?.(slice);
+        }
+      } else if (!outputTruncated) {
+        outputTruncated = true;
+        const notice = '\n[Output truncated at 1 MB limit]';
+        stderrBuf += notice;
+        params.onStderr?.(notice);
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      if (stderrBytes < MAX_OUTPUT_BYTES) {
+        const remaining = MAX_OUTPUT_BYTES - stderrBytes;
+        const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining).toString('utf8') : text;
+        stderrBytes += Buffer.byteLength(slice, 'utf8');
+        stderrBuf += slice;
+        params.onStderr?.(slice);
+      }
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      activeTerminalProcesses.delete(params.sessionId);
+      const errMsg = err.message || 'Process spawn failed.';
+      params.onStderr?.(errMsg);
+      resolve({
+        stdout: stdoutBuf,
+        stderr: stderrBuf ? `${stderrBuf}\n${errMsg}` : errMsg,
+        exitCode: 1,
+        killed: entry.killRequested,
+        timedOut,
+      });
+    });
+
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      activeTerminalProcesses.delete(params.sessionId);
+      if (timedOut) {
+        const msg = `\nProcess timed out after ${Math.round(params.timeoutMs / 1000)}s.`;
+        stderrBuf += msg;
+        params.onStderr?.(msg);
+      } else if (entry.killRequested) {
+        const msg = '\nProcess stopped by user (SIGINT/SIGTERM).';
+        stderrBuf += msg;
+        params.onStderr?.(msg);
+      }
+      const normalizedExit =
+        typeof code === 'number'
+          ? code
+          : entry.killRequested
+            ? 130
+            : timedOut
+              ? 124
+              : signal
+                ? 1
+                : 0;
+      resolve({
+        stdout: stdoutBuf,
+        stderr: stderrBuf,
+        exitCode: normalizedExit,
+        killed: entry.killRequested,
+        timedOut,
+      });
+    });
+  });
+}
+
 export async function runWorkspaceCommand(params: {
   sessionId: string;
   workspaceName: string;
@@ -560,6 +1050,7 @@ export async function runWorkspaceCommand(params: {
   files: IncomingTerminalFile[];
   folders: string[];
   timeoutMs?: number;
+  callbacks?: TerminalStreamCallbacks;
   gitContext?: {
     repoUrl: string;
     branch?: string;
@@ -584,235 +1075,246 @@ export async function runWorkspaceCommand(params: {
     };
   }
 
+  void pruneOldSandboxes();
+
   const safeProjectName =
     (params.workspaceName || 'workspace').replace(/[^A-Za-z0-9._-]/g, '_') || 'workspace';
-  const sessionHash = crypto.createHash('sha256').update(params.sessionId || 'default').digest('hex').slice(0, 12);
-  const sandboxParent = path.join(os.tmpdir(), 'hce-terminal-sandboxes', sessionHash);
+  const sessionHash = crypto
+    .createHash('sha256')
+    .update(params.sessionId || 'default')
+    .digest('hex')
+    .slice(0, 16);
+  const sandboxParent = path.join(SANDBOX_BASE_DIR, sessionHash);
   const sandboxRoot = path.join(sandboxParent, safeProjectName);
 
-  await fs.rm(sandboxParent, { recursive: true, force: true }).catch(() => undefined);
-  await fs.mkdir(sandboxRoot, { recursive: true });
+  const originalMap = await syncWorkspaceFilesToPersistentSandbox({
+    sandboxParent,
+    sandboxRoot,
+    files: params.files,
+    folders: params.folders,
+  });
   const realSandboxRoot = await fs.realpath(sandboxRoot);
 
-  const originalMap = new Map<string, string>();
-  try {
-    for (const f of params.files) {
-      if (!f.path || f.content.length > 1_000_000) continue;
-      const checkedPath = validateWorkspaceRelativePath(f.path);
-      if (!checkedPath.ok) {
-        throw new Error(checkedPath.error);
-      }
-      const full = resolveConfinedWorkspacePath(sandboxRoot, checkedPath.path);
-      await assertRealPathWithinSandbox(realSandboxRoot, full);
-      await fs.mkdir(path.dirname(full), { recursive: true });
-      await fs.writeFile(full, f.content, 'utf8');
-      originalMap.set(checkedPath.path, f.content);
+  const checkedCwd = validateWorkspaceRelativePath(params.cwd || '', {
+    allowEmpty: true,
+    allowDotDir: true,
+  });
+  if (!checkedCwd.ok) {
+    throw new Error(checkedCwd.error);
+  }
+  let currentRelCwd = checkedCwd.path;
+  if (currentRelCwd) {
+    const checkDir = resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd);
+    await assertRealPathWithinSandbox(realSandboxRoot, checkDir);
+    await fs.mkdir(checkDir, { recursive: true });
+  }
+
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  let exitCode = 0;
+  let shouldClear = false;
+  let processKilled = false;
+  let processTimedOut = false;
+  let clonedWorkspace: ClonedWorkspaceResult | undefined;
+  let gitStatusUpdate:
+    | { repoUrl: string; branch: string; headCommit: string; headMessage: string }
+    | undefined;
+  const stagedSet = new Set<string>(params.gitContext?.stagedPaths ?? []);
+  let stageTouched = false;
+  let gitCommitCreated:
+    | { message: string; committedPaths: string[]; pushed?: boolean; commitHash?: string }
+    | undefined;
+  let activeBranch = params.gitContext?.branch || 'main';
+  let lastCommitMessage = params.gitContext?.commits?.[0]?.message || '';
+
+  const emitStdout = (text: string) => {
+    if (!text) return;
+    const clean = text.replace(/\n$/, '');
+    stdoutChunks.push(clean);
+    params.callbacks?.onStdout?.(text);
+  };
+
+  const emitStderr = (text: string) => {
+    if (!text) return;
+    const clean = text.replace(/\n$/, '');
+    stderrChunks.push(clean);
+    params.callbacks?.onStderr?.(text);
+  };
+
+  for (const seg of segments) {
+    const currentAbsCwd = currentRelCwd
+      ? resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd)
+      : sandboxRoot;
+
+    if (seg.cmd === 'clear') {
+      shouldClear = true;
+      continue;
     }
-    for (const folder of params.folders) {
-      const checkedFolder = validateWorkspaceRelativePath(folder, { allowEmpty: true });
-      if (!checkedFolder.ok) {
-        throw new Error(checkedFolder.error);
-      }
-      if (!checkedFolder.path) continue;
-      const full = resolveConfinedWorkspacePath(sandboxRoot, checkedFolder.path);
-      await assertRealPathWithinSandbox(realSandboxRoot, full);
-      await fs.mkdir(full, { recursive: true });
+
+    if (seg.cmd === 'pwd') {
+      const display = currentRelCwd ? `/${safeProjectName}/${currentRelCwd}` : `/${safeProjectName}`;
+      emitStdout(`${display}\n`);
+      continue;
     }
 
-    const checkedCwd = validateWorkspaceRelativePath(params.cwd || '', {
-      allowEmpty: true,
-      allowDotDir: true,
-    });
-    if (!checkedCwd.ok) {
-      throw new Error(checkedCwd.error);
+    if (seg.cmd === 'env' || seg.cmd === 'printenv') {
+      const venvInfo = await detectWorkspaceVenv(sandboxRoot);
+      const lines = [
+        `TERM_PROGRAM=HafizCodeEditor`,
+        `TERM_PROGRAM_VERSION=1.0`,
+        `SHELL=${process.platform === 'win32' ? 'hce-terminal' : 'hce-bash'}`,
+        `PWD=/${safeProjectName}${currentRelCwd ? `/${currentRelCwd}` : ''}`,
+        `LANG=C.UTF-8`,
+        venvInfo ? `VIRTUAL_ENV=${venvInfo.venvDir}` : '',
+      ].filter(Boolean);
+      emitStdout(`${lines.join('\n')}\n`);
+      continue;
     }
-    let currentRelCwd = checkedCwd.path;
-    if (currentRelCwd) {
-      const checkDir = resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd);
-      await assertRealPathWithinSandbox(realSandboxRoot, checkDir);
-      await fs.mkdir(checkDir, { recursive: true });
-    }
 
-    const stdoutChunks: string[] = [];
-    const stderrChunks: string[] = [];
-    let exitCode = 0;
-    let shouldClear = false;
-    let clonedWorkspace: ClonedWorkspaceResult | undefined;
-    let gitStatusUpdate:
-      | { repoUrl: string; branch: string; headCommit: string; headMessage: string }
-      | undefined;
-    let stagedSet = new Set<string>(params.gitContext?.stagedPaths ?? []);
-    let stageTouched = false;
-    let gitCommitCreated:
-      | { message: string; committedPaths: string[]; pushed?: boolean; commitHash?: string }
-      | undefined;
-    let activeBranch = params.gitContext?.branch || 'main';
-    let lastCommitMessage = params.gitContext?.commits?.[0]?.message || '';
-
-    for (const seg of segments) {
-      const currentAbsCwd = currentRelCwd
-        ? resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd)
-        : sandboxRoot;
-
-      if (seg.cmd === 'clear') {
-        shouldClear = true;
-        continue;
+    if (seg.cmd === 'which' || seg.cmd === 'where') {
+      const targets = seg.args.filter((a) => !a.startsWith('-'));
+      if (targets.length === 0) {
+        emitStderr(`${seg.cmd}: missing command name\n`);
+        exitCode = 1;
+        break;
       }
-
-      if (seg.cmd === 'pwd') {
-        const display = currentRelCwd ? `/${safeProjectName}/${currentRelCwd}` : `/${safeProjectName}`;
-        stdoutChunks.push(display);
-        continue;
-      }
-
-      if (seg.cmd === 'env' || seg.cmd === 'printenv') {
-        stdoutChunks.push(
-          [
-            `TERM_PROGRAM=HafizCodeEditor`,
-            `TERM_PROGRAM_VERSION=1.0`,
-            `SHELL=hce-bash`,
-            `PWD=/${safeProjectName}${currentRelCwd ? `/${currentRelCwd}` : ''}`,
-            `LANG=C.UTF-8`,
-          ].join('\n')
-        );
-        continue;
-      }
-
-      if (seg.cmd === 'tree') {
-        const targetRel = seg.args[0] ? (currentRelCwd ? `${currentRelCwd}/${seg.args[0]}` : seg.args[0]) : currentRelCwd;
-        const targetAbs = targetRel ? resolveConfinedWorkspacePath(sandboxRoot, targetRel) : sandboxRoot;
-        await assertRealPathWithinSandbox(realSandboxRoot, targetAbs);
-        const treeLines = await buildDirectoryTree(targetAbs);
-        stdoutChunks.push([targetRel || '.', ...treeLines].join('\n'));
-        continue;
-      }
-
-      if (seg.cmd === 'echo') {
-        const outText = seg.args.join(' ');
-        if (seg.redirectOut) {
-          const target = resolveConfinedWorkspacePath(
-            sandboxRoot,
-            currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
-          );
-          await assertRealPathWithinSandbox(realSandboxRoot, target);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          if (seg.redirectOut.append) {
-            await fs.appendFile(target, `${outText}\n`, 'utf8');
-          } else {
-            await fs.writeFile(target, `${outText}\n`, 'utf8');
-          }
+      const foundPaths: string[] = [];
+      let allFound = true;
+      for (const t of targets) {
+        const resolved = await resolveExecutable(t, { sandboxRoot, cwd: currentAbsCwd });
+        if (resolved) {
+          foundPaths.push(resolved.resolvedPath);
         } else {
-          stdoutChunks.push(outText);
+          allFound = false;
+          emitStderr(`${t}: not found\n`);
         }
+      }
+      if (foundPaths.length > 0) {
+        emitStdout(`${foundPaths.join('\n')}\n`);
+      }
+      if (!allFound) {
+        exitCode = 1;
+        break;
+      }
+      continue;
+    }
+
+    if (seg.cmd === 'tree') {
+      const targetRel = seg.args[0]
+        ? currentRelCwd
+          ? `${currentRelCwd}/${seg.args[0]}`
+          : seg.args[0]
+        : currentRelCwd;
+      const targetAbs = targetRel ? resolveConfinedWorkspacePath(sandboxRoot, targetRel) : sandboxRoot;
+      await assertRealPathWithinSandbox(realSandboxRoot, targetAbs);
+      const treeLines = await buildDirectoryTree(targetAbs);
+      emitStdout(`${[targetRel || '.', ...treeLines].join('\n')}\n`);
+      continue;
+    }
+
+    if (seg.cmd === 'echo') {
+      const outText = seg.args.join(' ');
+      if (seg.redirectOut) {
+        const target = resolveConfinedWorkspacePath(
+          sandboxRoot,
+          currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
+        );
+        await assertRealPathWithinSandbox(realSandboxRoot, target);
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        if (seg.redirectOut.append) {
+          await fs.appendFile(target, `${outText}\n`, 'utf8');
+        } else {
+          await fs.writeFile(target, `${outText}\n`, 'utf8');
+        }
+      } else {
+        emitStdout(`${outText}\n`);
+      }
+      continue;
+    }
+
+    if (seg.cmd === 'cd') {
+      const target = seg.args[0] ?? '';
+      if (!target || target === '~' || target === '/' || target === '\\') {
+        currentRelCwd = '';
         continue;
       }
-
-      if (seg.cmd === 'cd') {
-        const target = seg.args[0] ?? '';
-        if (!target || target === '~' || target === '/' || target === '\\') {
-          currentRelCwd = '';
-          continue;
-        }
-        const resolvedAbs = resolveConfinedWorkspacePath(
-          sandboxRoot,
-          currentRelCwd ? `${currentRelCwd}/${target}` : target
-        );
-        await assertRealPathWithinSandbox(realSandboxRoot, resolvedAbs);
-        try {
-          const stat = await fs.stat(resolvedAbs);
-          if (!stat.isDirectory()) {
-            stderrChunks.push(`cd: not a directory: ${target}`);
-            exitCode = 1;
-            break;
-          }
-          currentRelCwd = path.relative(sandboxRoot, resolvedAbs).replace(/\\/g, '/');
-        } catch {
-          stderrChunks.push(`cd: no such file or directory: ${target}`);
+      const resolvedAbs = resolveConfinedWorkspacePath(
+        sandboxRoot,
+        currentRelCwd ? `${currentRelCwd}/${target}` : target
+      );
+      await assertRealPathWithinSandbox(realSandboxRoot, resolvedAbs);
+      try {
+        const stat = await fs.stat(resolvedAbs);
+        if (!stat.isDirectory()) {
+          emitStderr(`cd: not a directory: ${target}\n`);
           exitCode = 1;
           break;
         }
-        continue;
+        currentRelCwd = path.relative(sandboxRoot, resolvedAbs).replace(/\\/g, '/');
+      } catch {
+        emitStderr(`cd: no such file or directory: ${target}\n`);
+        exitCode = 1;
+        break;
       }
+      continue;
+    }
 
-      if (seg.cmd === 'help') {
-        stdoutChunks.push(
-          [
-            `Project Root: /${safeProjectName}`,
-            'Supported commands (VS Code Bash & PowerShell parity):',
-            '  Runtime:   python3, python, node, npm, npx, pytest, pip',
-            '  Git:       git status, git add, git reset, git commit, git push, git pull, git clone, git branch, git checkout, git log, git diff, git remote',
-            '  Files:     ls / dir, tree, cat / type, grep / findstr, head, tail, wc, find, mkdir / md, touch, rm / del, cp / copy, mv / move, cd, pwd, echo, clear / cls',
-          ].join('\n')
+    if (seg.cmd === 'help') {
+      emitStdout(
+        `${[
+          `Project Root: /${safeProjectName}`,
+          'Supported commands (Cross-Platform Developer Terminal):',
+          '  Runtimes:  python, python3, pip, pip3, pytest, node, npm, npx, tsc, tsx',
+          '  Compilers: g++, clang++, gcc, javac, java',
+          '  Git:       git status, git add, git reset, git commit, git push, git pull, git clone, git branch, git checkout, git log, git diff, git remote',
+          '  Files:     ls / dir, tree, cat / type, grep / findstr, head, tail, wc, find, mkdir / md, touch, rm / del, cp / copy, mv / move, cd, pwd, echo, which / where, clear / cls',
+        ].join('\n')}\n`
+      );
+      continue;
+    }
+
+    // Full Git subcommands
+    if (seg.cmd === 'git') {
+      validateGitArgsForSandbox(seg.args);
+      const sub = seg.args[0] ?? '';
+      const origMap = params.gitContext?.originalContents ?? {};
+      const currentFilesNow = await snapshotSandboxFiles(sandboxRoot);
+      const changedPaths = Array.from(currentFilesNow.entries())
+        .filter(([p, content]) => origMap[p] !== content)
+        .map(([p]) => p)
+        .sort();
+
+      if (!sub || sub === '--help') {
+        emitStdout(
+          'usage: git <command> [<args>]\nCommands: clone, status, add, reset, commit, push, pull, branch, checkout, switch, log, diff, remote, init\n'
         );
         continue;
       }
 
-      // Full VS Code-style Git subcommands
-      if (seg.cmd === 'git') {
-        validateGitArgsForSandbox(seg.args);
-        const sub = seg.args[0] ?? '';
-        const origMap = params.gitContext?.originalContents ?? {};
-        const currentFilesNow = await snapshotSandboxFiles(sandboxRoot);
-        const changedPaths = Array.from(currentFilesNow.entries())
-          .filter(([p, content]) => origMap[p] !== content)
-          .map(([p]) => p)
-          .sort();
+      if (sub === 'init') {
+        emitStdout(`Initialized Git repository in /${safeProjectName}/.git/ (branch: ${activeBranch})\n`);
+        continue;
+      }
 
-        if (!sub || sub === '--help') {
-          stdoutChunks.push(
-            'usage: git <command> [<args>]\nCommands: clone, status, add, reset, commit, push, pull, branch, checkout, switch, log, diff, remote, init'
-          );
-          continue;
-        }
-
-        if (sub === 'init') {
-          stdoutChunks.push(`Initialized Git repository in /${safeProjectName}/.git/ (branch: ${activeBranch})`);
-          continue;
-        }
-
-        if (sub === 'remote') {
-          if (params.gitContext?.repoUrl) {
-            if (seg.args.includes('-v')) {
-              stdoutChunks.push(
-                `origin  ${params.gitContext.repoUrl}.git (fetch)\norigin  ${params.gitContext.repoUrl}.git (push)`
-              );
-            } else {
-              stdoutChunks.push('origin');
-            }
+      if (sub === 'remote') {
+        if (params.gitContext?.repoUrl) {
+          if (seg.args.includes('-v')) {
+            emitStdout(
+              `origin  ${params.gitContext.repoUrl}.git (fetch)\norigin  ${params.gitContext.repoUrl}.git (push)\n`
+            );
           } else {
-            stdoutChunks.push('(no remote configured — clone a GitHub repo or sign in via Accounts to push)');
+            emitStdout('origin\n');
           }
-          continue;
+        } else {
+          emitStdout('(no remote configured — clone a GitHub repo or sign in via Accounts to push)\n');
         }
+        continue;
+      }
 
-        if (sub === 'branch') {
-          const newName = seg.args[1];
-          if (newName && !newName.startsWith('-')) {
-            activeBranch = newName;
-            if (params.gitContext?.repoUrl) {
-              gitStatusUpdate = {
-                repoUrl: params.gitContext.repoUrl,
-                branch: activeBranch,
-                headCommit: '',
-                headMessage: '',
-              };
-            }
-            stdoutChunks.push(`Created/selected branch '${activeBranch}'`);
-          } else {
-            stdoutChunks.push(`* ${activeBranch}`);
-          }
-          continue;
-        }
-
-        if (sub === 'checkout' || sub === 'switch') {
-          const isNew = seg.args.includes('-b') || seg.args.includes('-c');
-          const targetBranch = seg.args.filter((a, idx) => idx > 0 && !a.startsWith('-'))[0];
-          if (!targetBranch) {
-            stderrChunks.push(`usage: git ${sub} ${isNew ? '-b ' : ''}<branch>`);
-            exitCode = 1;
-            break;
-          }
-          activeBranch = targetBranch;
+      if (sub === 'branch') {
+        const newName = seg.args[1];
+        if (newName && !newName.startsWith('-')) {
+          activeBranch = newName;
           if (params.gitContext?.repoUrl) {
             gitStatusUpdate = {
               repoUrl: params.gitContext.repoUrl,
@@ -821,466 +1323,595 @@ export async function runWorkspaceCommand(params: {
               headMessage: '',
             };
           }
-          stdoutChunks.push(`Switched to ${isNew ? 'a new ' : ''}branch '${activeBranch}'`);
-          continue;
+          emitStdout(`Created/selected branch '${activeBranch}'\n`);
+        } else {
+          emitStdout(`* ${activeBranch}\n`);
         }
+        continue;
+      }
 
-        if (sub === 'status') {
-          const stagedList = changedPaths.filter((p) => stagedSet.has(p));
-          const unstagedList = changedPaths.filter((p) => !stagedSet.has(p));
-          const lines = [`On branch ${activeBranch}`];
-          if (params.gitContext?.repoUrl) {
-            lines.push(`Remote: ${params.gitContext.repoUrl}`);
+      if (sub === 'checkout' || sub === 'switch') {
+        const isNew = seg.args.includes('-b') || seg.args.includes('-c');
+        const targetBranch = seg.args.filter((a, idx) => idx > 0 && !a.startsWith('-'))[0];
+        if (!targetBranch) {
+          emitStderr(`usage: git ${sub} ${isNew ? '-b ' : ''}<branch>\n`);
+          exitCode = 1;
+          break;
+        }
+        activeBranch = targetBranch;
+        if (params.gitContext?.repoUrl) {
+          gitStatusUpdate = {
+            repoUrl: params.gitContext.repoUrl,
+            branch: activeBranch,
+            headCommit: '',
+            headMessage: '',
+          };
+        }
+        emitStdout(`Switched to ${isNew ? 'a new ' : ''}branch '${activeBranch}'\n`);
+        continue;
+      }
+
+      if (sub === 'status') {
+        const stagedList = changedPaths.filter((p) => stagedSet.has(p));
+        const unstagedList = changedPaths.filter((p) => !stagedSet.has(p));
+        const lines = [`On branch ${activeBranch}`];
+        if (params.gitContext?.repoUrl) {
+          lines.push(`Remote: ${params.gitContext.repoUrl}`);
+        }
+        if (changedPaths.length === 0) {
+          lines.push('nothing to commit, working tree clean');
+        } else {
+          if (stagedList.length > 0) {
+            lines.push('Changes to be committed:');
+            for (const p of stagedList) {
+              const label = origMap[p] === undefined ? 'new file' : 'modified';
+              lines.push(`  ${label}:   ${p}`);
+            }
           }
-          if (changedPaths.length === 0) {
-            lines.push('nothing to commit, working tree clean');
+          if (unstagedList.length > 0) {
+            lines.push('Changes not staged for commit:');
+            for (const p of unstagedList) {
+              const label = origMap[p] === undefined ? 'untracked' : 'modified';
+              lines.push(`  ${label}:   ${p}`);
+            }
+          }
+        }
+        emitStdout(`${lines.join('\n')}\n`);
+        continue;
+      }
+
+      if (sub === 'add') {
+        const targets = seg.args.slice(1);
+        if (targets.length === 0) {
+          emitStderr('Nothing specified, nothing added. Use: git add . or git add <file>\n');
+          exitCode = 1;
+          break;
+        }
+        let addedCount = 0;
+        for (const t of targets) {
+          if (t === '.' || t === '-A' || t === '--all') {
+            for (const p of changedPaths) {
+              stagedSet.add(p);
+              addedCount++;
+            }
           } else {
-            if (stagedList.length > 0) {
-              lines.push('Changes to be committed:');
-              for (const p of stagedList) {
-                const label = origMap[p] === undefined ? 'new file' : 'modified';
-                lines.push(`  ${label}:   ${p}`);
-              }
-            }
-            if (unstagedList.length > 0) {
-              lines.push('Changes not staged for commit:');
-              for (const p of unstagedList) {
-                const label = origMap[p] === undefined ? 'untracked' : 'modified';
-                lines.push(`  ${label}:   ${p}`);
-              }
-            }
-          }
-          stdoutChunks.push(lines.join('\n'));
-          continue;
-        }
-
-        if (sub === 'add') {
-          const targets = seg.args.slice(1);
-          if (targets.length === 0) {
-            stderrChunks.push('Nothing specified, nothing added. Use: git add . or git add <file>');
-            exitCode = 1;
-            break;
-          }
-          let addedCount = 0;
-          for (const t of targets) {
-            if (t === '.' || t === '-A' || t === '--all') {
-              for (const p of changedPaths) {
+            const relTarget = currentRelCwd ? `${currentRelCwd}/${t}` : t;
+            const cleanTarget = relTarget.replace(/^\.\//, '').replace(/\/+$/, '');
+            for (const p of changedPaths) {
+              if (p === cleanTarget || p.startsWith(`${cleanTarget}/`)) {
                 stagedSet.add(p);
                 addedCount++;
               }
-            } else {
-              const relTarget = currentRelCwd ? `${currentRelCwd}/${t}` : t;
-              const cleanTarget = relTarget.replace(/^\.\//, '').replace(/\/+$/, '');
-              for (const p of changedPaths) {
-                if (p === cleanTarget || p.startsWith(`${cleanTarget}/`)) {
-                  stagedSet.add(p);
-                  addedCount++;
-                }
-              }
             }
           }
+        }
+        stageTouched = true;
+        emitStdout(
+          addedCount > 0
+            ? `Staged ${addedCount} file(s) for commit.\n`
+            : 'No modified files matched to stage.\n'
+        );
+        continue;
+      }
+
+      if (sub === 'reset') {
+        const targets = seg.args.slice(1).filter((a) => !a.startsWith('-'));
+        if (targets.length === 0) {
+          stagedSet.clear();
           stageTouched = true;
-          stdoutChunks.push(
-            addedCount > 0
-              ? `Staged ${addedCount} file(s) for commit.`
-              : 'No modified files matched to stage.'
+          emitStdout('Unstaged all changes.\n');
+        } else {
+          for (const t of targets) {
+            const clean = (currentRelCwd ? `${currentRelCwd}/${t}` : t).replace(/^\.\//, '');
+            stagedSet.delete(clean);
+          }
+          stageTouched = true;
+          emitStdout(`Unstaged ${targets.join(', ')}.\n`);
+        }
+        continue;
+      }
+
+      if (sub === 'commit') {
+        const mIdx = seg.args.findIndex((a) => a === '-m' || a === '-am');
+        const msg = mIdx !== -1 ? seg.args[mIdx + 1] : '';
+        if (!msg || !msg.trim()) {
+          emitStderr('error: please supply a commit message with -m "message"\n');
+          exitCode = 1;
+          break;
+        }
+        const isAllFlag = seg.args.includes('-a') || seg.args.includes('-am');
+        const toCommit =
+          isAllFlag || stagedSet.size === 0
+            ? changedPaths
+            : changedPaths.filter((p) => stagedSet.has(p));
+        if (toCommit.length === 0) {
+          emitStdout(`On branch ${activeBranch}\nnothing to commit, working tree clean\n`);
+          continue;
+        }
+        lastCommitMessage = msg.trim();
+        for (const p of toCommit) stagedSet.delete(p);
+        stageTouched = true;
+        gitCommitCreated = {
+          message: lastCommitMessage,
+          committedPaths: toCommit,
+        };
+        emitStdout(`[${activeBranch}] ${lastCommitMessage}\n ${toCommit.length} file(s) committed.\n`);
+        continue;
+      }
+
+      if (sub === 'log') {
+        const commits = params.gitContext?.commits ?? [];
+        if (commits.length === 0) {
+          emitStdout('No commits recorded in this session yet.\n');
+        } else {
+          emitStdout(
+            `${commits
+              .slice(0, 15)
+              .map(
+                (c) =>
+                  `commit ${c.commitHash || 'local'} (${new Date(c.timestamp).toLocaleString()})\n    ${c.message}`
+              )
+              .join('\n\n')}\n`
           );
-          continue;
         }
+        continue;
+      }
 
-        if (sub === 'reset') {
-          const targets = seg.args.slice(1).filter((a) => !a.startsWith('-'));
-          if (targets.length === 0) {
-            stagedSet.clear();
-            stageTouched = true;
-            stdoutChunks.push('Unstaged all changes.');
-          } else {
-            for (const t of targets) {
-              const clean = (currentRelCwd ? `${currentRelCwd}/${t}` : t).replace(/^\.\//, '');
-              stagedSet.delete(clean);
-            }
-            stageTouched = true;
-            stdoutChunks.push(`Unstaged ${targets.join(', ')}.`);
-          }
-          continue;
+      if (sub === 'diff') {
+        const filterPath = seg.args[1];
+        const diffs: string[] = [];
+        for (const p of changedPaths) {
+          if (filterPath && p !== filterPath) continue;
+          diffs.push(`diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n(modified in workspace)`);
         }
+        emitStdout(`${diffs.length ? diffs.join('\n') : 'No differences.'}\n`);
+        continue;
+      }
 
-        if (sub === 'commit') {
-          const mIdx = seg.args.findIndex((a) => a === '-m' || a === '-am');
-          const msg = mIdx !== -1 ? seg.args[mIdx + 1] : '';
-          if (!msg || !msg.trim()) {
-            stderrChunks.push('error: please supply a commit message with -m "message"');
-            exitCode = 1;
-            break;
+      if (sub === 'clone') {
+        let branchArg: string | undefined;
+        let repoArg = '';
+        for (let idx = 1; idx < seg.args.length; idx++) {
+          const tok = seg.args[idx];
+          if ((tok === '-b' || tok === '--branch') && seg.args[idx + 1]) {
+            branchArg = seg.args[++idx];
+          } else if (!tok.startsWith('-') && !repoArg) {
+            repoArg = tok;
           }
-          const isAllFlag = seg.args.includes('-a') || seg.args.includes('-am');
-          const toCommit =
-            isAllFlag || stagedSet.size === 0
-              ? changedPaths
-              : changedPaths.filter((p) => stagedSet.has(p));
-          if (toCommit.length === 0) {
-            stdoutChunks.push(`On branch ${activeBranch}\nnothing to commit, working tree clean`);
-            continue;
-          }
-          lastCommitMessage = msg.trim();
-          for (const p of toCommit) stagedSet.delete(p);
-          stageTouched = true;
-          gitCommitCreated = {
-            message: lastCommitMessage,
-            committedPaths: toCommit,
-          };
-          stdoutChunks.push(`[${activeBranch}] ${lastCommitMessage}\n ${toCommit.length} file(s) committed.`);
-          continue;
         }
-
-        if (sub === 'log') {
-          const commits = params.gitContext?.commits ?? [];
-          if (commits.length === 0) {
-            stdoutChunks.push('No commits recorded in this session yet.');
-          } else {
-            stdoutChunks.push(
-              commits
-                .slice(0, 15)
-                .map(
-                  (c) =>
-                    `commit ${c.commitHash || 'local'} (${new Date(c.timestamp).toLocaleString()})\n    ${c.message}`
-                )
-                .join('\n\n')
+        if (!repoArg) {
+          emitStderr('usage: git clone [-b <branch>] <https://github.com/owner/repo>\n');
+          exitCode = 1;
+          break;
+        }
+        try {
+          const cloned = await cloneGitHubRepository(repoArg, branchArg, params.gitContext?.token);
+          if (params.files.length === 0) {
+            clonedWorkspace = cloned;
+            emitStdout(
+              `Cloning into '${cloned.workspaceName}'...\nCloned ${cloned.repoUrl} (branch: ${cloned.branch}${cloned.headCommit ? ` @ ${cloned.headCommit}` : ''}) — opened ${Object.keys(cloned.files).length} files in workspace.\n`
             );
-          }
-          continue;
-        }
-
-        if (sub === 'diff') {
-          const filterPath = seg.args[1];
-          const diffs: string[] = [];
-          for (const p of changedPaths) {
-            if (filterPath && p !== filterPath) continue;
-            diffs.push(`diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n(modified in workspace)`);
-          }
-          stdoutChunks.push(diffs.length ? diffs.join('\n') : 'No differences.');
-          continue;
-        }
-
-        if (sub === 'clone') {
-          let branchArg: string | undefined;
-          let repoArg = '';
-          for (let idx = 1; idx < seg.args.length; idx++) {
-            const tok = seg.args[idx];
-            if ((tok === '-b' || tok === '--branch') && seg.args[idx + 1]) {
-              branchArg = seg.args[++idx];
-            } else if (!tok.startsWith('-') && !repoArg) {
-              repoArg = tok;
-            }
-          }
-          if (!repoArg) {
-            stderrChunks.push('usage: git clone [-b <branch>] <https://github.com/owner/repo>');
-            exitCode = 1;
-            break;
-          }
-          try {
-            const cloned = await cloneGitHubRepository(repoArg, branchArg, params.gitContext?.token);
-            if (params.files.length === 0) {
-              clonedWorkspace = cloned;
-              stdoutChunks.push(
-                `Cloning into '${cloned.workspaceName}'...\nCloned ${cloned.repoUrl} (branch: ${cloned.branch}${cloned.headCommit ? ` @ ${cloned.headCommit}` : ''}) — opened ${Object.keys(cloned.files).length} files in workspace.`
-              );
-              return {
-                stdout: stdoutChunks.join('\n'),
-                stderr: '',
-                exitCode: 0,
-                newCwd: '',
-                clear: false,
-                updatedFiles: [],
-                deletedPaths: [],
-                createdFolders: [],
-                clonedWorkspace,
-              };
-            } else {
-              for (const [relPath, file] of Object.entries(cloned.files)) {
-                const nestedRel = `${cloned.workspaceName}/${relPath}`;
-                const dest = resolveConfinedWorkspacePath(sandboxRoot, nestedRel);
-                await assertRealPathWithinSandbox(realSandboxRoot, dest);
-                await fs.mkdir(path.dirname(dest), { recursive: true });
-                await fs.writeFile(dest, file.content, 'utf8');
-              }
-              stdoutChunks.push(
-                `Cloning into '${cloned.workspaceName}'...\nCloned ${Object.keys(cloned.files).length} files into ./${cloned.workspaceName}/ (use "Clone GitHub Repository..." to switch workspace root).`
-              );
-              continue;
-            }
-          } catch (err) {
-            stderrChunks.push(err instanceof Error ? err.message : 'git clone failed.');
-            exitCode = 1;
-            break;
-          }
-        }
-
-        if (sub === 'pull') {
-          if (!params.gitContext?.repoUrl) {
-            stderrChunks.push(
-              'No GitHub repository is linked to this workspace yet. Use "Clone GitHub Repository..." or run: git clone https://github.com/<owner>/<repo>'
-            );
-            exitCode = 1;
-            break;
-          }
-          const branchOverride =
-            seg.args[2] && !seg.args[2].startsWith('-')
-              ? seg.args[2]
-              : seg.args[1] && seg.args[1] !== 'origin' && !seg.args[1].startsWith('-')
-                ? seg.args[1]
-                : params.gitContext.branch;
-          const existingFilesMap: Record<
-            string,
-            { path: string; content: string; originalContent: string }
-          > = {};
-          for (const f of params.files) {
-            existingFilesMap[f.path] = {
-              path: f.path,
-              content: f.content,
-              originalContent: params.gitContext.originalContents?.[f.path] ?? f.content,
+            return {
+              stdout: stdoutChunks.join('\n'),
+              stderr: '',
+              exitCode: 0,
+              newCwd: '',
+              clear: false,
+              updatedFiles: [],
+              deletedPaths: [],
+              createdFolders: [],
+              clonedWorkspace,
             };
-          }
-          try {
-            const pullRes = await pullGitHubRepository({
-              repoUrl: params.gitContext.repoUrl,
-              branch: branchOverride,
-              token: params.gitContext.token,
-              existingFiles: existingFilesMap,
-            });
-            for (const updated of pullRes.updatedFiles) {
-              const dest = resolveConfinedWorkspacePath(sandboxRoot, updated.path);
+          } else {
+            for (const [relPath, file] of Object.entries(cloned.files)) {
+              const nestedRel = `${cloned.workspaceName}/${relPath}`;
+              const dest = resolveConfinedWorkspacePath(sandboxRoot, nestedRel);
               await assertRealPathWithinSandbox(realSandboxRoot, dest);
               await fs.mkdir(path.dirname(dest), { recursive: true });
-              await fs.writeFile(dest, updated.content, 'utf8');
+              await fs.writeFile(dest, file.content, 'utf8');
             }
-            for (const delPath of pullRes.deletedPaths) {
-              const dest = resolveConfinedWorkspacePath(sandboxRoot, delPath);
-              await assertRealPathWithinSandbox(realSandboxRoot, dest);
-              await fs.rm(dest, { force: true }).catch(() => undefined);
-            }
-            gitStatusUpdate = {
-              repoUrl: pullRes.repoUrl,
-              branch: pullRes.branch,
-              headCommit: pullRes.headCommit,
-              headMessage: pullRes.headMessage,
-            };
-            stdoutChunks.push(
-              [
-                `From ${pullRes.repoUrl}`,
-                ` * branch ${pullRes.branch} -> FETCH_HEAD (${pullRes.headCommit || 'HEAD'})`,
-                pullRes.updatedFiles.length === 0 && pullRes.deletedPaths.length === 0
-                  ? 'Already up to date.'
-                  : `Updated ${pullRes.updatedFiles.length} file(s), removed ${pullRes.deletedPaths.length} file(s).`,
-                pullRes.skippedConflicts.length > 0
-                  ? `Skipped ${pullRes.skippedConflicts.length} locally modified file(s): ${pullRes.skippedConflicts.join(', ')}`
-                  : '',
-              ]
-                .filter(Boolean)
-                .join('\n')
+            emitStdout(
+              `Cloning into '${cloned.workspaceName}'...\nCloned ${Object.keys(cloned.files).length} files into ./${cloned.workspaceName}/ (use "Clone GitHub Repository..." to switch workspace root).\n`
             );
             continue;
-          } catch (err) {
-            stderrChunks.push(err instanceof Error ? err.message : 'git pull failed.');
-            exitCode = 1;
-            break;
           }
-        }
-
-        if (sub === 'push') {
-          if (!params.gitContext?.token) {
-            stderrChunks.push(
-              'GitHub authentication required: click the Accounts icon (bottom-left) to sign in to GitHub before pushing.'
-            );
-            exitCode = 1;
-            break;
-          }
-          const argRepo = seg.args.find((a, idx) => idx > 0 && a.includes('github.com'));
-          const targetRepo = argRepo || params.gitContext.repoUrl;
-          if (!targetRepo) {
-            stderrChunks.push(
-              'No GitHub remote linked. Clone a repository or push from the Source Control sidebar to set your GitHub repository URL.'
-            );
-            exitCode = 1;
-            break;
-          }
-          const branchArg = seg.args
-            .filter((a, idx) => idx > 0 && !a.startsWith('-') && a !== 'origin' && !a.includes('github.com'))
-            .pop();
-          const targetBranch = branchArg || activeBranch;
-
-          try {
-            const filesToPush = Array.from(currentFilesNow.entries()).map(([p, content]) => ({
-              path: p,
-              content,
-            }));
-            const pushRes = await pushGitHubRepository({
-              repoUrl: targetRepo,
-              branch: targetBranch,
-              token: params.gitContext.token,
-              commitMessage: lastCommitMessage || `Update from Hafiz Code Editor`,
-              authorName: params.gitContext.authorName,
-              authorEmail: params.gitContext.authorEmail,
-              files: filesToPush,
-            });
-            gitStatusUpdate = {
-              repoUrl: pushRes.repoUrl,
-              branch: pushRes.branch,
-              headCommit: pushRes.headCommit,
-              headMessage: pushRes.headMessage,
-            };
-            if (!pushRes.nothingToCommit) {
-              gitCommitCreated = {
-                message: pushRes.headMessage,
-                committedPaths: filesToPush.map((f) => f.path),
-                pushed: true,
-                commitHash: pushRes.headCommit,
-              };
-            }
-            stdoutChunks.push(
-              pushRes.nothingToCommit
-                ? `Everything up-to-date on ${pushRes.repoUrl} (${pushRes.branch}).`
-                : `To ${pushRes.repoUrl}.git\n   ${pushRes.headCommit || 'HEAD'}  HEAD -> ${pushRes.branch} (${pushRes.filesPushed} files synced)`
-            );
-            continue;
-          } catch (err) {
-            stderrChunks.push(err instanceof Error ? err.message : 'git push failed.');
-            exitCode = 1;
-            break;
-          }
-        }
-
-        stderrChunks.push(
-          `git: '${sub}' is not supported here. Try: status, add, reset, commit, push, pull, clone, branch, checkout, log, diff, remote.`
-        );
-        exitCode = 1;
-        break;
-      }
-
-      if (!ALLOWED_BINARIES.has(seg.cmd)) {
-        stderrChunks.push(
-          `hce-sh: command not available in workspace sandbox: ${seg.cmd}. Type 'help' for supported VS Code / Bash / PowerShell commands.`
-        );
-        exitCode = 127;
-        break;
-      }
-
-      validateArgsForSandbox(seg.cmd, seg.args, sandboxRoot, currentAbsCwd);
-
-      if (TOOLCHAIN_AVAILABILITY_HINTS[seg.cmd]) {
-        try {
-          await execFileAsync('which', [seg.cmd], { timeout: 2500 });
-        } catch {
-          stderrChunks.push(TOOLCHAIN_AVAILABILITY_HINTS[seg.cmd]);
-          exitCode = 127;
+        } catch (err) {
+          emitStderr(`${err instanceof Error ? err.message : 'git clone failed.'}\n`);
+          exitCode = 1;
           break;
         }
       }
 
-      const cmdTimeout = Math.max(
-        1000,
-        Math.min(120000, typeof params.timeoutMs === 'number' ? params.timeoutMs : 15000)
-      );
-
-      try {
-        await assertRealPathWithinSandbox(realSandboxRoot, currentAbsCwd);
-        for (const arg of seg.args) {
-          if (!arg) continue;
-          const candidate =
-            arg.startsWith('--') && arg.includes('=')
-              ? arg.slice(arg.indexOf('=') + 1)
-              : arg.startsWith('-')
-                ? ''
-                : arg;
-          if (!candidate) continue;
-          const resolvedArg = resolveConfinedWorkspacePath(currentAbsCwd, candidate);
-          await assertRealPathWithinSandbox(realSandboxRoot, resolvedArg);
-        }
-        if (seg.redirectOut) {
-          const redirectAbs = resolveConfinedWorkspacePath(
-            sandboxRoot,
-            currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
+      if (sub === 'pull') {
+        if (!params.gitContext?.repoUrl) {
+          emitStderr(
+            'No GitHub repository is linked to this workspace yet. Use "Clone GitHub Repository..." or run: git clone https://github.com/<owner>/<repo>\n'
           );
-          await assertRealPathWithinSandbox(realSandboxRoot, redirectAbs);
+          exitCode = 1;
+          break;
         }
-        const { stdout, stderr } = await execFileAsync(seg.cmd, seg.args, {
-          cwd: currentAbsCwd,
-          timeout: cmdTimeout,
-          maxBuffer: 1024 * 1024,
-          env: buildSanitizedChildEnv(sandboxRoot),
-        });
-        if (seg.redirectOut) {
-          const target = resolveConfinedWorkspacePath(
-            sandboxRoot,
-            currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
-          );
-          await assertRealPathWithinSandbox(realSandboxRoot, target);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          if (seg.redirectOut.append) {
-            await fs.appendFile(target, stdout, 'utf8');
-          } else {
-            await fs.writeFile(target, stdout, 'utf8');
+        const branchOverride =
+          seg.args[2] && !seg.args[2].startsWith('-')
+            ? seg.args[2]
+            : seg.args[1] && seg.args[1] !== 'origin' && !seg.args[1].startsWith('-')
+              ? seg.args[1]
+              : params.gitContext.branch;
+        const existingFilesMap: Record<
+          string,
+          { path: string; content: string; originalContent: string }
+        > = {};
+        for (const f of params.files) {
+          existingFilesMap[f.path] = {
+            path: f.path,
+            content: f.content,
+            originalContent: params.gitContext.originalContents?.[f.path] ?? f.content,
+          };
+        }
+        try {
+          const pullRes = await pullGitHubRepository({
+            repoUrl: params.gitContext.repoUrl,
+            branch: branchOverride,
+            token: params.gitContext.token,
+            existingFiles: existingFilesMap,
+          });
+          for (const updated of pullRes.updatedFiles) {
+            const dest = resolveConfinedWorkspacePath(sandboxRoot, updated.path);
+            await assertRealPathWithinSandbox(realSandboxRoot, dest);
+            await fs.mkdir(path.dirname(dest), { recursive: true });
+            await fs.writeFile(dest, updated.content, 'utf8');
           }
-        } else if (stdout) {
-          stdoutChunks.push(stdout.replace(/\n$/, ''));
+          for (const delPath of pullRes.deletedPaths) {
+            const dest = resolveConfinedWorkspacePath(sandboxRoot, delPath);
+            await assertRealPathWithinSandbox(realSandboxRoot, dest);
+            await fs.rm(dest, { force: true }).catch(() => undefined);
+          }
+          gitStatusUpdate = {
+            repoUrl: pullRes.repoUrl,
+            branch: pullRes.branch,
+            headCommit: pullRes.headCommit,
+            headMessage: pullRes.headMessage,
+          };
+          emitStdout(
+            `${[
+              `From ${pullRes.repoUrl}`,
+              ` * branch ${pullRes.branch} -> FETCH_HEAD (${pullRes.headCommit || 'HEAD'})`,
+              pullRes.updatedFiles.length === 0 && pullRes.deletedPaths.length === 0
+                ? 'Already up to date.'
+                : `Updated ${pullRes.updatedFiles.length} file(s), removed ${pullRes.deletedPaths.length} file(s).`,
+              pullRes.skippedConflicts.length > 0
+                ? `Skipped ${pullRes.skippedConflicts.length} locally modified file(s): ${pullRes.skippedConflicts.join(', ')}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('\n')}\n`
+          );
+          continue;
+        } catch (err) {
+          emitStderr(`${err instanceof Error ? err.message : 'git pull failed.'}\n`);
+          exitCode = 1;
+          break;
         }
-        if (stderr) stderrChunks.push(stderr.replace(/\n$/, ''));
-      } catch (err) {
-        const execErr = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-        if (execErr.stdout) stdoutChunks.push(execErr.stdout.replace(/\n$/, ''));
-        if (execErr.stderr) {
-          stderrChunks.push(execErr.stderr.replace(/\n$/, ''));
-        } else if (execErr.message) {
-          stderrChunks.push(execErr.message);
+      }
+
+      if (sub === 'push') {
+        if (!params.gitContext?.token) {
+          emitStderr(
+            'GitHub authentication required: click the Accounts icon (bottom-left) to sign in to GitHub before pushing.\n'
+          );
+          exitCode = 1;
+          break;
         }
-        exitCode = typeof execErr.code === 'number' ? execErr.code : 1;
+        const argRepo = seg.args.find((a, idx) => idx > 0 && a.includes('github.com'));
+        const targetRepo = argRepo || params.gitContext.repoUrl;
+        if (!targetRepo) {
+          emitStderr(
+            'No GitHub remote linked. Clone a repository or push from the Source Control sidebar to set your GitHub repository URL.\n'
+          );
+          exitCode = 1;
+          break;
+        }
+        const branchArg = seg.args
+          .filter((a, idx) => idx > 0 && !a.startsWith('-') && a !== 'origin' && !a.includes('github.com'))
+          .pop();
+        const targetBranch = branchArg || activeBranch;
+
+        try {
+          const filesToPush = Array.from(currentFilesNow.entries()).map(([p, content]) => ({
+            path: p,
+            content,
+          }));
+          const pushRes = await pushGitHubRepository({
+            repoUrl: targetRepo,
+            branch: targetBranch,
+            token: params.gitContext.token,
+            commitMessage: lastCommitMessage || `Update from Hafiz Code Editor`,
+            authorName: params.gitContext.authorName,
+            authorEmail: params.gitContext.authorEmail,
+            files: filesToPush,
+          });
+          gitStatusUpdate = {
+            repoUrl: pushRes.repoUrl,
+            branch: pushRes.branch,
+            headCommit: pushRes.headCommit,
+            headMessage: pushRes.headMessage,
+          };
+          if (!pushRes.nothingToCommit) {
+            gitCommitCreated = {
+              message: pushRes.headMessage,
+              committedPaths: filesToPush.map((f) => f.path),
+              pushed: true,
+              commitHash: pushRes.headCommit,
+            };
+          }
+          emitStdout(
+            `${
+              pushRes.nothingToCommit
+                ? `Everything up-to-date on ${pushRes.repoUrl} (${pushRes.branch}).`
+                : `To ${pushRes.repoUrl}.git\n   ${pushRes.headCommit || 'HEAD'}  HEAD -> ${pushRes.branch} (${pushRes.filesPushed} files synced)`
+            }\n`
+          );
+          continue;
+        } catch (err) {
+          emitStderr(`${err instanceof Error ? err.message : 'git push failed.'}\n`);
+          exitCode = 1;
+          break;
+        }
+      }
+
+      emitStderr(
+        `git: '${sub}' is not supported here. Try: status, add, reset, commit, push, pull, clone, branch, checkout, log, diff, remote.\n`
+      );
+      exitCode = 1;
+      break;
+    }
+
+    const isCompiledBinary = isWorkspaceCompiledBinaryInvocation(seg.cmd);
+    if (!ALLOWED_BINARIES.has(seg.cmd) && !isCompiledBinary) {
+      emitStderr(
+        `hce-sh: command not available in workspace sandbox: ${seg.cmd}. Type 'help' for supported commands.\n`
+      );
+      exitCode = 127;
+      break;
+    }
+
+    if (isCompiledBinary) {
+      const binAbs = resolveConfinedWorkspacePath(currentAbsCwd, seg.cmd);
+      await assertRealPathWithinSandbox(realSandboxRoot, binAbs);
+    }
+
+    validateArgsForSandbox(seg.cmd, seg.args, sandboxRoot, currentAbsCwd);
+
+    const resolvedExec = await resolveExecutable(seg.cmd, {
+      sandboxRoot,
+      cwd: currentAbsCwd,
+    });
+
+    if (!resolvedExec) {
+      // Fall back to confined Node-based implementation for core file ops (important on Windows without Git Bash)
+      const builtinResult = await runBuiltinFileCommandFallback({
+        cmd: seg.cmd,
+        args: seg.args,
+        sandboxRoot,
+        realSandboxRoot,
+        currentAbsCwd,
+      });
+      if (builtinResult.handled) {
+        if (builtinResult.stdout) {
+          if (seg.redirectOut) {
+            const target = resolveConfinedWorkspacePath(
+              sandboxRoot,
+              currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
+            );
+            await assertRealPathWithinSandbox(realSandboxRoot, target);
+            await fs.mkdir(path.dirname(target), { recursive: true });
+            if (seg.redirectOut.append) {
+              await fs.appendFile(target, `${builtinResult.stdout}\n`, 'utf8');
+            } else {
+              await fs.writeFile(target, `${builtinResult.stdout}\n`, 'utf8');
+            }
+          } else {
+            emitStdout(`${builtinResult.stdout}\n`);
+          }
+        }
+        if (builtinResult.stderr) {
+          emitStderr(`${builtinResult.stderr}\n`);
+        }
+        exitCode = builtinResult.exitCode;
+        if (exitCode !== 0) break;
+        continue;
+      }
+
+      const hint =
+        TOOLCHAIN_AVAILABILITY_HINTS[seg.cmd] ||
+        `Executable "${seg.cmd}" could not be found on this host (checked workspace .venv, node_modules/.bin, and system PATH).`;
+      emitStderr(`${hint}\n`);
+      exitCode = 127;
+      break;
+    }
+
+    const cmdTimeout = Math.max(
+      1000,
+      Math.min(300_000, typeof params.timeoutMs === 'number' ? params.timeoutMs : 60_000)
+    );
+
+    try {
+      await assertRealPathWithinSandbox(realSandboxRoot, currentAbsCwd);
+      const isPipInvocation =
+        seg.cmd === 'pip' ||
+        seg.cmd === 'pip3' ||
+        ((seg.cmd === 'python' || seg.cmd === 'python3') && seg.args[0] === '-m' && seg.args[1] === 'pip');
+
+      for (const arg of seg.args) {
+        if (!arg) continue;
+        const candidate =
+          arg.startsWith('--') && arg.includes('=')
+            ? arg.slice(arg.indexOf('=') + 1)
+            : arg.startsWith('-')
+              ? ''
+              : arg;
+        if (!candidate) continue;
+        if (isPipInvocation && !candidate.includes('/') && !candidate.includes('\\') && !candidate.includes('..')) {
+          continue;
+        }
+        const resolvedArg = resolveConfinedWorkspacePath(currentAbsCwd, candidate);
+        await assertRealPathWithinSandbox(realSandboxRoot, resolvedArg);
+      }
+      if (seg.redirectOut) {
+        const redirectAbs = resolveConfinedWorkspacePath(
+          sandboxRoot,
+          currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
+        );
+        await assertRealPathWithinSandbox(realSandboxRoot, redirectAbs);
+      }
+
+      // Auto-create parent directory for compiler `-o .hce-bin/...` output flags
+      const oIdx = seg.args.indexOf('-o');
+      if (oIdx !== -1 && seg.args[oIdx + 1]) {
+        const outAbs = resolveConfinedWorkspacePath(currentAbsCwd, seg.args[oIdx + 1]);
+        await assertRealPathWithinSandbox(realSandboxRoot, outAbs);
+        await fs.mkdir(path.dirname(outAbs), { recursive: true });
+      }
+      const dIdx = seg.args.indexOf('-d');
+      if (seg.cmd === 'javac' && dIdx !== -1 && seg.args[dIdx + 1]) {
+        const outAbs = resolveConfinedWorkspacePath(currentAbsCwd, seg.args[dIdx + 1]);
+        await assertRealPathWithinSandbox(realSandboxRoot, outAbs);
+        await fs.mkdir(outAbs, { recursive: true });
+      }
+
+      const venvInfo = await detectWorkspaceVenv(sandboxRoot);
+      const prependedPathEntries: string[] = [];
+      const extraEnv: Record<string, string> = {};
+      if (venvInfo) {
+        prependedPathEntries.push(venvInfo.binDir);
+        extraEnv.VIRTUAL_ENV = venvInfo.venvDir;
+      }
+      prependedPathEntries.push(path.join(sandboxRoot, 'node_modules', '.bin'));
+
+      const childEnv = buildSanitizedChildEnv(sandboxRoot, extraEnv, {
+        prependedPathEntries,
+        allowPythonUserSite: true,
+      });
+      const spawnSpec = await buildSafeSpawnCommand(resolvedExec, seg.args, { env: childEnv });
+
+      const execRes = await spawnStreamedSegment({
+        sessionId: params.sessionId,
+        command: spawnSpec.command,
+        args: spawnSpec.args,
+        windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+        cwd: currentAbsCwd,
+        env: childEnv,
+        timeoutMs: cmdTimeout,
+        captureOnlyStdout: Boolean(seg.redirectOut),
+        onStdout: (chunk) => params.callbacks?.onStdout?.(chunk),
+        onStderr: (chunk) => params.callbacks?.onStderr?.(chunk),
+      });
+
+      if (seg.redirectOut) {
+        const target = resolveConfinedWorkspacePath(
+          sandboxRoot,
+          currentRelCwd ? `${currentRelCwd}/${seg.redirectOut.path}` : seg.redirectOut.path
+        );
+        await assertRealPathWithinSandbox(realSandboxRoot, target);
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        if (seg.redirectOut.append) {
+          await fs.appendFile(target, execRes.stdout, 'utf8');
+        } else {
+          await fs.writeFile(target, execRes.stdout, 'utf8');
+        }
+      } else if (execRes.stdout) {
+        stdoutChunks.push(execRes.stdout.replace(/\n$/, ''));
+      }
+      if (execRes.stderr) {
+        stderrChunks.push(execRes.stderr.replace(/\n$/, ''));
+      }
+      exitCode = execRes.exitCode;
+      processKilled = execRes.killed;
+      processTimedOut = execRes.timedOut;
+      if (exitCode !== 0) {
         break;
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      emitStderr(`${msg}\n`);
+      exitCode = 1;
+      break;
     }
-
-    const afterMap = await snapshotSandboxFiles(sandboxRoot);
-    const updatedFiles: WorkspaceFile[] = [];
-    const deletedPaths: string[] = [];
-    const createdFoldersSet = new Set<string>();
-
-    for (const [relPath, content] of afterMap.entries()) {
-      const prev = originalMap.get(relPath);
-      if (prev === undefined || prev !== content) {
-        updatedFiles.push({
-          path: relPath,
-          content,
-          originalContent: prev ?? content,
-          language: detectLanguageFromPath(relPath),
-          lastModified: Date.now(),
-        });
-        const parts = relPath.split('/');
-        for (let i = 1; i < parts.length; i++) {
-          createdFoldersSet.add(parts.slice(0, i).join('/'));
-        }
-      }
-    }
-
-    for (const prevPath of originalMap.keys()) {
-      if (!afterMap.has(prevPath)) {
-        deletedPaths.push(prevPath);
-      }
-    }
-
-    return {
-      stdout: stdoutChunks.join('\n'),
-      stderr: stderrChunks.join('\n'),
-      exitCode,
-      newCwd: currentRelCwd,
-      clear: shouldClear,
-      updatedFiles,
-      deletedPaths,
-      createdFolders: Array.from(createdFoldersSet),
-      clonedWorkspace,
-      gitStatusUpdate,
-      gitStageUpdate: stageTouched ? { stagedPaths: Array.from(stagedSet) } : undefined,
-      gitCommitCreated,
-    };
-  } finally {
-    await fs.rm(sandboxParent, { recursive: true, force: true }).catch(() => undefined);
   }
+
+  const afterMap = await snapshotSandboxFiles(sandboxRoot);
+  const updatedFiles: WorkspaceFile[] = [];
+  const deletedPaths: string[] = [];
+  const createdFoldersSet = new Set<string>();
+
+  for (const [relPath, content] of afterMap.entries()) {
+    const prev = originalMap.get(relPath);
+    if (prev === undefined || prev !== content) {
+      updatedFiles.push({
+        path: relPath,
+        content,
+        originalContent: prev ?? content,
+        language: detectLanguageFromPath(relPath),
+        lastModified: Date.now(),
+      });
+      const parts = relPath.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        createdFoldersSet.add(parts.slice(0, i).join('/'));
+      }
+    }
+  }
+
+  for (const prevPath of originalMap.keys()) {
+    if (!afterMap.has(prevPath)) {
+      deletedPaths.push(prevPath);
+    }
+  }
+
+  // Update manifest so IDE-deleted files aren't desynchronized
+  try {
+    const manifestPath = path.join(sandboxParent, SYNC_MANIFEST_FILENAME);
+    await fs.writeFile(
+      manifestPath,
+      JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap.keys()) }),
+      'utf8'
+    );
+  } catch {
+    // ignore manifest write error
+  }
+
+  return {
+    stdout: stdoutChunks.join('\n'),
+    stderr: stderrChunks.join('\n'),
+    exitCode,
+    newCwd: currentRelCwd,
+    clear: shouldClear,
+    killed: processKilled,
+    timedOut: processTimedOut,
+    updatedFiles,
+    deletedPaths,
+    createdFolders: Array.from(createdFoldersSet),
+    clonedWorkspace,
+    gitStatusUpdate,
+    gitStageUpdate: stageTouched ? { stagedPaths: Array.from(stagedSet) } : undefined,
+    gitCommitCreated,
+  };
 }

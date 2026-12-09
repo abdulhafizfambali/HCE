@@ -12,6 +12,7 @@ import {
   Maximize2,
   Minimize2,
   Plus,
+  Square,
   Terminal,
   Trash2,
   X,
@@ -35,6 +36,12 @@ export interface WorkspaceTerminalExecResult {
   exitCode: number;
   newCwd?: string;
   clear?: boolean;
+  killed?: boolean;
+}
+
+export interface TerminalExecStreamCallbacks {
+  onStdoutChunk?: (chunk: string) => void;
+  onStderrChunk?: (chunk: string) => void;
 }
 
 interface BottomPanelProps {
@@ -59,8 +66,11 @@ interface BottomPanelProps {
   onRunWorkspaceCommand: (
     sessionId: string,
     command: string,
-    cwd: string
+    cwd: string,
+    callbacks?: TerminalExecStreamCallbacks
   ) => Promise<WorkspaceTerminalExecResult>;
+  onStopWorkspaceCommand?: (sessionId: string) => Promise<void>;
+  onTerminalRunningChange?: (runningSessionId: string | null) => void;
   onClearOutput: () => void;
   onAddPort: (entry: ForwardedPort) => void;
   onRemovePort: (port: number) => void;
@@ -131,6 +141,8 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
   onClosePanel,
   onJumpToDiagnostic,
   onRunWorkspaceCommand,
+  onStopWorkspaceCommand,
+  onTerminalRunningChange,
   onClearOutput,
   onAddPort,
   onRemovePort,
@@ -147,6 +159,7 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
   const [input, setInput] = useState('');
   const [historyIdx, setHistoryIdx] = useState(-1);
   const [isRunning, setIsRunning] = useState(false);
+  const [runningSessionId, setRunningSessionId] = useState<string | null>(null);
 
   // Problems severity filter
   const [problemFilter, setProblemFilter] = useState<'all' | 'error' | 'warning'>('all');
@@ -209,6 +222,55 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
     }
   }, [activeSession?.lines, outputLogs, debugEntries, activeTab, isMaximized]);
 
+  const appendChunkToSession = (
+    targetSessionId: string,
+    kind: 'out' | 'err',
+    rawChunk: string
+  ) => {
+    const normalized = rawChunk.replace(/\r\n/g, '\n');
+    if (!normalized) return;
+    const parts = normalized.split('\n');
+    setSessions((prev) =>
+      prev.map((sess) => {
+        if (sess.id !== targetSessionId) return sess;
+        const linesCopy = [...sess.lines];
+        let nextId = linesCopy.length > 0 ? linesCopy[linesCopy.length - 1].id + 1 : 1;
+
+        for (let i = 0; i < parts.length; i++) {
+          const seg = parts[i];
+          if (i === 0) {
+            const last = linesCopy[linesCopy.length - 1];
+            if (last && last.kind === kind && !last.text.endsWith('\n')) {
+              linesCopy[linesCopy.length - 1] = {
+                ...last,
+                text: last.text + seg,
+              };
+            } else if (seg.length > 0) {
+              linesCopy.push({ id: nextId++, kind, text: seg });
+            }
+          } else {
+            if (seg.length > 0 || i < parts.length - 1) {
+              linesCopy.push({ id: nextId++, kind, text: seg });
+            }
+          }
+        }
+
+        // Cap terminal scrollback cleanly
+        const capped = linesCopy.length > 1500 ? linesCopy.slice(-1500) : linesCopy;
+        return {
+          ...sess,
+          lines: capped,
+        };
+      })
+    );
+  };
+
+  const handleStopRunning = async () => {
+    const targetId = runningSessionId || activeSession?.id;
+    if (!targetId || !onStopWorkspaceCommand) return;
+    await onStopWorkspaceCommand(targetId);
+  };
+
   const executeInSession = async (
     targetSession: TerminalSession,
     rawCommand: string,
@@ -220,47 +282,74 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
     const promptPrefix = formatProjectPromptPath(rootLabel, effectiveCwd);
     const promptText = `${promptPrefix} ${trimmed}`;
 
+    let streamedAnything = false;
+
+    setSessions((prev) =>
+      prev.map((sess) => {
+        if (sess.id !== targetSession.id) return sess;
+        const nextHistory = [trimmed, ...sess.history.slice(0, 49)];
+        let nextId = sess.lines.length > 0 ? sess.lines[sess.lines.length - 1].id + 1 : 1;
+        return {
+          ...sess,
+          history: nextHistory,
+          lines: [...sess.lines, { id: nextId++, kind: 'prompt', text: promptText }],
+        };
+      })
+    );
+
     setIsRunning(true);
+    setRunningSessionId(targetSession.id);
+    onTerminalRunningChange?.(targetSession.id);
+
     try {
-      const result = await onRunWorkspaceCommand(targetSession.id, trimmed, effectiveCwd);
+      const result = await onRunWorkspaceCommand(targetSession.id, trimmed, effectiveCwd, {
+        onStdoutChunk: (chunk) => {
+          streamedAnything = true;
+          appendChunkToSession(targetSession.id, 'out', chunk);
+        },
+        onStderrChunk: (chunk) => {
+          streamedAnything = true;
+          appendChunkToSession(targetSession.id, 'err', chunk);
+        },
+      });
+
       setSessions((prev) =>
         prev.map((sess) => {
           if (sess.id !== targetSession.id) return sess;
-          const nextHistory = [trimmed, ...sess.history.slice(0, 49)];
           if (result.clear) {
             return {
               ...sess,
               cwd: result.newCwd !== undefined ? result.newCwd : sess.cwd,
-              history: nextHistory,
               lines: [],
             };
           }
           let nextId = sess.lines.length > 0 ? sess.lines[sess.lines.length - 1].id + 1 : 1;
-          const appended: TerminalLine[] = [{ id: nextId++, kind: 'prompt', text: promptText }];
-          const stdoutText = result.stdout.replace(/\r\n/g, '\n').replace(/\n+$/, '');
-          const stderrText = result.stderr.replace(/\r\n/g, '\n').replace(/\n+$/, '');
-          if (stdoutText) {
-            for (const line of stdoutText.split('\n')) {
-              appended.push({ id: nextId++, kind: 'out', text: line });
+          const appended: TerminalLine[] = [];
+          if (!streamedAnything) {
+            const stdoutText = result.stdout.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+            const stderrText = result.stderr.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+            if (stdoutText) {
+              for (const line of stdoutText.split('\n')) {
+                appended.push({ id: nextId++, kind: 'out', text: line });
+              }
+            }
+            if (stderrText) {
+              for (const line of stderrText.split('\n')) {
+                appended.push({ id: nextId++, kind: 'err', text: line });
+              }
             }
           }
-          if (stderrText) {
-            for (const line of stderrText.split('\n')) {
-              appended.push({ id: nextId++, kind: 'err', text: line });
-            }
-          }
-          if (!stdoutText && !stderrText && result.exitCode !== 0) {
+          if (result.exitCode !== 0 && !result.killed) {
             appended.push({
               id: nextId++,
               kind: 'err',
-              text: `Process exited with code ${result.exitCode}`,
+              text: `[Process exited with code ${result.exitCode}]`,
             });
           }
           return {
             ...sess,
             cwd: result.newCwd !== undefined ? result.newCwd : sess.cwd,
-            history: nextHistory,
-            lines: [...sess.lines, ...appended],
+            lines: appended.length > 0 ? [...sess.lines, ...appended] : sess.lines,
           };
         })
       );
@@ -272,16 +361,14 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
           let nextId = sess.lines.length > 0 ? sess.lines[sess.lines.length - 1].id + 1 : 1;
           return {
             ...sess,
-            lines: [
-              ...sess.lines,
-              { id: nextId++, kind: 'prompt', text: promptText },
-              { id: nextId++, kind: 'err', text: msg },
-            ],
+            lines: [...sess.lines, { id: nextId++, kind: 'err', text: msg }],
           };
         })
       );
     } finally {
       setIsRunning(false);
+      setRunningSessionId(null);
+      onTerminalRunningChange?.(null);
     }
   };
 
@@ -512,7 +599,7 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
         />
       )}
 
-      {/* VS Code-style Bottom Panel Header */}
+      {/* Bottom Panel Header */}
       <div
         className="h-8 px-3 flex items-center justify-between gap-2 border-b shrink-0 select-none overflow-hidden"
         style={{ borderColor: 'var(--hce-border)' }}
@@ -581,6 +668,19 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
         <div className="flex items-center gap-1 shrink-0">
           {activeTab === 'terminal' && (
             <>
+              {isRunning && onStopWorkspaceCommand && (
+                <button
+                  type="button"
+                  onClick={() => void handleStopRunning()}
+                  aria-label="Stop Running Command"
+                  title="Stop running process (Ctrl+C)"
+                  className="px-2 py-0.5 rounded flex items-center gap-1 text-[11px] font-medium text-white whitespace-nowrap shrink-0"
+                  style={{ backgroundColor: 'var(--hce-danger)' }}
+                >
+                  <Square className="w-2.5 h-2.5 fill-current shrink-0" />
+                  <span>Stop</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleCreateTerminal}
@@ -879,18 +979,35 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
                   type="text"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={handleKeyDown}
-                  disabled={isRunning}
+                  onKeyDown={(e) => {
+                    if (isRunning && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+                      e.preventDefault();
+                      void handleStopRunning();
+                      return;
+                    }
+                    handleKeyDown(e);
+                  }}
+                  readOnly={isRunning}
                   placeholder={
                     isRunning
-                      ? 'Running command...'
-                      : 'Type command (python3, node, git, ls, dir, cat, help)...'
+                      ? 'Process running... Press Ctrl+C or click Stop to cancel'
+                      : 'Type command (python, pip, node, npm, git, g++, javac, help)...'
                   }
                   aria-label="Terminal command input"
                   dir="auto"
                   className="flex-1 min-w-0 bg-transparent outline-none"
-                  style={{ color: 'var(--hce-text)' }}
+                  style={{ color: isRunning ? 'var(--hce-text-muted)' : 'var(--hce-text)' }}
                 />
+                {isRunning && onStopWorkspaceCommand && (
+                  <button
+                    type="button"
+                    onClick={() => void handleStopRunning()}
+                    className="px-2 py-0.5 rounded text-[11px] font-medium text-white shrink-0"
+                    style={{ backgroundColor: 'var(--hce-danger)' }}
+                  >
+                    Stop
+                  </button>
+                )}
               </form>
             </div>
           )}
@@ -1089,7 +1206,7 @@ export const BottomPanel: React.FC<BottomPanelProps> = ({
           )}
         </div>
 
-        {/* Resizable VS Code-style Terminal Sessions Switcher */}
+        {/* Resizable Terminal Sessions Switcher */}
         {activeTab === 'terminal' && (
           <>
             <div

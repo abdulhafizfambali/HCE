@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
 import { resolveConfinedWorkspacePath, runWorkspaceCommand } from './terminalRunner.ts';
+import { buildSafeSpawnCommand, resolveExecutable } from './toolchain.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -178,14 +179,19 @@ export async function verifyVirtualWorkspaceProject(params: {
         } else if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
           const dest = resolveConfinedWorkspacePath(tempDir, path.basename(safeRelPath));
           await fs.writeFile(dest, content, 'utf8');
-          try {
-            await execFileAsync('node', ['--check', dest], {
-              timeout: 5000,
-              env: buildSanitizedChildEnv(tempDir),
-            });
-          } catch (err) {
-            const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
-            errors.push(`${safeRelPath}: Syntax error — ${msg.trim()}`);
+          const nodeResolved = await resolveExecutable('node');
+          if (nodeResolved) {
+            try {
+              const nodeSpec = await buildSafeSpawnCommand(nodeResolved, ['--check', dest]);
+              await execFileAsync(nodeSpec.command, nodeSpec.args, {
+                timeout: 5000,
+                windowsHide: true,
+                env: buildSanitizedChildEnv(tempDir),
+              });
+            } catch (err) {
+              const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
+              errors.push(`${safeRelPath}: Syntax error — ${msg.trim()}`);
+            }
           }
         }
       } else if (lower.endsWith('.py')) {
@@ -245,15 +251,20 @@ export async function verifyVirtualWorkspaceProject(params: {
     }
 
     if (pyFiles.length > 0) {
-      for (const pyPath of pyFiles.slice(0, 20)) {
-        try {
-          await execFileAsync('python3', ['-m', 'py_compile', pyPath], {
-            timeout: 5000,
-            env: buildSanitizedChildEnv(tempDir),
-          });
-        } catch (err) {
-          const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
-          errors.push(`Python compile error: ${msg.trim()}`);
+      const pyResolved = await resolveExecutable('python3');
+      if (pyResolved) {
+        for (const pyPath of pyFiles.slice(0, 20)) {
+          try {
+            const pySpec = await buildSafeSpawnCommand(pyResolved, ['-m', 'py_compile', pyPath]);
+            await execFileAsync(pySpec.command, pySpec.args, {
+              timeout: 5000,
+              windowsHide: true,
+              env: buildSanitizedChildEnv(tempDir),
+            });
+          } catch (err) {
+            const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
+            errors.push(`Python compile error: ${msg.trim()}`);
+          }
         }
       }
     }

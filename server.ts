@@ -1,14 +1,20 @@
-import dotenv from 'dotenv';
-dotenv.config();
-
 import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
+import type { Socket } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import type { Content, Part } from '@google/genai';
+import {
+  clearGeminiApiKeyFromEnv,
+  getGeminiConfigStatus,
+  isPlaceholderOrEmptyApiKey,
+  loadHceEnv,
+  resolveAppRootDir,
+  saveGeminiApiKeyToEnv,
+} from './server/envConfig.ts';
 import {
   DEFAULT_GEMINI_MODEL_LABEL,
   generateWithModelFallback,
@@ -23,11 +29,14 @@ import {
 } from './server/gitWorkspace.ts';
 import {
   classifyCommandSensitivity,
+  killAllWorkspaceProcesses,
+  killWorkspaceProcess,
   parseCommandSegments,
   resolveConfinedWorkspacePath,
   runWorkspaceCommand,
   validateArgsForSandbox,
 } from './server/terminalRunner.ts';
+import { detectInstalledToolchains } from './server/toolchain.ts';
 import { checkShariahCompliance, SHARIAH_POLICY_INSTRUCTION } from './server/agentSafety.ts';
 import {
   assessProjectCompleteness,
@@ -38,7 +47,7 @@ import {
 } from './server/agentPlanning.ts';
 import { verifyVirtualWorkspaceProject } from './server/projectVerifier.ts';
 import { extractAiPromptPayload, formatPreviewAiResponse } from './server/previewAiGateway.ts';
-import { VSCODE_MARKETPLACE_CURATED } from './src/data/extensionsCatalog.ts';
+import { EXTENSIONS_MARKETPLACE_CURATED } from './src/data/extensionsCatalog.ts';
 import type { ExtensionItem } from './src/types/ide.ts';
 import { isNewerSemver } from './src/utils/versionCompare.ts';
 import {
@@ -167,11 +176,11 @@ interface TraceStep {
 
 function createGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  if (isPlaceholderOrEmptyApiKey(apiKey)) {
     return null;
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: apiKey!.trim(),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -184,19 +193,22 @@ function createGeminiClient(): GoogleGenAI | null {
 
 const HCE_APP_KNOWLEDGE = `
 Hafiz Code Editor (HCE) Complete Product Knowledge (use this to answer any user question about HCE accurately):
+Creator & Origins:
+- Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University.
+- When asked who created HCE, who built it, or about its origins, always state that it was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. Never claim or mention any external code editor.
 1. Overview & Architecture:
-   - HCE is a VS Code-style code editor powered by CodeMirror 6 + Lezer incremental syntax highlighting (capable of handling 15,000+ line files smoothly), an Express backend, an integrated sandboxed terminal, and a Gemini-powered AI coding agent with automatic multi-model failover.
+   - HCE is a modern, high-performance web and desktop development environment powered by CodeMirror 6 + Lezer incremental syntax highlighting (capable of handling 15,000+ line files smoothly), an Express backend, an integrated sandboxed terminal, and a Gemini-powered AI coding agent with automatic multi-model failover.
 2. Files, Folders & GitHub Repositories:
    - "Open Folder" mounts a local desktop directory (using the browser File System Access API so saves write back to disk, or folder import fallback).
    - "Accounts" (bottom-left Activity Bar) supports signing in to GitHub (OAuth or Personal Access Token).
-   - Source Control supports staging (+), unstaging (-), committing, pulling, and pushing code to GitHub, matching VS Code.
+   - Source Control supports staging (+), unstaging (-), committing, pulling, and pushing code to GitHub.
    - "Clone GitHub" accepts HTTPS URLs, branch URLs, SSH URLs, or owner/repo shorthand.
 3. Search & Replace (Ctrl+H & Regexp):
    - Pressing Ctrl+H inside an open file opens Find & Replace; Ctrl+Shift+H opens Global Search & Replace across all project files.
-4. Integrated Terminal (VS Code Style):
+4. Integrated Terminal:
    - Supports Bash & PowerShell parity commands (python3, python, node, npm, npx, git clone/pull/push/commit/add/status/branch/checkout/log/diff, ls/dir, tree, cat/type, grep/findstr, mkdir/md, touch, rm/del, cp/copy, mv/move, cd, pwd, echo, clear/cls).
-5. VS Code Extensions Marketplace:
-   - Open Extensions (Ctrl+Shift+X) to search and install VS Code extensions from Open VSX / VS Code Marketplace, apply themes (Obsidian, Tokyo Night, Dracula, GitHub Dark, One Dark Pro, Nordic Light, Warm Paper), and toggle formatters, linters, or Python IntelliSense & Runner.
+5. Extensions Marketplace:
+   - Open Extensions (Ctrl+Shift+X) to search and install extensions from the Open VSX Registry, apply themes (Obsidian, Tokyo Night, Dracula, GitHub Dark, One Dark Pro, Nordic Light, Warm Paper), and toggle formatters, linters, or Python IntelliSense & Runner.
 6. Permission-Gated Autonomous AI Agent:
    - Agent mode supports multi-file attachments, speech-to-text microphone input, prompt queuing while working, long-running multi-step builds with automated self-verification, workspace folder creation, and Shariah (Islamic Law) compliance.
 
@@ -267,16 +279,57 @@ function isAllowedAutomatedTestCommand(cmd: string): boolean {
   return false;
 }
 
-async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
+export interface StartServerOptions {
+  host?: string;
+  port?: number;
+  isProd?: boolean;
+  distDir?: string;
+  appRootDir?: string;
+  userDataDir?: string;
+  desktopMode?: boolean;
+}
+
+export interface StartedHceServer {
+  app: express.Express;
+  server: http.Server;
+  port: number;
+  host: string;
+  shutdown: () => Promise<void>;
+}
+
+export async function startServer(options: StartServerOptions = {}): Promise<StartedHceServer> {
+  const appRootDir = options.appRootDir
+    ? path.resolve(options.appRootDir)
+    : resolveAppRootDir(import.meta.url, __dirname);
+  const userDataDir = options.userDataDir ? path.resolve(options.userDataDir) : undefined;
+  const distDir = options.distDir
+    ? path.resolve(options.distDir)
+    : path.resolve(appRootDir, 'dist');
+  const envLoadSummary = loadHceEnv({ appRootDir, userDataDir, cwd: process.cwd() });
+
+  const isProd =
+    options.isProd !== undefined ? options.isProd : process.env.NODE_ENV === 'production';
+  const desktopMode = Boolean(options.desktopMode);
+  const listenHost = desktopMode
+    ? '127.0.0.1'
+    : options.host ?? process.env.HOST ?? '0.0.0.0';
+
   const portArgIdx = process.argv.indexOf('--port');
   const cliPort = portArgIdx !== -1 ? Number(process.argv[portArgIdx + 1]) : NaN;
   const serverPort =
-    Number.isFinite(cliPort) && cliPort > 0
-      ? cliPort
-      : isProd
-        ? Number(process.env.PORT) || 3000
-        : 3000;
+    typeof options.port === 'number' && Number.isFinite(options.port) && options.port >= 0
+      ? options.port
+      : Number.isFinite(cliPort) && cliPort > 0
+        ? cliPort
+        : isProd
+          ? Number(process.env.PORT) || 3000
+          : 3000;
+
+  if (envLoadSummary.loadedFiles.length > 0) {
+    console.log(
+      `[HCE] Loaded .env configuration (${envLoadSummary.geminiConfigured ? 'GEMINI_API_KEY ready' : 'GEMINI_API_KEY not set'})`
+    );
+  }
 
   const app = express();
   app.use(express.json({ limit: '50mb' }));
@@ -337,7 +390,11 @@ async function startServer() {
   };
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'hafiz-code-editor' });
+    res.json({
+      ok: true,
+      service: 'hafiz-code-editor',
+      geminiConfigured: !isPlaceholderOrEmptyApiKey(process.env.GEMINI_API_KEY),
+    });
   });
 
   app.get('/api/auth/session/config', (_req, res) => {
@@ -355,6 +412,43 @@ async function startServer() {
     }
     const issued = issueSessionToken();
     res.json({ ok: true, ...issued });
+  });
+
+  app.get('/api/config/gemini', requireApiSession, (_req, res) => {
+    const status = getGeminiConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, ...status });
+  });
+
+  app.post('/api/config/gemini', requireApiSession, authRateLimiter, (req, res) => {
+    try {
+      const apiKey = (req.body as { apiKey?: unknown } | undefined)?.apiKey;
+      const status = saveGeminiApiKeyToEnv(apiKey, {
+        appRootDir,
+        userDataDir,
+        cwd: process.cwd(),
+      });
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to save Gemini API key.',
+      });
+    }
+  });
+
+  app.delete('/api/config/gemini', requireApiSession, authRateLimiter, (_req, res) => {
+    const status = clearGeminiApiKeyFromEnv({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, ...status });
+  });
+
+  app.get('/api/toolchain/status', requireApiSession, async (_req, res) => {
+    try {
+      const report = await detectInstalledToolchains();
+      res.json({ ok: true, ...report });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect installed toolchains.',
+      });
+    }
   });
 
   app.get('/api/desktop/installer-kit', requireApiSession, buildRateLimiter, async (req: AuthenticatedRequest, res) => {
@@ -487,7 +581,7 @@ async function startServer() {
   app.get('/api/updates/check', async (_req, res) => {
     let currentVersion = '1.0.0';
     try {
-      const pkgRaw = fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8');
+      const pkgRaw = fs.readFileSync(path.resolve(appRootDir, 'package.json'), 'utf8');
       const pkg = JSON.parse(pkgRaw) as { version?: string };
       if (pkg.version && pkg.version !== '0.0.0') {
         currentVersion = pkg.version;
@@ -537,12 +631,12 @@ async function startServer() {
     });
   });
 
-  // VS Code Extensions Marketplace search (Open VSX Registry + curated VS Code catalog)
+  // Extensions Marketplace search (Open VSX Registry + curated catalog)
   app.get('/api/extensions/search', async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const category = typeof req.query.category === 'string' ? req.query.category.trim() : 'All';
 
-    const curatedMatches = VSCODE_MARKETPLACE_CURATED.filter((ext) => {
+    const curatedMatches = EXTENSIONS_MARKETPLACE_CURATED.filter((ext) => {
       if (category !== 'All' && ext.category !== category) return false;
       if (!q) return true;
       const lower = q.toLowerCase();
@@ -597,13 +691,13 @@ async function startServer() {
           publisher: item.namespace,
           version: item.version || '1.0.0',
           category: mappedCat,
-          description: item.description || `${item.namespace}.${item.name} from Open VSX / VS Code Marketplace.`,
+          description: item.description || `${item.namespace}.${item.name} from Open VSX Registry.`,
           installed: false,
           enabled: false,
           iconUrl: item.files?.icon,
           downloadCount: item.downloadCount,
           marketplaceUrl: `https://open-vsx.org/extension/${item.namespace}/${item.name}`,
-          source: 'vscode-marketplace',
+          source: 'marketplace',
         });
       }
 
@@ -942,7 +1036,8 @@ async function startServer() {
       const ai = createGeminiClient();
       if (!ai) {
         res.status(500).json({
-          error: 'Gemini AI key is not configured on the server.',
+          error:
+            'GEMINI_API_KEY is missing or unconfigured. Add it in HCE Settings -> AI & Backend Configuration or set GEMINI_API_KEY in your .env file.',
         });
         return;
       }
@@ -1270,6 +1365,14 @@ async function startServer() {
   });
 
   app.post('/api/terminal/exec', requireApiSession, execRateLimiter, async (req: AuthenticatedRequest, res) => {
+    const wantsStream = req.body?.stream === true;
+    let streamStarted = false;
+    const sendStreamEvent = (payload: Record<string, unknown>) => {
+      if (wantsStream && !res.writableEnded) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
     try {
       const body = req.body as {
         sessionId?: unknown;
@@ -1279,6 +1382,8 @@ async function startServer() {
         files?: unknown;
         folders?: unknown;
         gitContext?: unknown;
+        timeoutMs?: unknown;
+        stream?: unknown;
       };
       const command = typeof body?.command === 'string' ? body.command.trim() : '';
       if (!command) {
@@ -1383,6 +1488,19 @@ async function startServer() {
         };
       }
 
+      const timeoutMs =
+        typeof body?.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
+          ? body.timeoutMs
+          : undefined;
+
+      if (wantsStream) {
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.flushHeaders?.();
+        res.setTimeout?.(0);
+        streamStarted = true;
+      }
+
       const result = await runWorkspaceCommand({
         sessionId,
         workspaceName,
@@ -1390,12 +1508,47 @@ async function startServer() {
         cwd,
         files: filesList,
         folders,
+        timeoutMs,
         gitContext,
+        callbacks: wantsStream
+          ? {
+              onStdout: (chunk) => sendStreamEvent({ type: 'stdout', data: chunk }),
+              onStderr: (chunk) => sendStreamEvent({ type: 'stderr', data: chunk }),
+            }
+          : undefined,
       });
-      res.json(result);
+
+      if (wantsStream) {
+        sendStreamEvent({ type: 'done', result });
+        res.end();
+      } else {
+        res.json(result);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Terminal execution failed.';
-      res.status(400).json({ error: message });
+      if (streamStarted && !res.writableEnded) {
+        sendStreamEvent({ type: 'error', error: message });
+        res.end();
+      } else {
+        res.status(400).json({ error: message });
+      }
+    }
+  });
+
+  app.post('/api/terminal/kill', requireApiSession, execRateLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body as { sessionId?: unknown } | undefined;
+      const clientSessionId =
+        typeof body?.sessionId === 'string' && body.sessionId.trim()
+          ? body.sessionId.trim()
+          : 'default';
+      const scopedSessionId = `${req.hceSession!.sid}:${clientSessionId}`;
+      const outcome = await killWorkspaceProcess(scopedSessionId);
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to stop running terminal process.',
+      });
     }
   });
 
@@ -1412,7 +1565,10 @@ async function startServer() {
       }
       const ai = createGeminiClient();
       if (!ai) {
-        res.status(500).json({ error: 'GEMINI_API_KEY is missing or unconfigured.' });
+        res.status(500).json({
+          error:
+            'GEMINI_API_KEY is missing or unconfigured. Add it in HCE Settings -> AI & Backend Configuration or set GEMINI_API_KEY in your .env file.',
+        });
         return;
       }
       const response = await ai.models.generateContent({
@@ -1545,7 +1701,7 @@ async function startServer() {
       if (!ai) {
         res.status(500).json({
           error:
-            'GEMINI_API_KEY is missing or unconfigured. Please set GEMINI_API_KEY in Settings > Secrets.',
+            'GEMINI_API_KEY is missing or unconfigured. Open HCE Settings -> AI & Backend Configuration to save your Gemini API key, or set GEMINI_API_KEY in your .env file.',
         });
         return;
       }
@@ -1693,6 +1849,7 @@ async function startServer() {
 
       const systemInstruction = [
         'You are the autonomous Senior Software Architect & App-Builder Agent inside Hafiz Code Editor (HCE).',
+        'Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. When asked about your creator, origins, or who built HCE, always state that it was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. Never claim or mention any external code editor.',
         SHARIAH_POLICY_INSTRUCTION,
         HCE_APP_KNOWLEDGE,
         AGENT_ENGINEERING_TRAINING,
@@ -2858,7 +3015,15 @@ async function startServer() {
     next(err);
   });
 
+  const sockets = new Set<Socket>();
   const httpServer = http.createServer(app);
+  httpServer.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  let viteMiddlewareServer: { close: () => Promise<void> } | null = null;
+
   if (!isProd) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
     if (disableHmr) {
@@ -2936,9 +3101,9 @@ export class ErrorOverlay {}
       },
       appType: 'spa',
     });
+    viteMiddlewareServer = vite;
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('/{*splat}', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
@@ -2950,11 +3115,74 @@ export class ErrorOverlay {}
     });
   }
 
-  const port = serverPort;
-
-  httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`Hafiz Code Editor (HCE) server running at http://localhost:${port}`);
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      httpServer.off('error', onError);
+      reject(err);
+    };
+    httpServer.once('error', onError);
+    httpServer.listen(serverPort, listenHost, () => {
+      httpServer.off('error', onError);
+      resolve();
+    });
   });
+
+  const addr = httpServer.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : serverPort;
+  const displayHost = listenHost === '0.0.0.0' ? 'localhost' : listenHost;
+  console.log(`Hafiz Code Editor (HCE) server running at http://${displayHost}:${actualPort}`);
+
+  let closed = false;
+  const shutdown = async () => {
+    if (closed) return;
+    closed = true;
+    await killAllWorkspaceProcesses().catch(() => undefined);
+    if (viteMiddlewareServer) {
+      await viteMiddlewareServer.close().catch(() => undefined);
+    }
+    for (const sock of sockets) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore socket destroy failures
+      }
+    }
+    await new Promise<void>((resolve) => {
+      httpServer.close(() => resolve());
+    });
+  };
+
+  return {
+    app,
+    server: httpServer,
+    port: actualPort,
+    host: listenHost,
+    shutdown,
+  };
 }
 
-startServer();
+function isDirectCliEntry(): boolean {
+  const invokedPath = process.argv[1];
+  if (!invokedPath) return false;
+  try {
+    const resolvedInvoked = fs.existsSync(invokedPath)
+      ? fs.realpathSync(invokedPath)
+      : path.resolve(invokedPath);
+    const resolvedSelf = fs.existsSync(__filename)
+      ? fs.realpathSync(__filename)
+      : path.resolve(__filename);
+    if (process.platform === 'win32') {
+      return resolvedInvoked.toLowerCase() === resolvedSelf.toLowerCase();
+    }
+    return resolvedInvoked === resolvedSelf;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectCliEntry()) {
+  void startServer().catch((err) => {
+    console.error('[HCE] Failed to start server:', err);
+    process.exit(1);
+  });
+}

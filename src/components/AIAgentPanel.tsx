@@ -1130,7 +1130,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
             <div className="space-y-1.5">
               <div className="text-xs font-semibold">Autonomous Workspace AI Coding Agent</div>
               <p className="text-xs leading-relaxed" style={{ color: 'var(--hce-text-muted)' }}>
-                The agent inspects your project ({allPaths.length} files), builds multi-file solutions from a single prompt, verifies syntax & tests before finishing, and gates file edits behind your permission.
+                The agent inspects your project ({allPaths.length} files), builds multi-file solutions from a single prompt, verifies syntax & tests before finishing, and gates file edits behind your permission. Created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University.
               </p>
             </div>
 
