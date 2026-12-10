@@ -16,6 +16,7 @@ import {
   FileText,
   Flame,
   FolderPlus,
+  Hammer,
   Image as ImageIcon,
   Loader2,
   Mic,
@@ -35,8 +36,10 @@ import {
 import type {
   AgentAttachment,
   AgentChecklistItem,
+  AgentExecutionReport,
   AgentMessage,
   AgentProposal,
+  AgentScreenshotArtifact,
   AttachmentCategory,
   BuildDeliverable,
   QueuedAgentPrompt,
@@ -46,6 +49,11 @@ import { hceFetch } from '../utils/apiClient';
 import { computeLineDiff, getCompactDiffHunks } from '../utils/diffEngine';
 import { formatElapsedDuration, formatPromptQueueLabel } from '../utils/agentAndTerminalHelpers';
 import { RichMessageContent } from './RichMessageContent';
+import {
+  ExecutionReportDisclosure,
+  ScreenshotCaptureStrip,
+  ScreenshotLightboxModal,
+} from './AgentVerificationViews';
 import {
   extractOfficeDocumentText,
   inferAttachmentDescriptor,
@@ -127,9 +135,16 @@ interface AIAgentPanelProps {
   liveSteps?: string[];
   liveChecklist?: AgentChecklistItem[];
   liveDeliverables?: BuildDeliverable[];
+  liveScreenshots?: AgentScreenshotArtifact[];
+  liveReport?: AgentExecutionReport | null;
   activeRequestStartedAt?: number | null;
   lastRunDurationMs?: number | null;
   promptQueue: QueuedAgentPrompt[];
+  buildMode: boolean;
+  onToggleBuildMode: () => void;
+  hasLocalFolder?: boolean;
+  canRevertMessageId?: (messageId: string) => boolean;
+  onRevertBuildMessage?: (messageId: string) => void;
   onSendPrompt: (
     prompt: string,
     contextFiles: string[],
@@ -757,9 +772,16 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
   liveSteps = [],
   liveChecklist = [],
   liveDeliverables = [],
+  liveScreenshots = [],
+  liveReport = null,
   activeRequestStartedAt,
   lastRunDurationMs,
   promptQueue,
+  buildMode,
+  onToggleBuildMode,
+  hasLocalFolder = false,
+  canRevertMessageId,
+  onRevertBuildMessage,
   onSendPrompt,
   onRemoveQueuedPrompt,
   onApproveProposal,
@@ -778,6 +800,10 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
+  const [previewShotState, setPreviewShotState] = useState<{
+    shot: AgentScreenshotArtifact;
+    list: AgentScreenshotArtifact[];
+  } | null>(null);
   const SINGLE_LINE_HEIGHT = 22;
   const [liveElapsedMs, setLiveElapsedMs] = useState(0);
   const [manualComposerHeight, setManualComposerHeight] = useState<number | null>(null);
@@ -1130,7 +1156,9 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
             <div className="space-y-1.5">
               <div className="text-xs font-semibold">Autonomous Workspace AI Coding Agent</div>
               <p className="text-xs leading-relaxed" style={{ color: 'var(--hce-text-muted)' }}>
-                The agent inspects your project ({allPaths.length} files), builds multi-file solutions from a single prompt, verifies syntax & tests before finishing, and gates file edits behind your permission. Created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University.
+                {buildMode
+                  ? `Build Mode is active: the agent inspects your project (${allPaths.length} files), creates folders/files, and runs build & test commands autonomously in a live sandbox before saving. Created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University.`
+                  : `Review Mode is active: the agent inspects your project (${allPaths.length} files), builds multi-file solutions from a single prompt, and stages edits/commands for your approval. Created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University.`}
               </p>
             </div>
 
@@ -1192,12 +1220,29 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                     <span className="font-mono-code text-[10px]">
                       {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
-                    {msg.role !== 'error' && msg.content.trim().length > 0 && (
+                    {msg.role === 'assistant' && msg.buildMode && canRevertMessageId?.(msg.id) && onRevertBuildMessage && (
+                      <button
+                        type="button"
+                        onClick={() => onRevertBuildMessage(msg.id)}
+                        data-testid={`revert-build-${msg.id}`}
+                        title="Revert workspace changes applied during this Build Mode run"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium hover:bg-[var(--hce-surface-hover)]"
+                        style={{
+                          borderColor: 'var(--hce-border)',
+                          color: 'var(--hce-text-muted)',
+                          backgroundColor: 'var(--hce-surface)',
+                        }}
+                      >
+                        <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+                        <span>Revert Build</span>
+                      </button>
+                    )}
+                    {msg.role === 'assistant' && msg.content.trim().length > 0 && (
                       <CopySvgButton
                         text={msg.content}
-                        title={msg.role === 'user' ? 'Copy prompt' : 'Copy response'}
-                        ariaLabel={msg.role === 'user' ? 'Copy sent prompt' : 'Copy agent response'}
-                        testId={msg.role === 'user' ? 'copy-user-prompt' : 'copy-assistant-message'}
+                        title="Copy response"
+                        ariaLabel="Copy agent response"
+                        testId="copy-assistant-message"
                       />
                     )}
                   </div>
@@ -1270,13 +1315,26 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                   <ExecutionChecklistCard items={msg.checklist} />
                 )}
 
+                {msg.screenshots && msg.screenshots.length > 0 && (
+                  <ScreenshotCaptureStrip
+                    screenshots={msg.screenshots}
+                    onSelectShot={(shot) =>
+                      setPreviewShotState({ shot, list: msg.screenshots ?? [shot] })
+                    }
+                  />
+                )}
+
+                {msg.executionReport && (
+                  <ExecutionReportDisclosure report={msg.executionReport} />
+                )}
+
                 {msg.deliverables && msg.deliverables.length > 0 && (
                   <DeliverableCardsList items={msg.deliverables} />
                 )}
 
                 {msg.proposals && msg.proposals.length > 0 && (
                   <div className="space-y-2 pt-1">
-                    {pendingCount > 1 && (
+                    {(pendingCount > 1 || (Boolean(msg.buildMode) && hasLocalFolder && pendingCount > 0)) && (
                       <div
                         className="flex items-center justify-between px-2.5 py-1.5 rounded border text-[11px]"
                         style={{
@@ -1284,7 +1342,11 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                           borderColor: 'var(--hce-border)',
                         }}
                       >
-                        <span>{pendingCount} pending file permissions</span>
+                        <span>
+                          {msg.buildMode && hasLocalFolder
+                            ? `${pendingCount} built file${pendingCount === 1 ? '' : 's'} ready in memory — save to local folder?`
+                            : `${pendingCount} pending file permissions`}
+                        </span>
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
@@ -1292,7 +1354,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                             className="px-2 py-0.5 rounded border hover:bg-[var(--hce-surface-hover)]"
                             style={{ borderColor: 'var(--hce-border)' }}
                           >
-                            Reject All
+                            {msg.buildMode && hasLocalFolder ? 'Discard' : 'Reject All'}
                           </button>
                           <button
                             type="button"
@@ -1301,7 +1363,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                             style={{ backgroundColor: 'var(--hce-accent)' }}
                           >
                             <CheckCheck className="w-3 h-3" />
-                            <span>Approve All</span>
+                            <span>{msg.buildMode && hasLocalFolder ? 'Save All to Folder' : 'Approve All'}</span>
                           </button>
                         </div>
                       </div>
@@ -1357,6 +1419,17 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
             {liveChecklist.length > 0 && (
               <ExecutionChecklistCard items={liveChecklist} title="Live Progress Checklist" />
             )}
+
+            {liveScreenshots.length > 0 && (
+              <ScreenshotCaptureStrip
+                screenshots={liveScreenshots}
+                onSelectShot={(shot) =>
+                  setPreviewShotState({ shot, list: liveScreenshots })
+                }
+              />
+            )}
+
+            {liveReport && <ExecutionReportDisclosure report={liveReport} />}
 
             {liveDeliverables.length > 0 && (
               <DeliverableCardsList items={liveDeliverables} />
@@ -1523,17 +1596,6 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => uploadInputRef.current?.click()}
-            title="Attach documents (.docx, .pptx, .xlsx, PDF), photos, videos, HTML/CSS, or code files"
-            className="px-2 py-0.5 rounded border flex items-center gap-1 hover:bg-[var(--hce-surface)]"
-            style={{ borderColor: 'var(--hce-border)', color: 'var(--hce-text-muted)' }}
-          >
-            <Upload className="w-3 h-3" />
-            <span>Attach Files</span>
-          </button>
-
           {activeFilePath && (
             <button
               type="button"
@@ -1592,7 +1654,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
         )}
 
         <div
-          className="rounded border pt-2 pr-2 pb-2 pl-0 w-full max-w-full min-w-0 space-y-2"
+          className="rounded border p-2 w-full max-w-full min-w-0 space-y-2"
           style={{ backgroundColor: 'var(--hce-bg)', borderColor: 'var(--hce-border)' }}
         >
           <textarea
@@ -1616,7 +1678,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
             placeholder={
               isLoading
                 ? 'Agent is working — type your next prompt to queue it...'
-                : 'Ask HCE Agent to build, inspect, write prompts, or attach docs/photos/videos...'
+                : 'Ask HCE Agent to build, inspect, or attach files...'
             }
             aria-label="AI Agent prompt input"
             dir="auto"
@@ -1627,14 +1689,40 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
           />
 
           <div className="flex items-center justify-between gap-2">
-            <CopySvgButton
-              text={input}
-              label="Copy prompt"
-              title="Copy your prompt text"
-              ariaLabel="Copy typed prompt"
-              testId="copy-composer-prompt"
-              disabled={!input.trim()}
-            />
+            <div className="flex items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => uploadInputRef.current?.click()}
+                title="Attach documents (.docx, .pptx, .xlsx, PDF), photos, videos, HTML/CSS, or code files"
+                aria-label="Attach Files"
+                className="px-2 py-1 rounded border flex items-center gap-1.5 hover:bg-[var(--hce-surface)] transition-colors text-xs font-normal shrink-0"
+                style={{ borderColor: 'var(--hce-border)', color: 'var(--hce-text-muted)' }}
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Attach Files</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleBuildMode}
+                aria-pressed={buildMode}
+                data-testid="build-mode-toggle"
+                title={
+                  buildMode
+                    ? 'Build Mode On — reads files, creates folders/files, and runs build & test commands autonomously in sandbox before saving.'
+                    : 'Build Mode Off — asks permission before applying edits or running build commands.'
+                }
+                className="px-2 py-1 rounded border flex items-center gap-1.5 transition-colors text-xs font-medium shrink-0"
+                style={{
+                  borderColor: buildMode ? 'var(--hce-accent)' : 'var(--hce-border)',
+                  backgroundColor: buildMode ? 'var(--hce-accent-soft)' : 'transparent',
+                  color: buildMode ? 'var(--hce-accent)' : 'var(--hce-text-muted)',
+                }}
+              >
+                <Hammer className="w-3.5 h-3.5 shrink-0" />
+                <span>Build Mode</span>
+              </button>
+            </div>
 
             <div className="flex items-center gap-2">
               <button
@@ -1700,6 +1788,14 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
           </div>
         </div>
       </form>
+
+      {previewShotState && (
+        <ScreenshotLightboxModal
+          shot={previewShotState.shot}
+          allScreenshots={previewShotState.list}
+          onClose={() => setPreviewShotState(null)}
+        />
+      )}
     </aside>
   );
 };

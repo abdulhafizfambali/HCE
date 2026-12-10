@@ -324,3 +324,150 @@ test('IterativePlanManager enforces iterative verify/refine passes per planned i
   assert.equal(requiresStructuredPlanningLoop('Add dark mode toggle'), true);
   assert.equal(requiresStructuredPlanningLoop('Write a reusable prompt for AI chat'), false);
 });
+
+test('Build Mode skips forced planning stalls and nudges if complex app only has shallow <55 line stubs', () => {
+  const shallow30 = Array.from({ length: 28 }, (_, i) => `const x${i} = ${i};`).join('\n');
+  const rich80 = Array.from({ length: 80 }, (_, i) => `export const mod${i} = ${i};`).join('\n');
+
+  const baseProposals = [
+    { action: 'create_folder', path: 'uni-mgmt', isWorkspaceRoot: true },
+    { action: 'create', path: 'uni-mgmt/server.js', proposedContent: shallow30 },
+    { action: 'create', path: 'uni-mgmt/models/Student.js', proposedContent: shallow30 },
+    { action: 'create', path: 'uni-mgmt/models/Course.js', proposedContent: shallow30 },
+    { action: 'create', path: 'uni-mgmt/routes/api.js', proposedContent: shallow30 },
+    { action: 'create', path: 'uni-mgmt/public/index.html', proposedContent: shallow30 },
+    { action: 'create', path: 'uni-mgmt/tests/sanity.js', proposedContent: shallow30 },
+  ];
+
+  const shallowBuildRes = assessProjectCompleteness({
+    prompt: 'Create a university management system with courses and enrollments',
+    mode: 'agent',
+    buildMode: true,
+    startedWithEmptyWorkspace: true,
+    workspaceName: '',
+    existingFilePaths: [],
+    enforcePlanningLoops: true,
+    planReviewCount: 0,
+    planSatisfied: false,
+    unfinishedPlanItems: ['Step 1'],
+    proposedChanges: baseProposals,
+    lastVerifyPassed: true,
+    lastVerifyAfterFinalEdit: true,
+    nudgesUsed: 0,
+  });
+  assert.equal(shallowBuildRes.complete, false);
+  assert.match(shallowBuildRes.nudgeReason ?? '', /largest code\/UI file is only 28 lines/i);
+
+  const richProposals = baseProposals.map((p, idx) =>
+    idx === 1 ? { ...p, proposedContent: rich80 } : p
+  );
+  const completeBuildRes = assessProjectCompleteness({
+    prompt: 'Create a university management system with courses and enrollments',
+    mode: 'agent',
+    buildMode: true,
+    startedWithEmptyWorkspace: true,
+    workspaceName: '',
+    existingFilePaths: [],
+    enforcePlanningLoops: true,
+    planReviewCount: 0,
+    planSatisfied: false,
+    unfinishedPlanItems: ['Step 1'],
+    proposedChanges: richProposals,
+    lastVerifyPassed: true,
+    lastVerifyAfterFinalEdit: true,
+    nudgesUsed: 0,
+  });
+  assert.equal(completeBuildRes.complete, true);
+});
+
+test('assessProjectCompleteness enforces screenshot capture, inspection, and defect resolution when requireVisualInspection is active', () => {
+  const uiProposals = [
+    { action: 'create', path: 'index.html', proposedContent: '<!doctype html><html><body><h1>App</h1></body></html>' },
+    { action: 'create', path: 'styles.css', proposedContent: 'body { margin: 0; }' },
+  ];
+
+  const missingShot = assessProjectCompleteness({
+    prompt: 'Update UI styling',
+    mode: 'agent',
+    buildMode: true,
+    startedWithEmptyWorkspace: false,
+    workspaceName: 'ui-app',
+    existingFilePaths: ['index.html', 'styles.css'],
+    readFilesCount: 2,
+    proposedChanges: uiProposals,
+    lastVerifyPassed: true,
+    lastVerifyAfterFinalEdit: true,
+    requireVisualInspection: true,
+    hasUiFiles: true,
+    hasCapturedScreenshot: false,
+    hasInspectedScreenshot: false,
+    unresolvedVisualDefects: 0,
+    nudgesUsed: 0,
+  });
+  assert.equal(missingShot.complete, false);
+  assert.match(missingShot.nudgeReason ?? '', /capture_responsive_screenshots|launch_application/);
+
+  const missingInspect = assessProjectCompleteness({
+    prompt: 'Update UI styling',
+    mode: 'agent',
+    buildMode: true,
+    startedWithEmptyWorkspace: false,
+    workspaceName: 'ui-app',
+    existingFilePaths: ['index.html', 'styles.css'],
+    readFilesCount: 2,
+    proposedChanges: uiProposals,
+    lastVerifyPassed: true,
+    lastVerifyAfterFinalEdit: true,
+    requireVisualInspection: true,
+    hasUiFiles: true,
+    hasCapturedScreenshot: true,
+    hasInspectedScreenshot: false,
+    unresolvedVisualDefects: 0,
+    nudgesUsed: 0,
+  });
+  assert.equal(missingInspect.complete, false);
+  assert.match(missingInspect.nudgeReason ?? '', /inspect_screenshot/);
+
+  const unresolvedDefects = assessProjectCompleteness({
+    prompt: 'Update UI styling',
+    mode: 'agent',
+    buildMode: true,
+    startedWithEmptyWorkspace: false,
+    workspaceName: 'ui-app',
+    existingFilePaths: ['index.html', 'styles.css'],
+    readFilesCount: 2,
+    proposedChanges: uiProposals,
+    lastVerifyPassed: true,
+    lastVerifyAfterFinalEdit: true,
+    requireVisualInspection: true,
+    hasUiFiles: true,
+    hasCapturedScreenshot: true,
+    hasInspectedScreenshot: true,
+    unresolvedVisualDefects: 2,
+    nudgesUsed: 0,
+  });
+  assert.equal(unresolvedDefects.complete, false);
+  assert.match(unresolvedDefects.nudgeReason ?? '', /2 unresolved defect/);
+
+  const passedAll = assessProjectCompleteness({
+    prompt: 'Update UI styling',
+    mode: 'agent',
+    buildMode: true,
+    startedWithEmptyWorkspace: false,
+    workspaceName: 'ui-app',
+    existingFilePaths: ['index.html', 'styles.css'],
+    readFilesCount: 2,
+    proposedChanges: uiProposals,
+    lastVerifyPassed: true,
+    lastVerifyAfterFinalEdit: true,
+    requireVisualInspection: true,
+    hasUiFiles: true,
+    hasCapturedScreenshot: true,
+    hasInspectedScreenshot: true,
+    unresolvedVisualDefects: 0,
+    nudgesUsed: 0,
+  });
+  assert.equal(passedAll.complete, true);
+});
+
+

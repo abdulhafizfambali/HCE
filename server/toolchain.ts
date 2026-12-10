@@ -189,6 +189,31 @@ async function getWindowsFallbackPythonDirs(
   return candidateDirs;
 }
 
+async function getWindowsFallbackGitDirs(
+  env: NodeJS.ProcessEnv,
+  fsProbe: FilesystemProbe
+): Promise<string[]> {
+  const winPath = path.win32;
+  const candidateDirs: string[] = [];
+  const programFiles = getEnvValueCI(env, 'ProgramFiles') || 'C:\\Program Files';
+  const programFilesX86 = getEnvValueCI(env, 'ProgramFiles(x86)') || 'C:\\Program Files (x86)';
+  const localAppData = getEnvValueCI(env, 'LOCALAPPDATA');
+  const programData = getEnvValueCI(env, 'ProgramData') || 'C:\\ProgramData';
+
+  candidateDirs.push(winPath.join(programFiles, 'Git', 'cmd'));
+  candidateDirs.push(winPath.join(programFiles, 'Git', 'bin'));
+  candidateDirs.push(winPath.join(programFilesX86, 'Git', 'cmd'));
+  candidateDirs.push(winPath.join(programFilesX86, 'Git', 'bin'));
+  if (localAppData) {
+    candidateDirs.push(winPath.join(localAppData, 'Programs', 'Git', 'cmd'));
+    candidateDirs.push(winPath.join(localAppData, 'Programs', 'Git', 'bin'));
+  }
+  candidateDirs.push(winPath.join(programData, 'Git', 'cmd'));
+  candidateDirs.push('C:\\Git\\cmd');
+  candidateDirs.push('C:\\Git\\bin');
+  return candidateDirs;
+}
+
 async function searchDirsForCommand(
   names: string[],
   dirs: string[],
@@ -378,6 +403,19 @@ export async function resolveExecutable(
       viaVenv: false,
       source: 'path',
     };
+  }
+
+  if (platform === 'win32' && cmdLower === 'git') {
+    const winGitDirs = await getWindowsFallbackGitDirs(env, fsProbe);
+    const gitExe = await searchDirsForCommand(['git'], winGitDirs, extList, platform, fsProbe);
+    if (gitExe) {
+      return {
+        resolvedPath: gitExe,
+        isBatchScript: isWindowsBatchFile(gitExe),
+        viaVenv: false,
+        source: 'windows-git',
+      };
+    }
   }
 
   // 5. Windows standard Python & launcher fallback locations (handles python not added to PATH or WindowsApps 0-byte stub)

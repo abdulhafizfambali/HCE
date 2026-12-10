@@ -15,10 +15,11 @@ export interface HceSessionPayload {
 }
 
 export interface HceScopedTokenPayload {
-  typ: 'preview' | 'download' | 'oauth_state';
+  typ: 'preview' | 'download' | 'oauth_state' | 'screenshot';
   sid: string;
   previewId?: string;
   buildId?: string;
+  shotId?: string;
   filename?: string;
   nonce?: string;
   iat: number;

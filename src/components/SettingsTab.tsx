@@ -444,7 +444,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <section className="border-t pt-5 space-y-1" style={{ borderColor: 'var(--hce-border)' }}>
           <div className="text-xs font-medium">About Hafiz Code Editor (HCE)</div>
           <div className="text-[11px] leading-relaxed" style={{ color: 'var(--hce-text-muted)' }}>
-            Hafiz Code Editor was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University.
+            Hafiz Code Editor was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University.
           </div>
         </section>
       </div>

@@ -151,7 +151,7 @@ test('buildSanitizedChildEnv strips sensitive parent environment variables', () 
 });
 
 test('toolRegistry exposes unified non-conflicting definitions matching active tools', () => {
-  assert.equal(ACTIVE_HCE_TOOLS.length, 21);
+  assert.equal(ACTIVE_HCE_TOOLS.length, 42);
   assert.equal(ACTIVE_HCE_TOOL_DECLARATIONS.length, ACTIVE_HCE_TOOLS.length);
   assert.equal(HCE_TOOL_REGISTRY_BY_NAME.size, ACTIVE_HCE_TOOLS.length);
 

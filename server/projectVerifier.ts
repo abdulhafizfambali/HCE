@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
 import { resolveConfinedWorkspacePath, runWorkspaceCommand } from './terminalRunner.ts';
 import { buildSafeSpawnCommand, resolveExecutable } from './toolchain.ts';
+import { inspectProjectStructure } from './workspaceTools.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -47,6 +48,7 @@ export interface ProjectVerifyResult {
   checkedFiles: number;
   errors: string[];
   warnings: string[];
+  detectedStacks?: string[];
   commandOutput?: string;
   commandExitCode?: number;
 }
@@ -119,6 +121,7 @@ export async function verifyVirtualWorkspaceProject(params: {
   folders: string[];
   workspaceName: string;
   verifyCommand?: string;
+  sandboxSessionId?: string;
 }): Promise<ProjectVerifyResult> {
   const merged = applyStagedChangesToVirtualMap(params.baseFiles, params.proposals);
   const errors: string[] = [];
@@ -132,9 +135,15 @@ export async function verifyVirtualWorkspaceProject(params: {
     esbuildMod = null;
   }
 
+  const structure = inspectProjectStructure(merged, params.folders);
+  const detectedStacks = structure.stacks;
+
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hce-verify-'));
   try {
     const pyFiles: string[] = [];
+    const cFiles: string[] = [];
+    const cppFiles: string[] = [];
+    const javaFiles: string[] = [];
 
     for (const [relPath, content] of merged.entries()) {
       checkedFiles++;
@@ -247,6 +256,35 @@ export async function verifyVirtualWorkspaceProject(params: {
             }
           }
         }
+      } else if (lower.endsWith('.css')) {
+        let depth = 0;
+        for (let ci = 0; ci < content.length; ci++) {
+          const ch = content[ci];
+          if (ch === '{') depth++;
+          else if (ch === '}') depth--;
+          if (depth < 0) {
+            errors.push(`${safeRelPath}: Unmatched closing '}' in CSS stylesheet.`);
+            break;
+          }
+        }
+        if (depth > 0) {
+          errors.push(`${safeRelPath}: Unclosed '{' block in CSS stylesheet.`);
+        }
+      } else if (lower.endsWith('.c')) {
+        const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.writeFile(dest, content, 'utf8');
+        cFiles.push(dest);
+      } else if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.cxx')) {
+        const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.writeFile(dest, content, 'utf8');
+        cppFiles.push(dest);
+      } else if (lower.endsWith('.java')) {
+        const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.writeFile(dest, content, 'utf8');
+        javaFiles.push(dest);
       }
     }
 
@@ -269,6 +307,63 @@ export async function verifyVirtualWorkspaceProject(params: {
       }
     }
 
+    if (cFiles.length > 0) {
+      const gccResolved = await resolveExecutable('gcc');
+      if (gccResolved) {
+        for (const cPath of cFiles.slice(0, 12)) {
+          try {
+            const spec = await buildSafeSpawnCommand(gccResolved, ['-fsyntax-only', cPath]);
+            await execFileAsync(spec.command, spec.args, {
+              timeout: 8000,
+              windowsHide: true,
+              env: buildSanitizedChildEnv(tempDir),
+            });
+          } catch (err) {
+            const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
+            errors.push(`C syntax check error: ${msg.trim()}`);
+          }
+        }
+      }
+    }
+
+    if (cppFiles.length > 0) {
+      const gppResolved = await resolveExecutable('g++');
+      if (gppResolved) {
+        for (const cppPath of cppFiles.slice(0, 12)) {
+          try {
+            const spec = await buildSafeSpawnCommand(gppResolved, ['-fsyntax-only', cppPath]);
+            await execFileAsync(spec.command, spec.args, {
+              timeout: 8000,
+              windowsHide: true,
+              env: buildSanitizedChildEnv(tempDir),
+            });
+          } catch (err) {
+            const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
+            errors.push(`C++ syntax check error: ${msg.trim()}`);
+          }
+        }
+      }
+    }
+
+    if (javaFiles.length > 0) {
+      const javacResolved = await resolveExecutable('javac');
+      if (javacResolved) {
+        try {
+          const outDir = path.join(tempDir, '.javac-out');
+          await fs.mkdir(outDir, { recursive: true });
+          const spec = await buildSafeSpawnCommand(javacResolved, ['-d', outDir, ...javaFiles.slice(0, 15)]);
+          await execFileAsync(spec.command, spec.args, {
+            timeout: 12000,
+            windowsHide: true,
+            env: buildSanitizedChildEnv(tempDir),
+          });
+        } catch (err) {
+          const msg = (err as { stderr?: string; message?: string }).stderr || String(err);
+          errors.push(`Java compile error: ${msg.trim()}`);
+        }
+      }
+    }
+
     let commandOutput: string | undefined;
     let commandExitCode: number | undefined;
     if (params.verifyCommand && params.verifyCommand.trim()) {
@@ -287,7 +382,7 @@ export async function verifyVirtualWorkspaceProject(params: {
       }
       try {
         const execRes = await runWorkspaceCommand({
-          sessionId: `verify-${Date.now()}`,
+          sessionId: params.sandboxSessionId || `verify-${Date.now()}`,
           workspaceName: params.workspaceName || 'workspace',
           command: params.verifyCommand.trim(),
           cwd: '',
@@ -313,6 +408,7 @@ export async function verifyVirtualWorkspaceProject(params: {
       checkedFiles,
       errors,
       warnings,
+      detectedStacks,
       commandOutput,
       commandExitCode,
     };

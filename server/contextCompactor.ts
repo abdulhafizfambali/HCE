@@ -6,6 +6,11 @@ const LARGE_ARG_KEYS = new Set([
   'proposedContent',
   'replacement_block',
   'target_block',
+  'replacement_content',
+  'code_to_insert',
+  'replacement_code',
+  'old_text',
+  'new_text',
   'firestore_rules',
   'blueprint_json',
   'firebase_json',
@@ -81,7 +86,7 @@ function compactPart(part: Part): Part {
     const { value, changed } = compactObjectFields(
       args as Record<string, unknown>,
       LARGE_ARG_KEYS,
-      260,
+      2000,
       true
     );
     if (!changed) {
@@ -105,7 +110,7 @@ function compactPart(part: Part): Part {
     const { value, changed } = compactObjectFields(
       resp as Record<string, unknown>,
       LARGE_RESPONSE_KEYS,
-      380,
+      1000,
       false
     );
     if (!changed) {
@@ -120,10 +125,10 @@ function compactPart(part: Part): Part {
     };
   }
 
-  if (!part.thought && typeof part.text === 'string' && part.text.length > 700) {
+  if (!part.thought && typeof part.text === 'string' && part.text.length > 1500) {
     return {
       ...part,
-      text: summarizeText(part.text, 700),
+      text: summarizeText(part.text, 1500),
     };
   }
 
@@ -136,7 +141,7 @@ function compactPart(part: Part): Part {
  */
 export function compactAgentConversationContents(
   contents: Content[],
-  keepRecentTurns = 4
+  keepRecentTurns = 6
 ): Content[] {
   if (contents.length <= keepRecentTurns + 1) {
     return contents;

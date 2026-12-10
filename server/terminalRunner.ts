@@ -527,7 +527,8 @@ export function validateArgsForSandbox(
   cmd: string,
   args: string[],
   sandboxRoot: string,
-  cwdDir: string
+  cwdDir: string,
+  options?: { callerContext?: 'human' | 'agent' }
 ): void {
   if (
     cmd === 'find' &&
@@ -543,19 +544,22 @@ export function validateArgsForSandbox(
   }
 
   if (cmd === 'python3' || cmd === 'python' || cmd === 'py') {
+    const isHuman = options?.callerContext === 'human';
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
       if (
-        arg === '-c' ||
-        arg === '--command' ||
+        (!isHuman &&
+          (arg === '-c' ||
+            arg === '--command' ||
+            /^-[A-Za-z]*c/.test(arg) ||
+            arg.startsWith('--command='))) ||
         arg === '-i' ||
         arg === '--interactive' ||
         arg === '-' ||
-        /^-[A-Za-z]*[ci]/.test(arg) ||
-        arg.startsWith('--command=')
+        /^-[A-Za-z]*i/.test(arg)
       ) {
         throw new Error(
-          `Inline or interactive Python execution flag "${arg}" is blocked. Write code to a workspace .py file and run python <file.py> instead.`
+          `Inline or interactive Python execution flag "${arg}" is blocked${isHuman ? '' : ' for AI agents'}. Write code to a workspace .py file and run python <file.py> instead.`
         );
       }
       if (arg === '-m' || arg.startsWith('-m')) {
@@ -712,6 +716,32 @@ async function pruneOldSandboxes(): Promise<void> {
 export async function cleanupWorkspaceSandboxes(): Promise<void> {
   await killAllWorkspaceProcesses();
   await fs.rm(SANDBOX_BASE_DIR, { recursive: true, force: true }).catch(() => undefined);
+}
+
+export async function prepareSandboxWorkspace(params: {
+  sessionId: string;
+  workspaceName: string;
+  files: IncomingTerminalFile[];
+  folders: string[];
+}): Promise<{ sandboxParent: string; sandboxRoot: string; realSandboxRoot: string }> {
+  const safeProjectName =
+    (params.workspaceName || 'workspace').replace(/[^A-Za-z0-9._-]/g, '_') || 'workspace';
+  const sessionHash = crypto
+    .createHash('sha256')
+    .update(params.sessionId || 'default')
+    .digest('hex')
+    .slice(0, 16);
+  const sandboxParent = path.join(SANDBOX_BASE_DIR, sessionHash);
+  const sandboxRoot = path.join(sandboxParent, safeProjectName);
+
+  await syncWorkspaceFilesToPersistentSandbox({
+    sandboxParent,
+    sandboxRoot,
+    files: params.files,
+    folders: params.folders,
+  });
+  const realSandboxRoot = await fs.realpath(sandboxRoot);
+  return { sandboxParent, sandboxRoot, realSandboxRoot };
 }
 
 async function syncWorkspaceFilesToPersistentSandbox(params: {
@@ -1050,6 +1080,7 @@ export async function runWorkspaceCommand(params: {
   files: IncomingTerminalFile[];
   folders: string[];
   timeoutMs?: number;
+  callerContext?: 'human' | 'agent';
   callbacks?: TerminalStreamCallbacks;
   gitContext?: {
     repoUrl: string;
@@ -1288,6 +1319,29 @@ export async function runWorkspaceCommand(params: {
         emitStdout(
           'usage: git <command> [<args>]\nCommands: clone, status, add, reset, commit, push, pull, branch, checkout, switch, log, diff, remote, init\n'
         );
+        continue;
+      }
+
+      if (sub === '--version') {
+        try {
+          const resolvedGit = await resolveExecutable('git', { sandboxRoot, cwd: currentAbsCwd });
+          if (resolvedGit) {
+            const spec = await buildSafeSpawnCommand(resolvedGit, seg.args);
+            const execRes = await spawnStreamedSegment({
+              sessionId: params.sessionId,
+              command: spec.command,
+              args: spec.args,
+              cwd: currentAbsCwd,
+              env: buildSanitizedChildEnv(sandboxRoot),
+              timeoutMs: 10000,
+            });
+            emitStdout(execRes.stdout);
+            if (execRes.stderr) emitStderr(execRes.stderr);
+            exitCode = execRes.exitCode;
+            continue;
+          }
+        } catch {}
+        emitStdout('git version 2.40.0-HCE-Virtual\n');
         continue;
       }
 
@@ -1699,7 +1753,9 @@ export async function runWorkspaceCommand(params: {
       await assertRealPathWithinSandbox(realSandboxRoot, binAbs);
     }
 
-    validateArgsForSandbox(seg.cmd, seg.args, sandboxRoot, currentAbsCwd);
+    validateArgsForSandbox(seg.cmd, seg.args, sandboxRoot, currentAbsCwd, {
+      callerContext: params.callerContext,
+    });
 
     const resolvedExec = await resolveExecutable(seg.cmd, {
       sandboxRoot,

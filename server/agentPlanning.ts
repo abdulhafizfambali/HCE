@@ -10,6 +10,7 @@ export interface CompletenessAssessmentInput {
   existingFilePaths: string[];
   readFilesCount?: number;
   hasPlan?: boolean;
+  buildMode?: boolean;
   enforcePlanningLoops?: boolean;
   planReviewCount?: number;
   planSatisfied?: boolean;
@@ -22,6 +23,11 @@ export interface CompletenessAssessmentInput {
   }>;
   lastVerifyPassed: boolean;
   lastVerifyAfterFinalEdit: boolean;
+  requireVisualInspection?: boolean;
+  hasUiFiles?: boolean;
+  hasCapturedScreenshot?: boolean;
+  hasInspectedScreenshot?: boolean;
+  unresolvedVisualDefects?: number;
   nudgesUsed: number;
   maxNudges?: number;
 }
@@ -465,12 +471,20 @@ export function formatToolLiveStatus(
         : 'Inspecting project directory tree';
     }
     case 'read_file':
-    case 'read_file_lines': {
+    case 'read_file_lines':
+    case 'read_file_range': {
       const p = typeof args.path === 'string' ? args.path.trim() : 'file';
       return `Reading ${p} to inspect existing code`;
     }
+    case 'get_file_metadata': {
+      const p = typeof args.path === 'string' ? args.path.trim() : 'file';
+      return `Checking size & metadata for ${p}`;
+    }
+    case 'inspect_project_structure':
+      return 'Inspecting project stacks, entry points, and directory layout';
     case 'search_workspace':
-    case 'search_codebase': {
+    case 'search_codebase':
+    case 'search_files': {
       const q =
         typeof args.query === 'string'
           ? args.query.trim()
@@ -479,14 +493,29 @@ export function formatToolLiveStatus(
             : '';
       return q ? `Searching codebase for "${q}"` : 'Searching project codebase';
     }
-    case 'propose_create_folder': {
-      const folderPath = typeof args.folderPath === 'string' ? args.folderPath.trim() : 'project';
+    case 'search_symbols': {
+      const q = typeof args.query === 'string' ? args.query.trim() : '';
+      return q ? `Searching symbols matching "${q}"` : 'Indexing functions, classes, and symbols';
+    }
+    case 'find_references': {
+      const sym = typeof args.symbol === 'string' ? args.symbol.trim() : 'symbol';
+      return `Finding references to "${sym}" across workspace`;
+    }
+    case 'propose_create_folder':
+    case 'create_directory': {
+      const folderPath =
+        typeof args.folderPath === 'string'
+          ? args.folderPath.trim()
+          : typeof args.path === 'string'
+            ? args.path.trim()
+            : 'project';
       const isRoot = Boolean(args.isWorkspaceRoot);
       return isRoot
         ? `Creating project workspace folder "${folderPath}"`
         : `Creating folder ${folderPath}/`;
     }
-    case 'propose_create_file': {
+    case 'propose_create_file':
+    case 'create_file': {
       const p = typeof args.path === 'string' ? args.path.trim() : 'file';
       return rationale ? `Creating ${p} — ${rationale}` : `Creating ${p}`;
     }
@@ -494,19 +523,55 @@ export function formatToolLiveStatus(
       const p = typeof args.path === 'string' ? args.path.trim() : 'file';
       return rationale ? `Writing ${p} — ${rationale}` : `Writing ${p}`;
     }
-    case 'propose_edit_file': {
+    case 'propose_edit_file':
+    case 'edit_file': {
       const p = typeof args.path === 'string' ? args.path.trim() : 'file';
       return rationale ? `Editing ${p} — ${rationale}` : `Editing ${p}`;
     }
-    case 'patch_file_content': {
+    case 'patch_file_content':
+    case 'apply_patch':
+    case 'replace_text': {
       const p = typeof args.path === 'string' ? args.path.trim() : 'file';
-      return rationale ? `Patching ${p} — ${rationale}` : `Patching ${p}`;
+      return rationale ? `Patching ${p} — ${rationale}` : `Updating targeted block in ${p}`;
+    }
+    case 'edit_file_lines': {
+      const p = typeof args.path === 'string' ? args.path.trim() : 'file';
+      const s = typeof args.start_line === 'number' ? args.start_line : 1;
+      const e = typeof args.end_line === 'number' ? args.end_line : s;
+      return rationale
+        ? `Surgically editing lines ${s}–${e} in ${p} — ${rationale}`
+        : `Surgically editing lines ${s}–${e} in ${p}`;
+    }
+    case 'insert_code': {
+      const p = typeof args.path === 'string' ? args.path.trim() : 'file';
+      const ln = typeof args.line_number === 'number' ? args.line_number : undefined;
+      return ln ? `Inserting code near line ${ln} in ${p}` : `Inserting code into ${p}`;
+    }
+    case 'edit_symbol': {
+      const sym = typeof args.symbol_name === 'string' ? args.symbol_name.trim() : 'symbol';
+      const p = typeof args.path === 'string' ? args.path.trim() : 'file';
+      return `Updating symbol "${sym}" in ${p}`;
+    }
+    case 'rename_symbol': {
+      const oldN = typeof args.old_name === 'string' ? args.old_name.trim() : 'symbol';
+      const newN = typeof args.new_name === 'string' ? args.new_name.trim() : 'newName';
+      return `Renaming symbol "${oldN}" → "${newN}" across workspace`;
+    }
+    case 'append_file_content': {
+      const p = typeof args.path === 'string' ? args.path.trim() : 'file';
+      return rationale ? `Appending code to ${p} — ${rationale}` : `Appending code to ${p}`;
+    }
+    case 'deploy_to_free_hosting': {
+      const provider = typeof args.provider === 'string' ? args.provider : 'hosting';
+      return `Configuring free hosting & live URL on ${provider}`;
     }
     case 'propose_delete_file':
+    case 'delete_file':
     case 'delete_file_or_folder': {
       const p = typeof args.path === 'string' ? args.path.trim() : 'file';
       return rationale ? `Preparing removal of ${p} — ${rationale}` : `Preparing removal of ${p}`;
     }
+    case 'rename_file':
     case 'rename_file_or_folder': {
       const p = typeof args.path === 'string' ? args.path.trim() : 'item';
       const newName = typeof args.new_name === 'string' ? args.new_name.trim() : '';
@@ -532,8 +597,28 @@ export function formatToolLiveStatus(
     }
     case 'get_compiler_diagnostics':
       return 'Parsing compiler & build diagnostics for self-healing';
+    case 'launch_application': {
+      const cmd = typeof args.start_command === 'string' ? args.start_command.trim() : '';
+      return cmd ? `Launching app (${cmd}) & checking HTTP readiness` : 'Launching workspace application for live inspection';
+    }
+    case 'open_application_preview':
+      return 'Syncing live application preview & entry URL';
     case 'capture_ui_screenshot':
-      return 'Rendering headless browser UI snapshot for visual audit';
+    case 'capture_screenshot':
+    case 'capture_viewport_screenshot':
+      return 'Capturing live browser viewport screenshot & DOM audit';
+    case 'capture_full_page_screenshot':
+      return 'Capturing full-page scrollable screenshot in Chromium';
+    case 'capture_responsive_screenshots':
+      return 'Capturing desktop, tablet, and mobile responsive screenshots';
+    case 'inspect_screenshot':
+      return 'Visually inspecting captured screenshot with multimodal analysis';
+    case 'compare_screenshots':
+      return 'Comparing before & after screenshots to verify visual fixes';
+    case 'inspect_element': {
+      const sel = typeof args.selector === 'string' ? args.selector.trim() : 'element';
+      return `Inspecting computed styles & bounds for "${sel}"`;
+    }
     case 'run_automated_tests': {
       const testCmd = typeof args.test_command === 'string' ? args.test_command.trim() : '';
       return testCmd ? `Running automated tests (${testCmd})` : 'Running automated workspace tests';
@@ -545,6 +630,8 @@ export function formatToolLiveStatus(
     }
     case 'update_execution_checklist':
       return 'Updating live execution checklist';
+    case 'update_task_ledger':
+      return 'Recording requirement & verification status in task ledger';
     case 'replan_task': {
       const nextPart = typeof args.next_part_to_execute === 'string' ? args.next_part_to_execute.trim() : '';
       return nextPart
@@ -697,18 +784,30 @@ export function assessProjectCompleteness(
       );
     }
 
+    if (input.buildMode && fileChanges.length > 0) {
+      const codeLines = fileChanges
+        .filter((f) => !/\.(json|env|gitignore|md|txt)$/i.test(f.path))
+        .map((f) => (f.proposedContent ?? '').split('\n').length);
+      const maxCodeLines = codeLines.length > 0 ? Math.max(...codeLines) : 0;
+      if (maxCodeLines < 55) {
+        missing.push(
+          `Your largest code/UI file is only ${maxCodeLines} lines. Expand core backend routes, business logic, UI views, and styling into complete, production-grade modules (use \`append_file_content\` or \`edit_file_lines\` to build thorough implementations).`
+        );
+      }
+    }
+
     if (missing.length > 0) {
       return {
         complete: false,
         isProjectBuild: true,
         isComplexProject: true,
-        nudgeReason: `Continue building and enriching the project before finishing:\n- ${missing.join('\n- ')}\nUse \`propose_create_folder\`, \`propose_create_file\`, or \`propose_edit_file\`, and finish with \`verify_workspace_project\`.`,
+        nudgeReason: `Continue building and enriching the project before finishing:\n- ${missing.join('\n- ')}\nUse \`propose_create_folder\`, \`write_file_content\`, \`edit_file_lines\`, or \`append_file_content\`, and finish with \`verify_workspace_project\` or \`run_shell_command\`.`,
       };
     }
   }
 
   // Enforce 5-pass planning review loop & item-by-item verification when active
-  if (input.enforcePlanningLoops) {
+  if (input.enforcePlanningLoops && !input.buildMode) {
     const reviewsDone = input.planReviewCount ?? 0;
     if (reviewsDone < REQUIRED_PLAN_REVIEW_LOOPS || !input.planSatisfied) {
       return {
@@ -736,9 +835,43 @@ export function assessProjectCompleteness(
       isProjectBuild: intent.isProjectBuild,
       isComplexProject: intent.isComplexProject,
       nudgeReason: !input.lastVerifyAfterFinalEdit
-        ? 'You staged file creations or edits without running `verify_workspace_project` afterward. Call `verify_workspace_project` now (with an appropriate `verifyCommand` if tests or scripts exist) and resolve any errors before giving your final summary.'
-        : 'The latest `verify_workspace_project` run did not pass cleanly. Fix every reported error with `propose_edit_file` and re-run `verify_workspace_project` until `passed` is true.',
+        ? 'You changed files without running `verify_workspace_project` afterward. Call `verify_workspace_project` (or `run_automated_tests` / `run_shell_command` in Build Mode) now and resolve any errors before giving your final summary.'
+        : 'The latest verification run did not pass cleanly. Fix every reported error with `edit_file_lines`, `patch_file_content`, or `write_file_content`, then re-verify until it passes.',
     };
+  }
+
+  // Enforce real browser launch + screenshot capture + visual inspection for UI/web changes
+  if (input.requireVisualInspection) {
+    const changedUiFiles = fileChanges.some((f) => /\.(html|htm|css|jsx|tsx)$/i.test(f.path));
+    if ((input.hasUiFiles || changedUiFiles) && fileChanges.length > 0) {
+      if (!input.hasCapturedScreenshot) {
+        return {
+          complete: false,
+          isProjectBuild: intent.isProjectBuild,
+          isComplexProject: intent.isComplexProject,
+          nudgeReason:
+            'This workspace includes UI files. Before concluding, launch the running application with `launch_application` (if needed), capture desktop/mobile renders using `capture_responsive_screenshots` or `capture_viewport_screenshot`, and inspect them with `inspect_screenshot`.',
+        };
+      }
+      if (!input.hasInspectedScreenshot) {
+        return {
+          complete: false,
+          isProjectBuild: intent.isProjectBuild,
+          isComplexProject: intent.isComplexProject,
+          nudgeReason:
+            'You captured a screenshot, now call `inspect_screenshot` on the captured shotId to verify visual layout, readability, responsiveness, and zero overlaps/overflows.',
+        };
+      }
+      if ((input.unresolvedVisualDefects ?? 0) > 0) {
+        return {
+          complete: false,
+          isProjectBuild: intent.isProjectBuild,
+          isComplexProject: intent.isComplexProject,
+          nudgeReason:
+            `Visual inspection found ${input.unresolvedVisualDefects} unresolved defect(s). Fix the layout/CSS/markup issue, re-capture the screenshot, and confirm the improvement with \`compare_screenshots\` or \`inspect_screenshot\`.`,
+        };
+      }
+    }
   }
 
   return {

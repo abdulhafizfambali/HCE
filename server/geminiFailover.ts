@@ -286,10 +286,12 @@ export async function generateWithModelFallback({
     for (let i = 0; i < activeCandidates.length; i++) {
       const candidate = activeCandidates[i];
 
+      let currentMaxOutputTokens = 65536;
       const buildConfig = (includeThinking: boolean): NonNullable<GenerateContentParameters['config']> => {
         const cfg: NonNullable<GenerateContentParameters['config']> = {
           systemInstruction,
           tools,
+          maxOutputTokens: currentMaxOutputTokens,
         };
         if (includeThinking && candidate.supportsThinkingLevel) {
           cfg.thinkingConfig = {
@@ -322,6 +324,15 @@ export async function generateWithModelFallback({
           } catch (compatErr) {
             const parsedCompatErr = parseGeminiError(compatErr);
             const msgLower = parsedCompatErr.message.toLowerCase();
+
+            if (
+              currentMaxOutputTokens > 8192 &&
+              parsedCompatErr.status === 400 &&
+              (msgLower.includes('max_output_tokens') || msgLower.includes('maxoutputtokens'))
+            ) {
+              currentMaxOutputTokens = 8192;
+              continue;
+            }
 
             if (
               includeThinking &&

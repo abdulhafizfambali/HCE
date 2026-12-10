@@ -228,18 +228,96 @@ export interface QueuedAgentPrompt {
   createdAt: number;
 }
 
+export interface AgentScreenshotTelemetry {
+  mode: 'playwright' | 'cli-fallback';
+  documentTitle: string;
+  consoleErrors: string[];
+  pageErrors: string[];
+  failedRequests: string[];
+  scrollWidth: number;
+  clientWidth: number;
+  horizontalOverflowPx: number;
+  hasHorizontalOverflow: boolean;
+  overlappingElements: Array<{ a: string; b: string; overlapPx: number }>;
+  clippedTextCount: number;
+  brokenImages: string[];
+  missingAltImages: number;
+  emptySections: number;
+}
+
+export interface AgentScreenshotVision {
+  inspected: boolean;
+  verdict: 'passed' | 'defects_found' | 'inspection_unavailable';
+  summary: string;
+  defects: string[];
+  recommendedFixes: string[];
+  modelUsed?: string;
+}
+
+export interface AgentScreenshotArtifact {
+  shotId: string;
+  url: string;
+  targetUrl: string;
+  label: string;
+  viewportLabel: 'desktop' | 'tablet' | 'mobile' | 'custom';
+  width: number;
+  height: number;
+  fullPage: boolean;
+  entryPath: string;
+  capturedAt: string;
+  previousShotId?: string;
+  telemetry: AgentScreenshotTelemetry;
+  visionInspection?: AgentScreenshotVision;
+}
+
+export interface AgentExecutionReport {
+  originalRequest: string;
+  currentStage: string;
+  completedStages: string[];
+  requirements: Array<{
+    id: string;
+    label: string;
+    status: 'pending' | 'in_progress' | 'completed' | 'blocked';
+    evidence?: string;
+  }>;
+  filesCreated: Array<{ path: string; purpose: string }>;
+  filesModified: Array<{ path: string; change: string }>;
+  filesDeleted: Array<{ path: string; reason: string }>;
+  foldersCreated: string[];
+  commandsExecuted: Array<{
+    command: string;
+    cwd: string;
+    exitCode: number;
+    summary: string;
+    timestamp: number;
+  }>;
+  testsPerformed: Array<{
+    command: string;
+    passed: boolean;
+    outputSummary: string;
+    timestamp: number;
+  }>;
+  screenshotsCount: number;
+  visionInspectionsCount: number;
+  errorsRecovered: number;
+  outstandingIssues: string[];
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
   content: string;
   timestamp: number;
   durationMs?: number;
+  buildMode?: boolean;
   suggestedWorkspaceName?: string;
   modelUsed?: string;
   traces?: ToolTraceStep[];
   proposals?: AgentProposal[];
   checklist?: AgentChecklistItem[];
   deliverables?: BuildDeliverable[];
+  screenshots?: AgentScreenshotArtifact[];
+  executionReport?: AgentExecutionReport;
   contextFiles?: string[];
   attachments?: Array<{
     id: string;

@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentAttachment,
   AgentChecklistItem,
+  AgentExecutionReport,
   AgentMessage,
   AgentProposal,
+  AgentScreenshotArtifact,
   AppUpdateState,
   BottomPanelView,
   BuildDeliverable,
@@ -22,6 +24,7 @@ import type {
 } from './types/ide';
 import { INITIAL_EXTENSIONS } from './data/extensionsCatalog';
 import { detectLanguageFromPath, formatCodeContent } from './utils/languageRegistry';
+import { applyWorkspaceProposalsBatch, type WorkspaceBatchApplyResult } from './utils/buildModeApply';
 import { resolveRunCommand } from './utils/runFileHelper';
 import { isDarkTheme } from './utils/codemirrorSupport';
 import { dequeuePrompt, enqueuePrompt } from './utils/agentAndTerminalHelpers';
@@ -69,6 +72,7 @@ import { StatusBar } from './components/StatusBar';
 const SETTINGS_STORAGE_KEY = 'hce.settings.v1';
 const EXTENSIONS_STORAGE_KEY = 'hce.extensions.v1';
 const WORKSPACE_STORAGE_KEY = 'hce.workspace.v2';
+const BUILD_MODE_STORAGE_KEY = 'hce.agent.buildMode.v1';
 
 const WELCOME_TAB: EditorTab = {
   id: 'welcome:home',
@@ -237,13 +241,25 @@ export default function App() {
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  // AI Agent state (single mode, deep reasoning always active)
+  // AI Agent state (deep reasoning always active; Build Mode runs autonomously in sandbox)
+  const [buildMode, setBuildMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(BUILD_MODE_STORAGE_KEY);
+      if (saved === 'false') return false;
+      if (saved === 'true') return true;
+    } catch {
+      // ignore storage errors
+    }
+    return true;
+  });
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([]);
   const [isAgentLoading, setIsAgentLoading] = useState(false);
   const [agentLiveStatus, setAgentLiveStatus] = useState<string>('');
   const [agentLiveSteps, setAgentLiveSteps] = useState<string[]>([]);
   const [agentLiveChecklist, setAgentLiveChecklist] = useState<AgentChecklistItem[]>([]);
   const [agentLiveDeliverables, setAgentLiveDeliverables] = useState<BuildDeliverable[]>([]);
+  const [agentLiveScreenshots, setAgentLiveScreenshots] = useState<AgentScreenshotArtifact[]>([]);
+  const [agentLiveReport, setAgentLiveReport] = useState<AgentExecutionReport | null>(null);
   const [agentStartedAt, setAgentStartedAt] = useState<number | null>(null);
   const [lastAgentDurationMs, setLastAgentDurationMs] = useState<number | null>(null);
   const [agentPromptQueue, setAgentPromptQueue] = useState<QueuedAgentPrompt[]>([]);
@@ -254,6 +270,24 @@ export default function App() {
 
   const folderFallbackInputRef = useRef<HTMLInputElement>(null);
   const agentRunningRef = useRef(false);
+  const buildRevertSnapshotsRef = useRef<
+    Map<
+      string,
+      {
+        files: Record<string, WorkspaceFile>;
+        folders: string[];
+        workspaceName: string;
+      }
+    >
+  >(new Map());
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BUILD_MODE_STORAGE_KEY, String(buildMode));
+    } catch {
+      // ignore storage errors
+    }
+  }, [buildMode]);
 
   const appendLog = useCallback((msg: string) => {
     const stamp = new Date().toLocaleTimeString();
@@ -952,6 +986,12 @@ export default function App() {
 
   const filesRef = useRef(files);
   filesRef.current = files;
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
+  const workspaceNameRef = useRef(workspaceName);
+  workspaceNameRef.current = workspaceName;
+  const localFolderHandleRef = useRef(localFolderHandle);
+  localFolderHandleRef.current = localFolderHandle;
   const agentMessagesRef = useRef(agentMessages);
   agentMessagesRef.current = agentMessages;
 
@@ -1570,20 +1610,28 @@ export default function App() {
       sessionId: string,
       command: string,
       cwd: string,
-      callbacks?: TerminalExecStreamCallbacks
+      callbacks?: TerminalExecStreamCallbacks,
+      overrideState?: {
+        files?: Record<string, WorkspaceFile>;
+        folders?: string[];
+        workspaceName?: string;
+      }
     ): Promise<WorkspaceTerminalExecResult> => {
       const activeToken = gitAccount?.token || gitSessionToken;
       const useStream = Boolean(callbacks?.onStdoutChunk || callbacks?.onStderrChunk);
+      const effectiveFiles = overrideState?.files ?? filesRef.current;
+      const effectiveFolders = overrideState?.folders ?? foldersRef.current;
+      const effectiveWorkspaceName = overrideState?.workspaceName ?? (workspaceNameRef.current || 'workspace');
       const res = await hceFetch('/api/terminal/exec', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId,
-          workspaceName: workspaceName || 'workspace',
+          workspaceName: effectiveWorkspaceName,
           command,
           cwd,
-          files,
-          folders,
+          files: effectiveFiles,
+          folders: effectiveFolders,
           stream: useStream,
           gitContext: {
             repoUrl: gitRemote?.repoUrl || '',
@@ -1764,7 +1812,7 @@ export default function App() {
         });
       }
 
-      appendLog(`Terminal [${workspaceName || 'workspace'}]: $ ${command} (exit ${data.exitCode ?? 0})`);
+      appendLog(`Terminal [${effectiveWorkspaceName}]: $ ${command} (exit ${data.exitCode ?? 0})`);
 
       return {
         stdout: typeof data.stdout === 'string' ? data.stdout : '',
@@ -1776,9 +1824,6 @@ export default function App() {
       };
     },
     [
-      workspaceName,
-      files,
-      folders,
       gitRemote,
       gitAccount,
       gitSessionToken,
@@ -1899,15 +1944,94 @@ export default function App() {
     setNewTerminalNonce((n) => n + 1);
   }, []);
 
-  // AI Agent Chat & Permission-Gated Autonomous Execution + Prompt Queue
+  const applyBatchToWorkspaceState = useCallback(
+    async (
+      batchProposals: AgentProposal[],
+      suggestedWsName?: string
+    ): Promise<WorkspaceBatchApplyResult> => {
+      const batch = applyWorkspaceProposalsBatch({
+        currentFiles: filesRef.current,
+        currentFolders: foldersRef.current,
+        currentWorkspaceName: workspaceNameRef.current,
+        suggestedWorkspaceName: suggestedWsName,
+        proposals: batchProposals,
+        detectLanguage: detectLanguageFromPath,
+      });
+
+      const prevWsName = workspaceNameRef.current;
+      filesRef.current = batch.nextFiles;
+      foldersRef.current = batch.nextFolders;
+      workspaceNameRef.current = batch.nextWorkspaceName;
+
+      setFiles(batch.nextFiles);
+      setFolders(batch.nextFolders);
+      if (batch.nextWorkspaceName !== prevWsName) {
+        setWorkspaceName(batch.nextWorkspaceName);
+      }
+
+      if (Object.keys(batch.nextFiles).length === 0) {
+        setPrimaryTabs([WELCOME_TAB]);
+        setPrimaryActiveTabId(WELCOME_TAB.id);
+        setSecondaryTabs([]);
+        setSecondaryActiveTabId(null);
+        setIsSplitEditor(false);
+        setCommits([]);
+      } else if (batch.deletedPaths.length > 0) {
+        const deletedSet = new Set(batch.deletedPaths);
+        setPrimaryTabs((prev) => prev.filter((t) => !deletedSet.has(t.path)));
+        setSecondaryTabs((prev) => prev.filter((t) => !deletedSet.has(t.path)));
+      }
+
+      const activeDisk = localFolderHandleRef.current;
+      if (activeDisk) {
+        for (const delPath of batch.pathsToDeleteFromDisk) {
+          try {
+            await deleteLocalFile(activeDisk, delPath);
+          } catch (err) {
+            appendLog(`Failed deleting ${delPath} on disk: ${String(err)}`);
+          }
+        }
+        for (const item of batch.filesToWriteToDisk) {
+          try {
+            await writeLocalFile(activeDisk, item.path, item.content);
+          } catch (err) {
+            appendLog(`Failed writing ${item.path} to disk: ${String(err)}`);
+          }
+        }
+      }
+
+      const candidatePaths = batch.openedPaths.filter((p) => Boolean(batch.nextFiles[p]));
+      if (candidatePaths.length > 0) {
+        const preferred =
+          candidatePaths.find((p) =>
+            /(?:^|\/)(?:readme\.md|server\.[jt]s|index\.html|main\.py|app\.[jt]sx?)$/i.test(p)
+          ) ?? candidatePaths[0];
+        openTabInPane({
+          id: `file:${preferred}`,
+          kind: 'file',
+          path: preferred,
+          title: preferred.split('/').pop() ?? preferred,
+        });
+      }
+
+      return batch;
+    },
+    [appendLog, openTabInPane]
+  );
+
+  // AI Agent Chat & Autonomous Build Mode / Permission-Gated Execution + Prompt Queue
   const executeAgentTurn = useCallback(
     async (prompt: string, contextFiles: string[], attachments: AgentAttachment[] = []) => {
       const turnStartedAt = Date.now();
       agentRunningRef.current = true;
       setIsAgentLoading(true);
       setAgentStartedAt(turnStartedAt);
-      setAgentLiveStatus('Preparing workspace context...');
-      setAgentLiveSteps(['Preparing workspace context...']);
+      setAgentLiveStatus(
+        buildMode ? 'Build Mode — preparing live workspace...' : 'Preparing workspace context...'
+      );
+      setAgentLiveSteps([
+        buildMode ? 'Build Mode — preparing live workspace...' : 'Preparing workspace context...',
+      ]);
       setAgentLiveChecklist([]);
       setAgentLiveDeliverables([]);
 
@@ -1968,8 +2092,8 @@ export default function App() {
         });
 
         const workspacePayload = {
-          name: workspaceName,
-          folders,
+          name: workspaceNameRef.current,
+          folders: foldersRef.current,
           files: compactFiles,
         };
 
@@ -1987,6 +2111,7 @@ export default function App() {
           body: JSON.stringify({
             prompt,
             mode: 'agent',
+            buildMode,
             reasoning: 'deep',
             activeFilePath,
             contextFiles,
@@ -2009,12 +2134,27 @@ export default function App() {
           reply?: string;
           modelUsed?: string;
           durationMs?: number;
+          buildMode?: boolean;
           suggestedWorkspaceName?: string;
           traces?: AgentMessage['traces'];
           proposals?: AgentMessage['proposals'];
           checklist?: AgentMessage['checklist'];
           deliverables?: AgentMessage['deliverables'];
+          screenshots?: AgentMessage['screenshots'];
+          executionReport?: AgentMessage['executionReport'];
         } = {};
+        let streamedScreenshots: AgentScreenshotArtifact[] = [];
+        let streamedReport: AgentExecutionReport | undefined;
+
+        const upsertStreamScreenshot = (shot: AgentScreenshotArtifact) => {
+          const idx = streamedScreenshots.findIndex((s) => s.shotId === shot.shotId);
+          if (idx !== -1) {
+            streamedScreenshots[idx] = shot;
+          } else {
+            streamedScreenshots.push(shot);
+          }
+          setAgentLiveScreenshots([...streamedScreenshots]);
+        };
 
         if (contentType.includes('application/x-ndjson') && response.body) {
           const reader = response.body.getReader();
@@ -2044,6 +2184,11 @@ export default function App() {
                 setAgentLiveChecklist(ev.items as AgentChecklistItem[]);
               } else if (ev.type === 'deliverables' && Array.isArray(ev.items)) {
                 setAgentLiveDeliverables(ev.items as BuildDeliverable[]);
+              } else if (ev.type === 'screenshot' && ev.screenshot && typeof ev.screenshot === 'object') {
+                upsertStreamScreenshot(ev.screenshot as AgentScreenshotArtifact);
+              } else if (ev.type === 'report' && ev.report && typeof ev.report === 'object') {
+                streamedReport = ev.report as AgentExecutionReport;
+                setAgentLiveReport(streamedReport);
               } else if (ev.type === 'trace' && ev.trace && typeof ev.trace === 'object') {
                 const tr = ev.trace as { tool?: string; summary?: string };
                 if (tr.tool === 'model_failover' && tr.summary) {
@@ -2057,6 +2202,7 @@ export default function App() {
                   reply: typeof ev.reply === 'string' ? ev.reply : 'Done.',
                   modelUsed: typeof ev.modelUsed === 'string' ? ev.modelUsed : undefined,
                   durationMs: typeof ev.durationMs === 'number' ? ev.durationMs : undefined,
+                  buildMode: Boolean(ev.buildMode),
                   suggestedWorkspaceName:
                     typeof ev.suggestedWorkspaceName === 'string'
                       ? ev.suggestedWorkspaceName
@@ -2065,6 +2211,13 @@ export default function App() {
                   proposals: Array.isArray(ev.proposals) ? (ev.proposals as AgentMessage['proposals']) : [],
                   checklist: Array.isArray(ev.checklist) ? (ev.checklist as AgentMessage['checklist']) : [],
                   deliverables: Array.isArray(ev.deliverables) ? (ev.deliverables as AgentMessage['deliverables']) : [],
+                  screenshots: Array.isArray(ev.screenshots)
+                    ? (ev.screenshots as AgentMessage['screenshots'])
+                    : streamedScreenshots,
+                  executionReport:
+                    ev.executionReport && typeof ev.executionReport === 'object'
+                      ? (ev.executionReport as AgentExecutionReport)
+                      : streamedReport,
                 };
               }
             }
@@ -2084,6 +2237,7 @@ export default function App() {
                   reply: typeof trailingEv.reply === 'string' ? trailingEv.reply : 'Done.',
                   modelUsed: typeof trailingEv.modelUsed === 'string' ? trailingEv.modelUsed : undefined,
                   durationMs: typeof trailingEv.durationMs === 'number' ? trailingEv.durationMs : undefined,
+                  buildMode: Boolean(trailingEv.buildMode),
                   suggestedWorkspaceName:
                     typeof trailingEv.suggestedWorkspaceName === 'string'
                       ? trailingEv.suggestedWorkspaceName
@@ -2100,6 +2254,13 @@ export default function App() {
                   deliverables: Array.isArray(trailingEv.deliverables)
                     ? (trailingEv.deliverables as AgentMessage['deliverables'])
                     : [],
+                  screenshots: Array.isArray(trailingEv.screenshots)
+                    ? (trailingEv.screenshots as AgentMessage['screenshots'])
+                    : streamedScreenshots,
+                  executionReport:
+                    trailingEv.executionReport && typeof trailingEv.executionReport === 'object'
+                      ? (trailingEv.executionReport as AgentExecutionReport)
+                      : streamedReport,
                 };
               } else if (trailingEv.type === 'error' && typeof trailingEv.error === 'string') {
                 throw new Error(trailingEv.error);
@@ -2132,16 +2293,43 @@ export default function App() {
         );
         setLastAgentDurationMs(totalDurationMs);
 
+        const assistantMsgId = `msg-${Date.now()}-ai`;
+        const usedBuildMode = Boolean(finalPayload.buildMode ?? buildMode);
+        let finalProposals = finalPayload.proposals ?? [];
+
+        if (usedBuildMode && !localFolderHandleRef.current) {
+          const autoApplyTargets = finalProposals.filter(
+            (p) => p.status === 'pending' && p.action !== 'firebase_setup' && p.action !== 'command'
+          );
+          if (autoApplyTargets.length > 0) {
+            buildRevertSnapshotsRef.current.set(assistantMsgId, {
+              files: filesRef.current,
+              folders: foldersRef.current,
+              workspaceName: workspaceNameRef.current,
+            });
+            await applyBatchToWorkspaceState(
+              autoApplyTargets,
+              finalPayload.suggestedWorkspaceName
+            );
+            const autoIds = new Set(autoApplyTargets.map((p) => p.id));
+            finalProposals = finalProposals.map((p) =>
+              autoIds.has(p.id) ? { ...p, status: 'approved' as const } : p
+            );
+            showToast(`Build Mode applied ${autoApplyTargets.length} workspace update${autoApplyTargets.length === 1 ? '' : 's'}`);
+          }
+        }
+
         const assistantMsg: AgentMessage = {
-          id: `msg-${Date.now()}-ai`,
+          id: assistantMsgId,
           role: 'assistant',
           content: finalPayload.reply || 'Done.',
           timestamp: Date.now(),
           durationMs: totalDurationMs,
+          buildMode: usedBuildMode,
           suggestedWorkspaceName: finalPayload.suggestedWorkspaceName,
           modelUsed: typeof finalPayload.modelUsed === 'string' ? finalPayload.modelUsed : undefined,
           traces: finalPayload.traces ?? [],
-          proposals: finalPayload.proposals ?? [],
+          proposals: finalProposals,
           checklist:
             finalPayload.checklist && finalPayload.checklist.length > 0
               ? finalPayload.checklist
@@ -2150,6 +2338,13 @@ export default function App() {
             finalPayload.deliverables && finalPayload.deliverables.length > 0
               ? finalPayload.deliverables
               : undefined,
+          screenshots:
+            finalPayload.screenshots && finalPayload.screenshots.length > 0
+              ? finalPayload.screenshots
+              : streamedScreenshots.length > 0
+                ? streamedScreenshots
+                : undefined,
+          executionReport: finalPayload.executionReport ?? streamedReport,
         };
         setAgentMessages((prev) => [...prev, assistantMsg]);
       } catch (err) {
@@ -2170,10 +2365,12 @@ export default function App() {
         setAgentLiveSteps([]);
         setAgentLiveChecklist([]);
         setAgentLiveDeliverables([]);
+        setAgentLiveScreenshots([]);
+        setAgentLiveReport(null);
         setIsAgentLoading(false);
       }
     },
-    [workspaceName, folders, activeFilePath]
+    [activeFilePath, buildMode, applyBatchToWorkspaceState, showToast]
   );
 
   const handleSendAgentPrompt = useCallback(
@@ -2227,233 +2424,10 @@ export default function App() {
         };
       }
 
-      if (proposal.action === 'delete_bulk') {
-        if (proposal.deleteScope === 'all') {
-          const allPaths = Object.keys(files);
-          setFiles({});
-          setFolders([]);
-          setPrimaryTabs([WELCOME_TAB]);
-          setPrimaryActiveTabId(WELCOME_TAB.id);
-          setSecondaryTabs([]);
-          setSecondaryActiveTabId(null);
-          setIsSplitEditor(false);
-          setCommits([]);
-          if (localFolderHandle) {
-            for (const p of allPaths) {
-              try {
-                await deleteLocalFile(localFolderHandle, p);
-              } catch {
-                // ignore individual disk errors
-              }
-            }
-          }
-          appendLog(`AI Agent bulk delete approved: cleared all ${allPaths.length} workspace files & folders`);
-          return;
-        }
-
-        const folderPrefix = proposal.path.replace(/^\/+|\/+$/g, '');
-        const matchingPaths = Object.keys(files).filter(
-          (p) => p === folderPrefix || p.startsWith(`${folderPrefix}/`)
-        );
-        setFiles((prev) => {
-          const next = { ...prev };
-          for (const p of matchingPaths) {
-            delete next[p];
-          }
-          return next;
-        });
-        setFolders((prev) =>
-          prev.filter((fld) => fld !== folderPrefix && !fld.startsWith(`${folderPrefix}/`))
-        );
-        setPrimaryTabs((prev) => prev.filter((t) => !matchingPaths.includes(t.path)));
-        setSecondaryTabs((prev) => prev.filter((t) => !matchingPaths.includes(t.path)));
-        if (localFolderHandle) {
-          for (const p of matchingPaths) {
-            try {
-              await deleteLocalFile(localFolderHandle, p);
-            } catch {
-              // ignore individual disk errors
-            }
-          }
-        }
-        appendLog(
-          `AI Agent bulk delete approved: removed folder ${folderPrefix}/ (${matchingPaths.length} files)`
-        );
-        return;
-      }
-
-      if (proposal.action === 'delete') {
-        await handleDeleteFile(proposal.path);
-        appendLog(`AI Agent change approved: deleted ${proposal.path}`);
-        return;
-      }
-
-      if (proposal.action === 'rename') {
-        const oldClean = proposal.path.replace(/^\/+|\/+$/g, '');
-        const newClean = (proposal.newPath || proposal.proposedContent || '')
-          .replace(/^\/+|\/+$/g, '');
-        if (oldClean && newClean) {
-          if (files[oldClean]) {
-            handleRenameFile(oldClean, newClean);
-            if (localFolderHandle) {
-              try {
-                await writeLocalFile(localFolderHandle, newClean, files[oldClean].content);
-                await deleteLocalFile(localFolderHandle, oldClean);
-              } catch (err) {
-                appendLog(`Failed disk rename (${oldClean} -> ${newClean}): ${String(err)}`);
-              }
-            }
-          } else {
-            const matchedPaths = Object.keys(files).filter((p) => p.startsWith(`${oldClean}/`));
-            setFiles((prev) => {
-              const next = { ...prev };
-              for (const p of matchedPaths) {
-                const updatedPath = `${newClean}${p.slice(oldClean.length)}`;
-                next[updatedPath] = {
-                  ...next[p],
-                  path: updatedPath,
-                  language: detectLanguageFromPath(updatedPath),
-                  lastModified: Date.now(),
-                };
-                delete next[p];
-              }
-              return next;
-            });
-            setFolders((prev) =>
-              prev.map((fld) =>
-                fld === oldClean || fld.startsWith(`${oldClean}/`)
-                  ? `${newClean}${fld.slice(oldClean.length)}`
-                  : fld
-              )
-            );
-            appendLog(`AI Agent renamed folder ${oldClean}/ → ${newClean}/`);
-          }
-        }
-        return;
-      }
-
-      if (proposal.action === 'firebase_setup' && proposal.firebaseConfig) {
-        const fb = proposal.firebaseConfig;
-        const filesToWrite: Array<[string, string]> = [['firestore.rules', fb.firestoreRules]];
-        if (fb.blueprintJson) filesToWrite.push(['firebase-blueprint.json', fb.blueprintJson]);
-        if (fb.firebaseJson) filesToWrite.push(['firebase.json', fb.firebaseJson]);
-        if (fb.firebasercJson) filesToWrite.push(['.firebaserc', fb.firebasercJson]);
-        if (fb.configFilePath && fb.configFileContent) {
-          filesToWrite.push([fb.configFilePath.replace(/^\/+/, ''), fb.configFileContent]);
-        }
-        if (fb.sdkInitPath && fb.sdkInitContent) {
-          filesToWrite.push([fb.sdkInitPath.replace(/^\/+/, ''), fb.sdkInitContent]);
-        }
-
-        const folderSet = new Set<string>();
-        for (const [relPath] of filesToWrite) {
-          const parts = relPath.split('/');
-          for (let i = 1; i < parts.length; i++) {
-            folderSet.add(parts.slice(0, i).join('/'));
-          }
-        }
-        if (folderSet.size > 0) {
-          setFolders((prev) => Array.from(new Set([...prev, ...Array.from(folderSet)])).sort());
-        }
-
-        setFiles((prev) => {
-          const next = { ...prev };
-          for (const [relPath, fileContent] of filesToWrite) {
-            const existing = next[relPath];
-            next[relPath] = {
-              path: relPath,
-              content: fileContent,
-              originalContent: existing ? existing.originalContent : fileContent,
-              language: detectLanguageFromPath(relPath),
-              lastModified: Date.now(),
-            };
-          }
-          return next;
-        });
-
-        if (localFolderHandle) {
-          for (const [relPath, fileContent] of filesToWrite) {
-            try {
-              await writeLocalFile(localFolderHandle, relPath, fileContent);
-            } catch (err) {
-              appendLog(`Failed writing Firebase file to disk (${relPath}): ${String(err)}`);
-            }
-          }
-        }
-
-        openTabInPane({
-          id: 'file:firestore.rules',
-          kind: 'file',
-          path: 'firestore.rules',
-          title: 'firestore.rules',
-        });
-        appendLog(
-          `Firebase rules agreed & connected project "${fb.projectId}" (${filesToWrite.length} files written)`
-        );
-        return;
-      }
-
-      if (proposal.action === 'create_folder') {
-        const cleanFolder = proposal.path.replace(/^\/+|\/+$/g, '');
-        if (cleanFolder) {
-          if (proposal.isWorkspaceRoot) {
-            setWorkspaceName(cleanFolder.split('/')[0]);
-            appendLog(`AI Agent initialized workspace folder: ${cleanFolder}`);
-          } else {
-            const parts = cleanFolder.split('/');
-            const ancestors: string[] = [];
-            for (let i = 1; i <= parts.length; i++) {
-              ancestors.push(parts.slice(0, i).join('/'));
-            }
-            setFolders((prev) => Array.from(new Set([...prev, ...ancestors])).sort());
-            appendLog(`AI Agent created folder: ${cleanFolder}/`);
-          }
-        }
-        return;
-      }
-
-      const nextContent = proposal.proposedContent;
-      const cleanPath = proposal.path.replace(/^\/+/, '');
-      const pathParts = cleanPath.split('/');
-      if (pathParts.length > 1) {
-        const ancestors: string[] = [];
-        for (let i = 1; i < pathParts.length; i++) {
-          ancestors.push(pathParts.slice(0, i).join('/'));
-        }
-        setFolders((prev) => Array.from(new Set([...prev, ...ancestors])).sort());
-      }
-
-      setFiles((prev) => {
-        const existing = prev[cleanPath];
-        return {
-          ...prev,
-          [cleanPath]: {
-            path: cleanPath,
-            content: nextContent,
-            originalContent: existing ? existing.originalContent : nextContent,
-            language: detectLanguageFromPath(cleanPath),
-            lastModified: Date.now(),
-          },
-        };
-      });
-
-      if (localFolderHandle) {
-        try {
-          await writeLocalFile(localFolderHandle, cleanPath, nextContent);
-        } catch (err) {
-          appendLog(`Failed writing approved agent edit to disk (${cleanPath}): ${String(err)}`);
-        }
-      }
-
-      openTabInPane({
-        id: `file:${cleanPath}`,
-        kind: 'file',
-        path: cleanPath,
-        title: cleanPath.split('/').pop() ?? cleanPath,
-      });
-      appendLog(`AI Agent ${proposal.action} approved & applied: ${cleanPath}`);
+      await applyBatchToWorkspaceState([proposal]);
+      appendLog(`AI Agent ${proposal.action} approved & applied: ${proposal.path}`);
     },
-    [files, handleExecuteWorkspaceCommand, handleDeleteFile, handleRenameFile, localFolderHandle, openTabInPane, appendLog]
+    [handleExecuteWorkspaceCommand, applyBatchToWorkspaceState, appendLog]
   );
 
   const formatProposalSummaryLine = (p: AgentProposal, cmdRes?: { commandExitCode?: number }): string => {
@@ -2581,16 +2555,47 @@ export default function App() {
         (p) => p.status === 'pending' && p.action !== 'firebase_setup'
       );
       if (pendingList.length === 0) return;
-      if (!workspaceName && msg.suggestedWorkspaceName) {
+
+      const fileBatchList = pendingList.filter((p) => p.action !== 'command');
+      const commandList = pendingList.filter((p) => p.action === 'command');
+
+      let batchResult: WorkspaceBatchApplyResult | null = null;
+      if (fileBatchList.length > 0) {
+        batchResult = await applyBatchToWorkspaceState(
+          fileBatchList,
+          msg.suggestedWorkspaceName
+        );
+      } else if (!workspaceNameRef.current && msg.suggestedWorkspaceName) {
+        workspaceNameRef.current = msg.suggestedWorkspaceName;
         setWorkspaceName(msg.suggestedWorkspaceName);
       }
+
       const resultsById = new Map<string, { commandOutput?: string; commandExitCode?: number }>();
-      for (const p of pendingList) {
+      for (const cmdProp of commandList) {
         try {
-          const res = await applyProposalToWorkspace(p);
-          if (res) resultsById.set(p.id, res);
+          const cmd = cmdProp.command || cmdProp.proposedContent;
+          const result = await handleExecuteWorkspaceCommand(
+            `agent-${cmdProp.id}`,
+            cmd,
+            cmdProp.cwd ?? '',
+            undefined,
+            batchResult
+              ? {
+                  files: batchResult.nextFiles,
+                  folders: batchResult.nextFolders,
+                  workspaceName: batchResult.nextWorkspaceName || 'workspace',
+                }
+              : undefined
+          );
+          const combinedOutput = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
+          setShowBottomPanel(true);
+          setBottomPanelTab('terminal');
+          resultsById.set(cmdProp.id, {
+            commandOutput: combinedOutput || `(exit code ${result.exitCode})`,
+            commandExitCode: result.exitCode,
+          });
         } catch (err) {
-          resultsById.set(p.id, {
+          resultsById.set(cmdProp.id, {
             commandOutput: err instanceof Error ? err.message : 'Execution failed.',
             commandExitCode: 1,
           });
@@ -2623,7 +2628,53 @@ export default function App() {
       ]);
       showToast('Applied all approved AI Agent actions');
     },
-    [agentMessages, workspaceName, applyProposalToWorkspace, showToast]
+    [agentMessages, applyBatchToWorkspaceState, handleExecuteWorkspaceCommand, showToast]
+  );
+
+  const handleRevertBuildMessage = useCallback(
+    (messageId: string) => {
+      const snap = buildRevertSnapshotsRef.current.get(messageId);
+      if (!snap) return;
+      buildRevertSnapshotsRef.current.delete(messageId);
+
+      filesRef.current = snap.files;
+      foldersRef.current = snap.folders;
+      workspaceNameRef.current = snap.workspaceName;
+
+      setFiles(snap.files);
+      setFolders(snap.folders);
+      setWorkspaceName(snap.workspaceName);
+
+      const restoredKeys = new Set(Object.keys(snap.files));
+      if (restoredKeys.size === 0) {
+        setPrimaryTabs([WELCOME_TAB]);
+        setPrimaryActiveTabId(WELCOME_TAB.id);
+        setSecondaryTabs([]);
+        setSecondaryActiveTabId(null);
+        setIsSplitEditor(false);
+      } else {
+        setPrimaryTabs((prev) => prev.filter((t) => t.kind !== 'file' || restoredKeys.has(t.path)));
+        setSecondaryTabs((prev) => prev.filter((t) => t.kind !== 'file' || restoredKeys.has(t.path)));
+      }
+
+      setAgentMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                proposals: m.proposals?.map((p) =>
+                  p.action !== 'command' && p.status === 'approved'
+                    ? { ...p, status: 'pending' as const }
+                    : p
+                ),
+              }
+            : m
+        )
+      );
+      showToast('Reverted workspace changes from Build Mode run');
+      appendLog(`Reverted Build Mode changes for message ${messageId}`);
+    },
+    [appendLog, showToast]
   );
 
   const handleRejectAllInMessage = useCallback((messageId: string) => {
@@ -3392,9 +3443,26 @@ export default function App() {
                 liveSteps={agentLiveSteps}
                 liveChecklist={agentLiveChecklist}
                 liveDeliverables={agentLiveDeliverables}
+                liveScreenshots={agentLiveScreenshots}
+                liveReport={agentLiveReport}
                 activeRequestStartedAt={agentStartedAt}
                 lastRunDurationMs={lastAgentDurationMs}
                 promptQueue={agentPromptQueue}
+                buildMode={buildMode}
+                onToggleBuildMode={() => {
+                  setBuildMode((prev) => {
+                    const next = !prev;
+                    showToast(
+                      next
+                        ? 'Build Mode activated — agent builds & tests autonomously in sandbox'
+                        : 'Build Mode off — agent will ask permission before edits & commands'
+                    );
+                    return next;
+                  });
+                }}
+                hasLocalFolder={Boolean(localFolderHandle)}
+                canRevertMessageId={(id) => buildRevertSnapshotsRef.current.has(id)}
+                onRevertBuildMessage={handleRevertBuildMessage}
                 onSendPrompt={handleSendAgentPrompt}
                 onRemoveQueuedPrompt={(id) =>
                   setAgentPromptQueue((prev) => prev.filter((item) => item.id !== id))
@@ -3404,7 +3472,10 @@ export default function App() {
                 onApproveAllInMessage={handleApproveAllInMessage}
                 onRejectAllInMessage={handleRejectAllInMessage}
                 onInspectProposalDiff={handleInspectProposalDiff}
-                onClearChat={() => setAgentMessages([])}
+                onClearChat={() => {
+                  buildRevertSnapshotsRef.current.clear();
+                  setAgentMessages([]);
+                }}
               />
             </div>
           </>

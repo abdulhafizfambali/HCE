@@ -75,6 +75,104 @@ export const readFileLinesTool: HceToolDefinition = {
   },
 };
 
+export const readFileTool: HceToolDefinition = {
+  name: 'read_file',
+  description:
+    'Read a workspace file intelligently with automatic chunking/range support and extracted symbol index for large files.',
+  category: 'file',
+  permission: 'read_only',
+  declaration: {
+    name: 'read_file',
+    description:
+      'Read a workspace file intelligently with automatic chunking/range support and extracted symbol index for large files.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: 'Workspace-relative file path.' },
+        start_line: { type: Type.INTEGER, description: 'Optional 1-based start line for large files.' },
+        end_line: { type: Type.INTEGER, description: 'Optional 1-based end line for large files.' },
+      },
+      required: ['path'],
+    },
+  },
+};
+
+export const getFileMetadataTool: HceToolDefinition = {
+  name: 'get_file_metadata',
+  description:
+    'Get line count, byte size, detected language, and top-level symbols (functions/classes/routes/exports) of a file without loading all lines.',
+  category: 'analysis',
+  permission: 'read_only',
+  declaration: {
+    name: 'get_file_metadata',
+    description:
+      'Get line count, byte size, detected language, and top-level symbols (functions/classes/routes/exports) of a file without loading all lines.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: 'Workspace-relative file path.' },
+      },
+      required: ['path'],
+    },
+  },
+};
+
+export const inspectProjectStructureTool: HceToolDefinition = {
+  name: 'inspect_project_structure',
+  description:
+    'Analyze the project architecture: detected languages/stacks, manifests (package.json, requirements.txt, etc.), entry points, UI files, test files, and top-level directory breakdown.',
+  category: 'analysis',
+  permission: 'read_only',
+  declaration: {
+    name: 'inspect_project_structure',
+    description:
+      'Analyze the project architecture: detected languages/stacks, manifests (package.json, requirements.txt, etc.), entry points, UI files, test files, and top-level directory breakdown.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+};
+
+export const searchSymbolsTool: HceToolDefinition = {
+  name: 'search_symbols',
+  description:
+    'Search functions, classes, components, interfaces, types, and methods across the workspace by symbol name.',
+  category: 'analysis',
+  permission: 'read_only',
+  declaration: {
+    name: 'search_symbols',
+    description:
+      'Search functions, classes, components, interfaces, types, and methods across the workspace by symbol name.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Optional substring filter for symbol name (empty lists all symbols).' },
+        file_path: { type: Type.STRING, description: 'Optional single workspace file path to restrict symbol search.' },
+      },
+    },
+  },
+};
+
+export const findReferencesTool: HceToolDefinition = {
+  name: 'find_references',
+  description: 'Find all whole-identifier usages/references of a symbol across workspace source files.',
+  category: 'analysis',
+  permission: 'read_only',
+  declaration: {
+    name: 'find_references',
+    description: 'Find all whole-identifier usages/references of a symbol across workspace source files.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: { type: Type.STRING, description: 'Exact identifier/symbol name to locate references for.' },
+        file_extension_filter: { type: Type.STRING, description: 'Optional comma-separated extensions, e.g. "ts,tsx".' },
+      },
+      required: ['symbol'],
+    },
+  },
+};
+
 export const proposeCreateFolderTool: HceToolDefinition = {
   name: 'propose_create_folder',
   description:
@@ -226,6 +324,182 @@ export const getCompilerDiagnosticsTool: HceToolDefinition = {
     parameters: {
       type: Type.OBJECT,
       properties: {},
+    },
+  },
+};
+
+export const launchApplicationTool: HceToolDefinition = {
+  name: 'launch_application',
+  description:
+    'Launch the workspace application in an isolated sandbox on a local port (auto-detects Node/Express/Python server or serves static web entry cleanly), waits for HTTP readiness, and returns its live URL and startup logs.',
+  category: 'preview',
+  permission: 'auto_safe',
+  declaration: {
+    name: 'launch_application',
+    description:
+      'Launch the workspace application in an isolated sandbox on a local port (auto-detects Node/Express/Python server or serves static web entry cleanly), waits for HTTP readiness, and returns its live URL and startup logs.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        start_command: { type: Type.STRING, description: 'Optional explicit command (e.g. "node server.js", "npm start", "python3 app.py").' },
+        entry_html_path: { type: Type.STRING, description: 'Optional HTML entry path (e.g. "dist/index.html" or "index.html").' },
+        health_path: { type: Type.STRING, description: 'Optional health check HTTP path starting with "/" (default "/").' },
+      },
+    },
+  },
+};
+
+export const openApplicationPreviewTool: HceToolDefinition = {
+  name: 'open_application_preview',
+  description:
+    'Sync workspace web files to an isolated HCE live preview session and return its ready preview URL and file count.',
+  category: 'preview',
+  permission: 'auto_safe',
+  declaration: {
+    name: 'open_application_preview',
+    description:
+      'Sync workspace web files to an isolated HCE live preview session and return its ready preview URL and file count.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        entry_path: { type: Type.STRING, description: 'Optional HTML entry path (default "index.html").' },
+      },
+    },
+  },
+};
+
+export const captureViewportScreenshotTool: HceToolDefinition = {
+  name: 'capture_viewport_screenshot',
+  description:
+    'Capture a real Chromium viewport screenshot PNG of the running application or staged HTML entry alongside live DOM/console/pageerror/overflow/overlap telemetry.',
+  category: 'preview',
+  permission: 'read_only',
+  declaration: {
+    name: 'capture_viewport_screenshot',
+    description:
+      'Capture a real Chromium viewport screenshot PNG of the running application or staged HTML entry alongside live DOM/console/pageerror/overflow/overlap telemetry.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_url: { type: Type.STRING, description: 'Optional live URL returned by launch_application.' },
+        entry_path: { type: Type.STRING, description: 'Optional HTML entry path (used if target_url omitted).' },
+        viewport_width: { type: Type.INTEGER, description: 'Viewport width in pixels (default 1280).' },
+        viewport_height: { type: Type.INTEGER, description: 'Viewport height in pixels (default 800).' },
+        label: { type: Type.STRING, description: 'Short label for this screenshot (e.g. "Desktop home before fix").' },
+        wait_for_selector: { type: Type.STRING, description: 'Optional CSS selector to wait for before capture.' },
+      },
+    },
+  },
+};
+
+export const captureFullPageScreenshotTool: HceToolDefinition = {
+  name: 'capture_full_page_screenshot',
+  description:
+    'Capture a full-page scrollable PNG screenshot in headless Chromium plus live DOM/console/overflow telemetry.',
+  category: 'preview',
+  permission: 'read_only',
+  declaration: {
+    name: 'capture_full_page_screenshot',
+    description:
+      'Capture a full-page scrollable PNG screenshot in headless Chromium plus live DOM/console/overflow telemetry.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_url: { type: Type.STRING, description: 'Optional live URL returned by launch_application.' },
+        entry_path: { type: Type.STRING, description: 'Optional HTML entry path (used if target_url omitted).' },
+        viewport_width: { type: Type.INTEGER, description: 'Viewport width in pixels (default 1440).' },
+        viewport_height: { type: Type.INTEGER, description: 'Viewport height in pixels (default 900).' },
+        label: { type: Type.STRING, description: 'Short label for this full-page capture.' },
+      },
+    },
+  },
+};
+
+export const captureResponsiveScreenshotsTool: HceToolDefinition = {
+  name: 'capture_responsive_screenshots',
+  description:
+    'Capture desktop (1440x900), tablet (768x1024), and mobile (390x844) PNG screenshots plus DOM/overflow/overlap telemetry in one Chromium session.',
+  category: 'preview',
+  permission: 'read_only',
+  declaration: {
+    name: 'capture_responsive_screenshots',
+    description:
+      'Capture desktop (1440x900), tablet (768x1024), and mobile (390x844) PNG screenshots plus DOM/overflow/overlap telemetry in one Chromium session.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_url: { type: Type.STRING, description: 'Optional live URL returned by launch_application.' },
+        entry_path: { type: Type.STRING, description: 'Optional HTML entry path.' },
+        full_page: { type: Type.BOOLEAN, description: 'Capture full scrollable page at each viewport (default true).' },
+        label_prefix: { type: Type.STRING, description: 'Optional label prefix (e.g. "Initial build" or "After fix").' },
+      },
+    },
+  },
+};
+
+export const inspectScreenshotTool: HceToolDefinition = {
+  name: 'inspect_screenshot',
+  description:
+    'Inspect an actual captured PNG screenshot (by shot_id) with multimodal vision + DOM telemetry to detect layout overlap, overflow, contrast, broken assets, or visual bugs.',
+  category: 'preview',
+  permission: 'read_only',
+  declaration: {
+    name: 'inspect_screenshot',
+    description:
+      'Inspect an actual captured PNG screenshot (by shot_id) with multimodal vision + DOM telemetry to detect layout overlap, overflow, contrast, broken assets, or visual bugs.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        shot_id: { type: Type.STRING, description: 'The shotId returned by a screenshot capture tool.' },
+        question: { type: Type.STRING, description: 'Optional specific UI aspect or defect to verify.' },
+      },
+      required: ['shot_id'],
+    },
+  },
+};
+
+export const compareScreenshotsTool: HceToolDefinition = {
+  name: 'compare_screenshots',
+  description:
+    'Compare a before_shot_id and after_shot_id visually and via DOM telemetry to verify a UI fix resolved defects without regressions.',
+  category: 'preview',
+  permission: 'read_only',
+  declaration: {
+    name: 'compare_screenshots',
+    description:
+      'Compare a before_shot_id and after_shot_id visually and via DOM telemetry to verify a UI fix resolved defects without regressions.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        before_shot_id: { type: Type.STRING, description: 'shotId before the fix.' },
+        after_shot_id: { type: Type.STRING, description: 'shotId after the fix.' },
+        goal: { type: Type.STRING, description: 'Visual defect or improvement that was targeted.' },
+      },
+      required: ['before_shot_id', 'after_shot_id'],
+    },
+  },
+};
+
+export const inspectElementTool: HceToolDefinition = {
+  name: 'inspect_element',
+  description:
+    'Query live computed styles, bounding boxes, visibility, and viewport overflow status for a CSS selector in headless Chromium.',
+  category: 'preview',
+  permission: 'read_only',
+  declaration: {
+    name: 'inspect_element',
+    description:
+      'Query live computed styles, bounding boxes, visibility, and viewport overflow status for a CSS selector in headless Chromium.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        selector: { type: Type.STRING, description: 'CSS selector to inspect (e.g. "header", ".nav-bar", "#submit-btn").' },
+        target_url: { type: Type.STRING, description: 'Optional live URL from launch_application.' },
+        entry_path: { type: Type.STRING, description: 'Optional HTML entry path if target_url omitted.' },
+        viewport_width: { type: Type.INTEGER, description: 'Optional viewport width (default 1280).' },
+        viewport_height: { type: Type.INTEGER, description: 'Optional viewport height (default 800).' },
+      },
+      required: ['selector'],
     },
   },
 };
@@ -623,26 +897,256 @@ export const verifyWorkspaceProjectTool: HceToolDefinition = {
   },
 };
 
+export const editFileLinesTool: HceToolDefinition = {
+  name: 'edit_file_lines',
+  description:
+    'Surgically replace a specific range of 1-based lines (start_line to end_line) in an existing file with replacement_content without modifying or overwriting the rest of the file.',
+  category: 'file',
+  permission: 'approval_required',
+  declaration: {
+    name: 'edit_file_lines',
+    description:
+      'Surgically replace a specific range of 1-based lines (start_line to end_line) in an existing file with replacement_content without modifying or overwriting the rest of the file.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: 'Workspace-relative file path.' },
+        start_line: { type: Type.INTEGER, description: '1-based starting line number to replace.' },
+        end_line: { type: Type.INTEGER, description: '1-based ending line number (inclusive) to replace.' },
+        replacement_content: {
+          type: Type.STRING,
+          description: 'New code/text lines to insert in place of the specified range.',
+        },
+        rationale: { type: Type.STRING, description: 'Concise explanation of the edit.' },
+      },
+      required: ['path', 'start_line', 'end_line', 'replacement_content'],
+    },
+  },
+};
+
+export const appendFileContentTool: HceToolDefinition = {
+  name: 'append_file_content',
+  description:
+    'Append code/content to the end of a file (or create the file if it does not exist yet). Essential for constructing very large files of thousands of lines section-by-section without truncation.',
+  category: 'file',
+  permission: 'approval_required',
+  declaration: {
+    name: 'append_file_content',
+    description:
+      'Append code/content to the end of a file (or create the file if it does not exist yet). Essential for constructing very large files of thousands of lines section-by-section without truncation.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: 'Workspace-relative file path.' },
+        content: {
+          type: Type.STRING,
+          description: 'Code or text content to append to the end of the file.',
+        },
+        rationale: { type: Type.STRING, description: 'Concise explanation of why this section is appended.' },
+      },
+      required: ['path', 'content'],
+    },
+  },
+};
+
+export const deployToFreeHostingTool: HceToolDefinition = {
+  name: 'deploy_to_free_hosting',
+  description:
+    'Configure and host the user project on free website hosting platforms (HCE Live Server Preview, GitHub Pages, Vercel, Netlify, Cloudflare Pages, Firebase Hosting, Render, or Surge) and provide the user with the direct live URL to their website.',
+  category: 'build',
+  permission: 'auto_safe',
+  declaration: {
+    name: 'deploy_to_free_hosting',
+    description:
+      'Configure and host the user project on free website hosting platforms (HCE Live Server Preview, GitHub Pages, Vercel, Netlify, Cloudflare Pages, Firebase Hosting, Render, or Surge) and provide the user with the direct live URL to their website.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        provider: {
+          type: Type.STRING,
+          description:
+            'Free hosting platform: "hce-live-preview", "github-pages", "vercel", "netlify", "cloudflare-pages", "firebase-hosting", "render", or "surge".',
+        },
+        project_name: {
+          type: Type.STRING,
+          description: 'Project or subdomain name (e.g. "school-mgmt-app").',
+        },
+        build_output_dir: {
+          type: Type.STRING,
+          description: 'Build output or static directory (defaults to "." or "dist").',
+        },
+      },
+      required: ['provider'],
+    },
+  },
+};
+
+export const insertCodeTool: HceToolDefinition = {
+  name: 'insert_code',
+  description:
+    'Insert code at a 1-based line number or before/after an anchor snippet without rewriting the entire file.',
+  category: 'file',
+  permission: 'approval_required',
+  declaration: {
+    name: 'insert_code',
+    description:
+      'Insert code at a 1-based line number or before/after an anchor snippet without rewriting the entire file.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: 'Workspace-relative file path.' },
+        code_to_insert: { type: Type.STRING, description: 'Code snippet to insert.' },
+        line_number: { type: Type.INTEGER, description: 'Optional 1-based line number to insert before (or after with position="after").' },
+        anchor_text: { type: Type.STRING, description: 'Optional unique existing snippet to anchor insertion.' },
+        position: { type: Type.STRING, description: '"before" or "after" (default "before" for line_number, "after" for anchor_text).' },
+        rationale: { type: Type.STRING, description: 'Concise reason for this insertion.' },
+      },
+      required: ['path', 'code_to_insert'],
+    },
+  },
+};
+
+export const replaceTextTool: HceToolDefinition = {
+  name: 'replace_text',
+  description: 'Replace an exact text snippet (or all exact occurrences when replace_all=true) in an existing file safely.',
+  category: 'file',
+  permission: 'approval_required',
+  declaration: {
+    name: 'replace_text',
+    description: 'Replace an exact text snippet (or all exact occurrences when replace_all=true) in an existing file safely.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: 'Workspace-relative file path.' },
+        old_text: { type: Type.STRING, description: 'Exact existing text to replace.' },
+        new_text: { type: Type.STRING, description: 'Replacement text.' },
+        replace_all: { type: Type.BOOLEAN, description: 'Set true to replace multiple exact matches in this file.' },
+        rationale: { type: Type.STRING, description: 'Concise explanation.' },
+      },
+      required: ['path', 'old_text', 'new_text'],
+    },
+  },
+};
+
+export const editSymbolTool: HceToolDefinition = {
+  name: 'edit_symbol',
+  description:
+    'Surgically replace only a specific function, class, component, interface, or method block by symbol name in large files while leaving all other lines untouched.',
+  category: 'file',
+  permission: 'approval_required',
+  declaration: {
+    name: 'edit_symbol',
+    description:
+      'Surgically replace only a specific function, class, component, interface, or method block by symbol name in large files while leaving all other lines untouched.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: 'Workspace-relative file path.' },
+        symbol_name: { type: Type.STRING, description: 'Exact symbol/function/class name to replace.' },
+        replacement_code: { type: Type.STRING, description: 'Complete updated definition for that symbol.' },
+        rationale: { type: Type.STRING, description: 'Concise explanation.' },
+      },
+      required: ['path', 'symbol_name', 'replacement_code'],
+    },
+  },
+};
+
+export const renameSymbolTool: HceToolDefinition = {
+  name: 'rename_symbol',
+  description:
+    'Safely rename an identifier/symbol across all matching workspace source files using whole-word boundary matching.',
+  category: 'file',
+  permission: 'approval_required',
+  declaration: {
+    name: 'rename_symbol',
+    description:
+      'Safely rename an identifier/symbol across all matching workspace source files using whole-word boundary matching.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        old_name: { type: Type.STRING, description: 'Current identifier name.' },
+        new_name: { type: Type.STRING, description: 'New identifier name.' },
+        file_extension_filter: { type: Type.STRING, description: 'Optional extensions, e.g. "ts,tsx".' },
+        rationale: { type: Type.STRING, description: 'Concise explanation.' },
+      },
+      required: ['old_name', 'new_name'],
+    },
+  },
+};
+
+export const updateTaskLedgerTool: HceToolDefinition = {
+  name: 'update_task_ledger',
+  description:
+    'Update the persistent task state ledger with extracted requirements, completed requirements, or current engineering stage so progress never gets lost across turns.',
+  category: 'planning',
+  permission: 'auto_safe',
+  declaration: {
+    name: 'update_task_ledger',
+    description:
+      'Update the persistent task state ledger with extracted requirements, completed requirements, or current engineering stage so progress never gets lost across turns.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        requirements: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'List of user requirement labels to track.',
+        },
+        completed_requirement: {
+          type: Type.STRING,
+          description: 'Requirement label to mark completed with current evidence.',
+        },
+        stage: {
+          type: Type.STRING,
+          description: 'Current workflow stage (intake, inspecting, planning, implementing, building, testing, visual_qa, verified, reporting).',
+        },
+        summary: { type: Type.STRING, description: 'Optional brief note on current state.' },
+      },
+    },
+  },
+};
+
 export const ACTIVE_HCE_TOOLS: HceToolDefinition[] = [
   listDirectoryTreeTool,
+  inspectProjectStructureTool,
   searchCodebaseTool,
+  searchSymbolsTool,
+  findReferencesTool,
+  readFileTool,
   readFileLinesTool,
+  getFileMetadataTool,
   proposeCreateFolderTool,
   writeFileContentTool,
   patchFileContentTool,
+  editFileLinesTool,
+  insertCodeTool,
+  replaceTextTool,
+  editSymbolTool,
+  renameSymbolTool,
+  appendFileContentTool,
   deleteFileOrFolderTool,
   renameFileOrFolderTool,
   runShellCommandTool,
   getCompilerDiagnosticsTool,
+  launchApplicationTool,
+  openApplicationPreviewTool,
+  captureViewportScreenshotTool,
+  captureFullPageScreenshotTool,
+  captureResponsiveScreenshotsTool,
   captureUiScreenshotTool,
+  inspectScreenshotTool,
+  compareScreenshotsTool,
+  inspectElementTool,
   runAutomatedTestsTool,
   searchPackageRegistryTool,
   updateExecutionChecklistTool,
+  updateTaskLedgerTool,
   setImplementationPlanTool,
   reviewImplementationPlanTool,
   iteratePlanItemTool,
   replanTaskTool,
   proposeFirebaseSetupTool,
+  deployToFreeHostingTool,
   buildDeliverablePackageTool,
   verifyWorkspaceProjectTool,
 ];

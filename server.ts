@@ -57,12 +57,44 @@ import {
 import { parseCompilerDiagnostics, type CompilerDiagnosticItem } from './server/compilerDiagnostics.ts';
 import { searchPackageRegistry } from './server/packageRegistry.ts';
 import {
+  appendFileContent,
   applyContiguousPatch,
+  editFileLines,
+  editSymbolBlock,
+  findSymbolReferences,
+  getFileMetadata,
+  insertCodeAtLocation,
+  inspectProjectStructure,
   listDirectoryTree,
   readFileLinesWindow,
+  readFileWithChunking,
+  renameSymbolAcrossWorkspace,
+  replaceTextScoped,
   searchCodebaseRegex,
+  searchSymbolsInWorkspace,
+  stageFreeHostingDeployment,
+  type FreeHostingProvider,
 } from './server/workspaceTools.ts';
-import { captureUiScreenshot, getSnapshotFile, verifySnapshotToken } from './server/uiSnapshot.ts';
+import {
+  captureApplicationScreenshot,
+  captureResponsiveSuite,
+  captureUiScreenshot,
+  compareScreenshotsWithVision,
+  deriveTelemetryDefects,
+  getCapturedScreenshot,
+  getSnapshotFile,
+  inspectPageElement,
+  inspectScreenshotWithVision,
+  serializeScreenshotArtifact,
+  verifySnapshotToken,
+  type SerializedScreenshotArtifact,
+} from './server/uiSnapshot.ts';
+import { launchWorkspaceApplication, shutdownAllLaunchedApps } from './server/appLauncher.ts';
+import {
+  AgentTaskLedger,
+  classifyExecutionError,
+  type EngineeringStage,
+} from './server/taskLedger.ts';
 import {
   buildDeliverablePackage,
   buildHcePythonDesktopInstallerKit,
@@ -71,6 +103,11 @@ import {
   type DeliverableTarget,
 } from './server/appBuilder.ts';
 import { applyStagedChangesToVirtualMap } from './server/projectVerifier.ts';
+import {
+  classifyBuildModeCommand,
+  resolveAgentSandboxSessionId,
+  syncSandboxCommandChangesToProposals,
+} from './server/buildModeEngine.ts';
 import { AGENT_ENGINEERING_TRAINING } from './server/agentTrainingKnowledge.ts';
 import { compactAgentConversationContents } from './server/contextCompactor.ts';
 import { ACTIVE_HCE_TOOL_DECLARATIONS } from './server/toolRegistry.ts';
@@ -120,6 +157,7 @@ interface IncomingAttachment {
 interface AgentChatRequest {
   prompt: string;
   mode?: 'agent' | 'ask';
+  buildMode?: boolean;
   reasoning?: 'fast' | 'deep';
   activeFilePath?: string | null;
   contextFiles?: string[];
@@ -147,6 +185,8 @@ interface StagedProposal {
   affectedCount?: number;
   command?: string;
   cwd?: string;
+  commandOutput?: string;
+  commandExitCode?: number;
   firebaseConfig?: {
     projectId: string;
     projectName: string;
@@ -165,7 +205,7 @@ interface StagedProposal {
   rationale: string;
   originalContent: string;
   proposedContent: string;
-  status: 'pending';
+  status: 'pending' | 'approved' | 'rejected';
 }
 
 interface TraceStep {
@@ -194,8 +234,8 @@ function createGeminiClient(): GoogleGenAI | null {
 const HCE_APP_KNOWLEDGE = `
 Hafiz Code Editor (HCE) Complete Product Knowledge (use this to answer any user question about HCE accurately):
 Creator & Origins:
-- Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University.
-- When asked who created HCE, who built it, or about its origins, always state that it was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. Never claim or mention any external code editor.
+- Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University.
+- When asked who created HCE, who built it, or about its origins, always state that it was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University. Never claim or mention any external code editor.
 1. Overview & Architecture:
    - HCE is a modern, high-performance web and desktop development environment powered by CodeMirror 6 + Lezer incremental syntax highlighting (capable of handling 15,000+ line files smoothly), an Express backend, an integrated sandboxed terminal, and a Gemini-powered AI coding agent with automatic multi-model failover.
 2. Files, Folders & GitHub Repositories:
@@ -211,6 +251,24 @@ Creator & Origins:
    - Open Extensions (Ctrl+Shift+X) to search and install extensions from the Open VSX Registry, apply themes (Obsidian, Tokyo Night, Dracula, GitHub Dark, One Dark Pro, Nordic Light, Warm Paper), and toggle formatters, linters, or Python IntelliSense & Runner.
 6. Permission-Gated Autonomous AI Agent:
    - Agent mode supports multi-file attachments, speech-to-text microphone input, prompt queuing while working, long-running multi-step builds with automated self-verification, workspace folder creation, and Shariah (Islamic Law) compliance.
+7. Free Website Hosting Platforms & Live Deployment:
+   - HCE Agent can configure and deploy projects to free website hosting providers using \`deploy_to_free_hosting\`:
+     * HCE Live Server Preview: instant preview and testing at \`/api/preview/<project>/index.html\` with built-in AI proxy and live reloads.
+     * GitHub Pages: automated workflow \`.github/workflows/deploy.yml\` with free hosting at \`https://<user>.github.io/<project>/\`.
+     * Vercel: free static and SPA hosting at \`https://<project>.vercel.app\` via \`vercel.json\` rewrites.
+     * Netlify: free global CDN hosting at \`https://<project>.netlify.app\` via \`netlify.toml\` and drag-and-drop or CLI deploy.
+     * Cloudflare Pages: free edge deployment at \`https://<project>.pages.dev\` via \`wrangler.toml\`.
+     * Firebase Hosting: free Google global CDN hosting at \`https://<project>.web.app\` via \`firebase.json\`.
+     * Render & Surge: zero-cost fast static publishing.
+   - Always provide the user with the direct, clickable link to their live website or preview.
+8. Packaging Applications for Any Operating System:
+   - HCE includes \`build_deliverable_package\` supporting all major platforms:
+     * Windows: \`.exe\` standalone binary or Python PyInstaller + InnoSetup installer kit (\`windows-exe\` or \`desktop-python\`).
+     * macOS: \`.dmg\` drag-and-drop disk image installer (\`macos-dmg\`).
+     * Linux: \`.AppImage\` self-contained executable runnable across all Linux distributions (\`linux-appimage\`).
+     * Android: \`.apk\` installation package or complete Android Studio Gradle kit (\`android-apk\`).
+     * Universal: \`.zip\` complete project archive with all dependencies and scripts (\`source-zip\`).
+   - Use \`build_deliverable_package\` whenever the user asks to package, export, or generate an installer for any OS.
 
 AI Feature Integration Standards (when the user asks to add AI features to their project):
 - Implement real Gemini AI capabilities rather than fake/mock responses.
@@ -324,6 +382,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         : isProd
           ? Number(process.env.PORT) || 3000
           : 3000;
+
+  let resolvedListenPort = typeof serverPort === 'number' && serverPort > 0 ? serverPort : 3000;
+  const actualPortForTool = () => resolvedListenPort;
 
   if (envLoadSummary.loadedFiles.length > 0) {
     console.log(
@@ -1114,6 +1175,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     res.send(content);
   });
 
+  app.get('/api/agent/screenshots/:shotId', (req, res) => {
+    const shotId = (req.params.shotId || '').trim();
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const verified = verifyScopedToken(token, 'screenshot');
+    const artifact = getCapturedScreenshot(shotId);
+    if (!verified || !artifact || verified.shotId !== shotId || verified.sid !== artifact.ownerSid) {
+      res.status(401).send('Unauthorized screenshot access.');
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(artifact.pngBuffer);
+  });
+
   const serveIsolatedPreviewSession = (
     req: AuthenticatedRequest,
     res: express.Response,
@@ -1501,6 +1576,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         streamStarted = true;
       }
 
+      const isAgentCall = clientSessionId.startsWith('agent-');
       const result = await runWorkspaceCommand({
         sessionId,
         workspaceName,
@@ -1510,6 +1586,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         folders,
         timeoutMs,
         gitContext,
+        callerContext: isAgentCall ? 'agent' : 'human',
         callbacks: wantsStream
           ? {
               onStdout: (chunk) => sendStreamEvent({ type: 'stdout', data: chunk }),
@@ -1720,14 +1797,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       res.setTimeout?.(0);
 
       const mode = 'agent' as const;
+      const buildMode = Boolean(body.buildMode);
       const reasoning = 'deep' as const;
       const workspace = body.workspace;
       const requestStartedAt = Date.now();
       const startedWithEmptyWorkspace =
         !workspace.name.trim() && workspace.files.length === 0;
       const buildIntent = detectProjectBuildIntent(prompt);
-      const enforcePlanningLoops = requiresStructuredPlanningLoop(prompt);
+      const enforcePlanningLoops = !buildMode && requiresStructuredPlanningLoop(prompt);
       const planManager = new IterativePlanManager();
+      let proposalSeq = 0;
+      const nextProposalId = () => `prop-${Date.now()}-${++proposalSeq}`;
 
       for (const f of workspace.files) {
         const checked = validateWorkspaceRelativePath(f.path);
@@ -1759,10 +1839,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         status: 'pending' | 'in_progress' | 'completed' | 'failed';
       }> = [];
       const deliverables: BuildDeliverableMeta[] = [];
+      const capturedScreenshots: SerializedScreenshotArtifact[] = [];
+      const ledger = new AgentTaskLedger(prompt);
       let buildFailureLoops = 0;
       let suggestedWorkspaceName = '';
       let lastVerifyPassed = false;
       let lastVerifyAfterFinalEdit = false;
+      let lastLaunchedUrl = '';
+      let hasCapturedScreenshot = false;
+      let hasInspectedScreenshot = false;
+      let unresolvedVisualDefects = 0;
       let nudgesUsed = 0;
       let readFilesCount = (body.contextFiles ?? []).length;
       let hasPlan = false;
@@ -1777,8 +1863,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             set.add(p.path.replace(/^\/+|\/+$/g, ''));
           }
         }
+        for (const key of getMergedWorkspaceMap().keys()) {
+          const parts = key.split('/');
+          for (let i = 1; i < parts.length; i++) {
+            set.add(parts.slice(0, i).join('/'));
+          }
+        }
         return Array.from(set);
       };
+
+      const getAgentSandboxSid = () =>
+        resolveAgentSandboxSessionId(
+          req.hceSession!.sid,
+          suggestedWorkspaceName || workspace.name || 'workspace',
+          buildMode
+        );
 
       const pushTrace = (tool: string, summary: string) => {
         const trace: TraceStep = {
@@ -1788,6 +1887,117 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         };
         traces.push(trace);
         sendEvent({ type: 'trace', trace });
+      };
+
+      const upsertFileProposal = (filePath: string, nextContent: string, rationale: string) => {
+        // Remove any prior pending deletion on the same path so the proposal list remains unambiguous.
+        for (let i = proposals.length - 1; i >= 0; i--) {
+          if (proposals[i].action === 'delete' && proposals[i].path === filePath) {
+            proposals.splice(i, 1);
+          }
+        }
+        const existingBase = fileMap.get(filePath);
+        const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
+        const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
+        if (!existingBase && existingCreateIdx !== -1) {
+          proposals[existingCreateIdx] = {
+            ...proposals[existingCreateIdx],
+            proposedContent: nextContent,
+            rationale,
+          };
+          ledger.recordFileCreate(filePath, rationale);
+          return proposals[existingCreateIdx].id;
+        }
+        if (existingEditIdx !== -1) {
+          proposals[existingEditIdx] = {
+            ...proposals[existingEditIdx],
+            proposedContent: nextContent,
+            rationale,
+          };
+          ledger.recordFileModify(filePath, rationale);
+          return proposals[existingEditIdx].id;
+        }
+        const propId = nextProposalId();
+        const action: 'create' | 'edit' = existingBase ? 'edit' : 'create';
+        proposals.push({
+          id: propId,
+          action,
+          path: filePath,
+          rationale,
+          originalContent: existingBase?.content ?? '',
+          proposedContent: nextContent,
+          status: 'pending',
+        });
+        if (action === 'create') {
+          ledger.recordFileCreate(filePath, rationale);
+        } else {
+          ledger.recordFileModify(filePath, rationale);
+        }
+        return propId;
+      };
+
+      const recordScreenshotArtifact = (artifact: ReturnType<typeof getCapturedScreenshot>) => {
+        if (!artifact) return;
+        const serialized = serializeScreenshotArtifact(artifact);
+        const existingIdx = capturedScreenshots.findIndex((s) => s.shotId === serialized.shotId);
+        if (existingIdx !== -1) {
+          capturedScreenshots[existingIdx] = serialized;
+        } else {
+          capturedScreenshots.push(serialized);
+        }
+        hasCapturedScreenshot = true;
+        const telemetryDefects = deriveTelemetryDefects(artifact.telemetry);
+        const defects = [...telemetryDefects, ...(artifact.visionInspection?.defects ?? [])];
+        const uniqueDefects = Array.from(new Set(defects));
+        if (artifact.visionInspection?.inspected) {
+          hasInspectedScreenshot = true;
+        }
+        // Recompute unresolved defects from the latest capture of each viewportLabel
+        const latestByViewport = new Map<string, SerializedScreenshotArtifact>();
+        for (const s of capturedScreenshots) {
+          latestByViewport.set(s.viewportLabel, s);
+        }
+        let totalUnresolved = 0;
+        for (const latest of latestByViewport.values()) {
+          if (latest.visionInspection?.inspected) {
+            if (latest.visionInspection.verdict === 'defects_found') {
+              totalUnresolved += Math.max(1, latest.visionInspection.defects.length);
+            }
+          } else {
+            totalUnresolved += deriveTelemetryDefects(latest.telemetry).length;
+          }
+        }
+        unresolvedVisualDefects = totalUnresolved;
+        const ledgerVerdict: 'pass' | 'needs_fix' | 'uninspected' =
+          artifact.visionInspection?.verdict === 'passed'
+            ? 'pass'
+            : artifact.visionInspection?.verdict === 'defects_found'
+              ? 'needs_fix'
+              : 'uninspected';
+        ledger.recordScreenshot({
+          id: serialized.shotId,
+          label: serialized.label,
+          viewportLabel: serialized.viewportLabel,
+          width: serialized.width,
+          height: serialized.height,
+          fullPage: serialized.fullPage,
+          url: serialized.url,
+          entryOrUrl: serialized.entryPath || serialized.targetUrl,
+          timestamp: Date.now(),
+          previousShotId: serialized.previousShotId,
+          inspectionSummary: artifact.visionInspection?.summary,
+          defects: uniqueDefects,
+          verdict: ledgerVerdict,
+          domAudit: {
+            hasHorizontalOverflow: artifact.telemetry.hasHorizontalOverflow,
+            consoleErrorsCount: artifact.telemetry.consoleErrors.length,
+            pageErrorsCount: artifact.telemetry.pageErrors.length,
+            failedRequestsCount: artifact.telemetry.failedRequests.length,
+            brokenImagesCount: artifact.telemetry.brokenImages.length,
+            overlappingCount: artifact.telemetry.overlappingElements.length,
+          },
+        });
+        sendEvent({ type: 'screenshot', screenshot: serialized });
       };
 
       const topFolderCounts = new Map<string, number>();
@@ -1848,21 +2058,44 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       }
 
       const systemInstruction = [
-        'You are the autonomous Senior Software Architect & App-Builder Agent inside Hafiz Code Editor (HCE).',
-        'Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. When asked about your creator, origins, or who built HCE, always state that it was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. Never claim or mention any external code editor.',
+        'You are the autonomous Senior Software Engineering Agent inside Hafiz Code Editor (HCE).',
+        'Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University. When asked about your creator, origins, or who built HCE, always state that it was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University. Never claim or mention any external code editor.',
         SHARIAH_POLICY_INSTRUCTION,
         HCE_APP_KNOWLEDGE,
         AGENT_ENGINEERING_TRAINING,
-        mode === 'agent'
+        [
+          'CORE ENGINEERING LIFECYCLE (Follow across BOTH Normal Mode and Build Mode):',
+          'Understand -> Inspect -> Plan -> Implement -> Save -> Execute -> Test -> Capture Screenshots -> Visually Inspect -> Improve -> Verify -> Report.',
+          '1. INTELLIGENT READING & ANALYSIS: On existing projects, start with `inspect_project_structure`, `list_directory_tree`, `search_symbols`, `find_references`, `get_file_metadata`, or `read_file` / `read_file_lines`. Understand existing architecture before modifying anything.',
+          '2. TARGETED MODIFICATION OF LARGE FILES: Never truncate or rewrite a large file blindly when only a part changes. Use `edit_symbol` for modifying a function/class/component, `edit_file_lines`, `insert_code`, `replace_text`, or `patch_file_content` to surgically modify existing files, and `rename_symbol` for cross-file renames. Use `append_file_content` to grow multi-thousand-line modules cleanly across iterations.',
+          '3. PERSISTENT REQUIREMENT TRACKING: Use `update_task_ledger` to record extracted user requirements, current engineering stage, and completed items so multi-turn work stays aligned.',
+          '4. REAL EXECUTION, TESTING & VISUAL VERIFICATION:',
+          '   - Build and test the real application (`run_shell_command`, `verify_workspace_project`, `run_automated_tests`). Diagnose errors (`get_compiler_diagnostics`), fix root causes, and re-run until clean.',
+          '   - For web/UI applications: call `launch_application` (or `open_application_preview`) to boot & check HTTP readiness, capture desktop/tablet/mobile renders with `capture_responsive_screenshots` or `capture_viewport_screenshot`, inspect them with `inspect_screenshot` (and `inspect_element` for exact geometry/styles), fix any overflow, overlap, readability, or runtime issues, re-capture, and confirm with `compare_screenshots`.',
+          '5. CLEAN ORGANIZATION & HONEST REPORTING: Never leave stray junk/log folders behind. In your final response, report concisely what changed, which files were created/edited/deleted, actual commands/tests run with results, visual inspection outcomes, and any remaining limitations honestly.',
+        ].join('\n'),
+        buildMode
           ? [
-              'EXECUTION PROTOCOL (Observe -> 5x Plan Review -> 5x Per-Item Loop -> Verify -> Deliver):',
-              '1. INTAKE: Inspect existing workspace files with `list_directory_tree`, `search_codebase`, and `read_file_lines` before planning.',
-              '2. 5-PASS PLAN & PROMPT REVIEW LOOP: Draft initial plan with `set_implementation_plan` (Pass 1/5), then call `review_implementation_plan` sequentially (Pass 2/5 -> 5/5+) reviewing EVERY prompt requirement, edge case, API, and test until `satisfied: true` and `gaps_found` is empty. Workspace mutations stay blocked until approved.',
-              '3. 5-LOOP PER-ITEM EXECUTION: Tackle EACH planned item via `iterate_plan_item` (up to 5 implement/inspect/verify/refine passes until resolved with `verification_evidence`). You may batch multiple `write_file_content` / `patch_file_content` edits together in the same turn for the active item to save tokens. If `Workspace Name: (No Folder Opened)` on a new project build, first call `propose_create_folder` with `isWorkspaceRoot: true`. NEVER leave TODO stubs. Use `propose_firebase_setup` for Firebase rules agreement.',
-              '4. SELF-HEALING VERIFICATION: Run `verify_workspace_project`, `run_automated_tests`, or `run_shell_command`. On errors, call `get_compiler_diagnostics()`, `replan_task`, patch with `patch_file_content`, and re-verify (up to 5 attempts). Use `capture_ui_screenshot` for web UIs, and `build_deliverable_package` for `.apk`, `.exe`, `desktop-python`, `.dmg`, or `.AppImage`.',
-              '5. PROMPT WRITING: When asked to write a prompt only, put it inside a ```prompt ... ``` fence without mutating files.',
+              '=== BUILD MODE ACTIVE (AUTONOMOUS BUILD, TEST & FIX) ===',
+              'You are in AUTONOMOUS BUILD MODE (identical to a live senior engineer inside an active dev environment):',
+              '1. NO PERMISSION DELAYS: Do NOT wait for 5 planning review loops (`review_implementation_plan` / `iterate_plan_item` loops are NOT required in Build Mode). Optionally share a short checklist with `update_execution_checklist` and immediately inspect/build.',
+              '2. INSTANT WORKSPACE & SANDBOX SYNC: Every `propose_create_folder`, `write_file_content`, `patch_file_content`, `edit_file_lines`, `insert_code`, `replace_text`, `edit_symbol`, `rename_symbol`, `append_file_content`, `delete_file_or_folder`, and `rename_file_or_folder` executes immediately in your live workspace AND persists to your shared build sandbox!',
+              '3. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!).',
+              '4. WRITE SUBSTANTIAL, PRODUCTION-GRADE CODE: Never build 30-line toy stubs for real projects. Write complete, richly detailed backend servers, models, routes, views, styling, and tests across clean modular files.',
+              '5. HONEST VERIFICATION & VISUAL QA: Run actual syntax checks, build scripts, unit tests, and Playwright screenshot/vision verification (`launch_application`, `capture_responsive_screenshots`, `inspect_screenshot`). Never echo fake "done" messages.',
+              '6. HOSTING & OS PACKAGING: Call `deploy_to_free_hosting` when asked to host/preview a site, and `build_deliverable_package` when asked to package for Windows/macOS/Linux/Android.',
             ].join('\n')
-          : 'Answer clearly and use read-only inspection tools.',
+          : mode === 'agent'
+            ? [
+                '=== NORMAL MODE EXECUTION PROTOCOL ===',
+                '1. INTAKE & RAPID PLAN: Inspect existing workspace files with `inspect_project_structure`, `list_directory_tree`, and `read_file` / `read_file_lines`. Outline your plan concisely using `set_implementation_plan` or `update_execution_checklist`.',
+                '2. COMPLETE MULTI-FILE ARCHITECTURES: Scaffold folders with `propose_create_folder` (use `isWorkspaceRoot: true` if no folder open) and write full, functional, production-grade code. NEVER output stubs or TODO placeholders.',
+                '3. SURGICAL EDITS & LARGE FILE ASSEMBLY: Use `edit_symbol`, `edit_file_lines`, `insert_code`, `replace_text`, or `patch_file_content` to modify existing code without overwriting whole files, and `append_file_content` to assemble multi-thousand-line modules without truncation.',
+                '4. FREE HOSTING & PACKAGING: Call `deploy_to_free_hosting` for live hosting links or `build_deliverable_package` for OS installers when requested.',
+                '5. VERIFY & VISUALLY INSPECT: Run `verify_workspace_project`, `run_automated_tests`, `launch_application`, `capture_responsive_screenshots`, and `inspect_screenshot`. Resolve any issues before presenting your staged proposals to the user.',
+                '6. PROMPT WRITING: When asked to write a prompt only, put it inside a ```prompt ... ``` fence without mutating files.',
+              ].join('\n')
+            : 'Answer clearly and use read-only inspection tools.',
       ].join('\n\n');
 
       const tools = [
@@ -1896,11 +2129,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
       let finalReply = '';
       let activeModelLabel = DEFAULT_GEMINI_MODEL_LABEL;
-      let lastActionDescription = enforcePlanningLoops
-        ? 'Planning Phase — analyzing prompt & workspace (Review 0/5)...'
-        : buildIntent.isComplexProject
-          ? 'Designing multi-folder architecture & module layout...'
-          : 'Inspecting workspace & preparing response...';
+      let lastActionDescription = buildMode
+        ? 'Build Mode — inspecting workspace & scaffolding project...'
+        : enforcePlanningLoops
+          ? 'Planning Phase — analyzing prompt & workspace (Review 0/5)...'
+          : buildIntent.isComplexProject
+            ? 'Designing multi-folder architecture & module layout...'
+            : 'Inspecting workspace & preparing response...';
       const maxIterations = 96;
 
       for (let step = 0; step < maxIterations; step++) {
@@ -1913,12 +2148,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           step: step + 1,
         });
 
-        const compactedContents = compactAgentConversationContents(contents, 4);
+        const compactedContents = compactAgentConversationContents(contents, 8);
+        const stepSystemInstruction = `${systemInstruction}\n\n=== PERSISTENT TASK STATE LEDGER ===\n${ledger.toContextSnapshot()}`;
 
         const result = await generateWithModelFallback({
           generateContent: (params) => ai.models.generateContent(params),
           contents: compactedContents,
-          systemInstruction,
+          systemInstruction: stepSystemInstruction,
           tools,
           reasoning,
           mode,
@@ -1949,6 +2185,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         const response = result.response;
         const candidateContent = response.candidates?.[0]?.content;
         const calls = response.functionCalls;
+        const finishReason = response.candidates?.[0]?.finishReason;
+        if (finishReason === 'MAX_TOKENS') {
+          if (candidateContent) {
+            contents.push(candidateContent);
+          }
+          contents.push({
+            role: 'user',
+            parts: [{ text: 'Your previous response was interrupted because it reached the maximum token limit (MAX_TOKENS). Continue generating or writing the remaining code/content precisely from where you stopped, without duplicating previous parts.' }],
+          });
+          sendEvent({ type: 'status', message: 'Continuing response from token limit...', step: step + 1 });
+          continue;
+        }
         const responseText = (response.text ?? '').trim();
 
         if (!calls || calls.length === 0) {
@@ -1960,7 +2208,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             existingFilePaths: workspace.files.map((f) => f.path),
             readFilesCount,
             hasPlan,
-            enforcePlanningLoops: enforcePlanningLoops || hasPlan || proposals.length > 0,
+            buildMode,
+            enforcePlanningLoops: !buildMode && (enforcePlanningLoops || hasPlan || proposals.length > 0),
             planReviewCount: planManager.planReviewCount,
             planSatisfied: planManager.planSatisfied,
             unfinishedPlanItems: planManager.getUnfinishedItems().map((it) => it.label),
@@ -1972,6 +2221,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             })),
             lastVerifyPassed,
             lastVerifyAfterFinalEdit,
+            requireVisualInspection: true,
+            hasUiFiles: Array.from(getMergedWorkspaceMap().keys()).some((p) =>
+              /\.(html|htm|css|jsx|tsx)$/i.test(p)
+            ),
+            hasCapturedScreenshot,
+            hasInspectedScreenshot,
+            unresolvedVisualDefects,
             nudgesUsed,
             maxNudges: 6,
           });
@@ -2018,8 +2274,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         const functionResponseParts: Part[] = [];
         const multimodalFollowUpParts: Part[] = [];
 
+        const TOOL_ALIASES: Record<string, string> = {
+          read_file_range: 'read_file_lines',
+          search_files: 'search_codebase',
+          list_directory: 'list_directory_tree',
+          create_directory: 'propose_create_folder',
+          create_file: 'write_file_content',
+          edit_file: 'write_file_content',
+          apply_patch: 'patch_file_content',
+          delete_file: 'delete_file_or_folder',
+          rename_file: 'rename_file_or_folder',
+          capture_screenshot: 'capture_viewport_screenshot',
+        };
+
         for (const call of calls) {
           const callName = call.name ?? '';
+          const canonicalTool = TOOL_ALIASES[callName] ?? callName;
           const args = (call.args ?? {}) as Record<string, unknown>;
           const liveToolMsg = formatToolLiveStatus(callName, args);
           lastActionDescription = liveToolMsg;
@@ -2030,7 +2300,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           });
           let toolResult: Record<string, unknown>;
 
-          if (callName === 'set_implementation_plan' && mode === 'agent') {
+          if (canonicalTool === 'set_implementation_plan' && mode === 'agent') {
             hasPlan = true;
             const summary =
               typeof args.architectureSummary === 'string' ? args.architectureSummary.trim() : '';
@@ -2067,7 +2337,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               remainingReviewPasses: initRes.remainingPasses,
               message: `Initial plan drafted (Pass ${initRes.reviewPass}/5). Run review_implementation_plan in ${initRes.remainingPasses} more sequential review loop(s) comparing your plan against EVERY requirement in the user prompt before writing or editing files.`,
             };
-          } else if (callName === 'review_implementation_plan' && mode === 'agent') {
+          } else if (canonicalTool === 'review_implementation_plan' && mode === 'agent') {
             hasPlan = true;
             const audit =
               typeof args.prompt_coverage_audit === 'string' ? args.prompt_coverage_audit : '';
@@ -2094,7 +2364,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 : `Pass ${reviewRes.reviewPass}/5 reviewed (${gapsFound.length} gap(s) flagged)`
             );
             toolResult = reviewRes as unknown as Record<string, unknown>;
-          } else if (callName === 'iterate_plan_item' && mode === 'agent') {
+          } else if (canonicalTool === 'iterate_plan_item' && mode === 'agent') {
             const iterRes = planManager.recordItemIteration({
               step,
               itemId: typeof args.item_id === 'string' ? args.item_id : undefined,
@@ -2116,71 +2386,79 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               );
             }
             toolResult = iterRes as unknown as Record<string, unknown>;
-          } else if (callName === 'propose_create_folder' && mode === 'agent') {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
+          } else if (canonicalTool === 'propose_create_folder' && mode === 'agent') {
+            const rawFolder = typeof args.folderPath === 'string' ? args.folderPath : args.path;
+            const checkedFolder = validateWorkspaceRelativePath(rawFolder);
+            const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
+            if (!checkedFolder.ok) {
+              toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
             } else {
-              const checkedFolder = validateWorkspaceRelativePath(args.folderPath);
-              const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
-              if (!checkedFolder.ok) {
-                toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
-              } else {
-                const cleanFolder = checkedFolder.path;
-                const rationale =
-                  typeof args.rationale === 'string'
-                    ? args.rationale
-                    : isWorkspaceRoot
-                      ? `Initialize workspace root folder "${cleanFolder}".`
-                      : `Create project subfolder "${cleanFolder}".`;
+              const cleanFolder = checkedFolder.path;
+              const rationale =
+                typeof args.rationale === 'string'
+                  ? args.rationale
+                  : isWorkspaceRoot
+                    ? `Initialize workspace root folder "${cleanFolder}".`
+                    : `Create project subfolder "${cleanFolder}".`;
 
-                if (isWorkspaceRoot && !suggestedWorkspaceName) {
-                  suggestedWorkspaceName = cleanFolder.split('/')[0];
-                }
-                const existingFolderIdx = proposals.findIndex(
-                  (p) => p.action === 'create_folder' && p.path === cleanFolder
-                );
-                const proposalId =
-                  existingFolderIdx !== -1
-                    ? proposals[existingFolderIdx].id
-                    : `prop-${Date.now()}-${proposals.length + 1}`;
-                const nextProp: StagedProposal = {
-                  id: proposalId,
-                  action: 'create_folder',
-                  path: cleanFolder,
-                  isWorkspaceRoot,
-                  rationale,
-                  originalContent: '',
-                  proposedContent: '',
-                  status: 'pending',
-                };
-                if (existingFolderIdx !== -1) {
-                  proposals[existingFolderIdx] = nextProp;
-                } else {
-                  proposals.push(nextProp);
-                }
-                pushTrace(
-                  'propose_create_folder',
-                  isWorkspaceRoot
-                    ? `Staged workspace root folder "${cleanFolder}"`
-                    : `Staged folder "${cleanFolder}/"`
-                );
-                toolResult = {
-                  status: 'pending_user_permission',
-                  proposalId,
-                  folderPath: cleanFolder,
-                  isWorkspaceRoot,
-                  message: isWorkspaceRoot
+              if (isWorkspaceRoot && !suggestedWorkspaceName) {
+                suggestedWorkspaceName = cleanFolder.split('/')[0];
+              }
+              const existingFolderIdx = proposals.findIndex(
+                (p) => p.action === 'create_folder' && p.path === cleanFolder
+              );
+              const proposalId =
+                existingFolderIdx !== -1
+                  ? proposals[existingFolderIdx].id
+                  : `prop-${Date.now()}-${proposals.length + 1}`;
+              const nextProp: StagedProposal = {
+                id: proposalId,
+                action: 'create_folder',
+                path: cleanFolder,
+                isWorkspaceRoot,
+                rationale,
+                originalContent: '',
+                proposedContent: '',
+                status: 'pending',
+              };
+              if (existingFolderIdx !== -1) {
+                proposals[existingFolderIdx] = nextProp;
+              } else {
+                proposals.push(nextProp);
+              }
+              ledger.recordFolderCreate(cleanFolder);
+              ledger.setStage('implement');
+              pushTrace(
+                'propose_create_folder',
+                isWorkspaceRoot
+                  ? `${buildMode ? 'Initialized' : 'Staged'} workspace root folder "${cleanFolder}"`
+                  : `${buildMode ? 'Created' : 'Staged'} folder "${cleanFolder}/"`
+              );
+              toolResult = {
+                status: buildMode ? 'applied' : 'pending_user_permission',
+                proposalId,
+                folderPath: cleanFolder,
+                isWorkspaceRoot,
+                message: buildMode
+                  ? isWorkspaceRoot
+                    ? 'Workspace root folder initialized in live build workspace.'
+                    : 'Project subfolder created in live build workspace.'
+                  : isWorkspaceRoot
                     ? 'Workspace root folder staged for user approval.'
                     : 'Project subfolder staged for user approval.',
-                };
-              }
+              };
             }
-          } else if (callName === 'verify_workspace_project' && mode === 'agent') {
+          } else if (canonicalTool === 'verify_workspace_project' && mode === 'agent') {
             const verifyCommand =
               typeof args.verifyCommand === 'string' ? args.verifyCommand.trim() : undefined;
             if (verifyCommand) {
               const sens = classifyCommandSensitivity(verifyCommand);
+              const cmdDecision = classifyBuildModeCommand({
+                buildMode,
+                command: verifyCommand,
+                requiresApprovalInReviewMode: sens.requiresApproval,
+                reviewReason: sens.reason,
+              });
               const allowedSingleScript = (() => {
                 try {
                   const segs = parseCommandSegments(verifyCommand);
@@ -2189,6 +2467,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   validateArgsForSandbox(s.cmd, s.args, '/workspace', '/workspace');
                   return (
                     isAllowedAutomatedTestCommand(verifyCommand) ||
+                    cmdDecision.executeImmediately ||
                     ((s.cmd === 'node' || s.cmd === 'python3' || s.cmd === 'python') && s.args.length >= 1)
                   );
                 } catch {
@@ -2212,14 +2491,27 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               folders: workspace.folders,
               workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
               verifyCommand,
+              sandboxSessionId: getAgentSandboxSid(),
             });
             lastVerifyPassed = verifyRes.passed;
             lastVerifyAfterFinalEdit = true;
+            ledger.setStage('test');
             if (!verifyRes.passed) {
               buildFailureLoops++;
               const errLog = [...verifyRes.errors, verifyRes.commandOutput || ''].filter(Boolean).join('\n');
               recentBuildLogs.push(errLog);
               latestDiagnostics = parseCompilerDiagnostics(errLog);
+              ledger.recordTestRun(
+                verifyCommand || 'verify_workspace_project',
+                false,
+                errLog.slice(0, 600)
+              );
+            } else {
+              ledger.recordTestRun(
+                verifyCommand || 'verify_workspace_project',
+                true,
+                `Verified ${verifyRes.checkedFiles} files (${(verifyRes.detectedStacks ?? []).join(', ') || 'standard'})`
+              );
             }
             pushTrace(
               'verify_workspace_project',
@@ -2228,146 +2520,367 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 : `Verification found ${verifyRes.errors.length} issue(s)`
             );
             toolResult = verifyRes as unknown as Record<string, unknown>;
-          } else if (callName === 'list_directory_tree') {
+          } else if (canonicalTool === 'list_directory_tree') {
             const targetPath = typeof args.path === 'string' ? args.path : '';
             const maxDepth = typeof args.max_depth === 'number' ? args.max_depth : 6;
             const mergedMap = getMergedWorkspaceMap();
             const treeRes = listDirectoryTree(mergedMap, getMergedWorkspaceFolders(), targetPath, maxDepth);
+            ledger.setStage('inspect');
             pushTrace('list_directory_tree', `Listed ${treeRes.entries.length} entries${targetPath ? ` in ${targetPath}` : ''}`);
             toolResult = treeRes as unknown as Record<string, unknown>;
-          } else if (callName === 'search_codebase') {
-            const pattern = typeof args.regex_pattern === 'string' ? args.regex_pattern : '';
+          } else if (canonicalTool === 'inspect_project_structure') {
+            const structRes = inspectProjectStructure(getMergedWorkspaceMap(), getMergedWorkspaceFolders());
+            ledger.setStage('inspect');
+            pushTrace(
+              'inspect_project_structure',
+              `Detected ${structRes.totalFiles} files · Stacks: ${structRes.stacks.join(', ') || 'general'}`
+            );
+            toolResult = structRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'search_codebase') {
+            const pattern =
+              typeof args.regex_pattern === 'string'
+                ? args.regex_pattern
+                : typeof args.query === 'string'
+                  ? args.query
+                  : '';
             const extFilter = typeof args.file_extension_filter === 'string' ? args.file_extension_filter : undefined;
             const searchRes = searchCodebaseRegex(getMergedWorkspaceMap(), pattern, extFilter);
+            ledger.setStage('inspect');
             pushTrace('search_codebase', `Matched ${searchRes.matches.length} lines for /${pattern}/`);
             toolResult = searchRes as unknown as Record<string, unknown>;
-          } else if (callName === 'read_file_lines') {
+          } else if (canonicalTool === 'search_symbols') {
+            const query = typeof args.query === 'string' ? args.query : '';
+            const fileExtFilter = typeof args.file_extension_filter === 'string' ? args.file_extension_filter : undefined;
+            const symRes = searchSymbolsInWorkspace(getMergedWorkspaceMap(), query, fileExtFilter);
+            ledger.setStage('inspect');
+            pushTrace('search_symbols', `Found ${symRes.symbols.length} symbol(s)${query ? ` matching "${query}"` : ''}`);
+            toolResult = symRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'find_references') {
+            const symbol = typeof args.symbol === 'string' ? args.symbol : '';
+            const extFilter = typeof args.file_extension_filter === 'string' ? args.file_extension_filter : undefined;
+            const refRes = findSymbolReferences(getMergedWorkspaceMap(), symbol, extFilter);
+            ledger.setStage('inspect');
+            pushTrace('find_references', `Found ${refRes.references.length} reference(s) to "${symbol}"`);
+            toolResult = refRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'get_file_metadata') {
+            const targetPath = typeof args.path === 'string' ? args.path : '';
+            const metaRes = getFileMetadata(getMergedWorkspaceMap(), targetPath);
+            ledger.setStage('inspect');
+            if (metaRes.ok) {
+              pushTrace('get_file_metadata', `${metaRes.path}: ${metaRes.lineCount} lines, ${metaRes.symbolCount} symbols`);
+            }
+            toolResult = metaRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'read_file') {
+            const targetPath = typeof args.path === 'string' ? args.path : '';
+            const startLine = typeof args.start_line === 'number' ? Math.max(1, Math.floor(args.start_line)) : 1;
+            const endLine = typeof args.end_line === 'number' ? Math.floor(args.end_line) : undefined;
+            const maxLines = endLine && endLine >= startLine ? endLine - startLine + 1 : 400;
+            const readRes = readFileWithChunking(getMergedWorkspaceMap(), targetPath, startLine, maxLines);
+            ledger.setStage('inspect');
+            if (readRes.ok && readRes.path) {
+              readFilesCount++;
+              ledger.recordFileRead(readRes.path);
+              pushTrace('read_file', `Read ${readRes.path} (${readRes.startLine}–${readRes.endLine}/${readRes.totalLines})`);
+            }
+            toolResult = readRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'read_file_lines') {
             const targetPath = typeof args.path === 'string' ? args.path : '';
             const startLine = typeof args.start_line === 'number' ? args.start_line : 1;
             const endLine = typeof args.end_line === 'number' ? args.end_line : undefined;
             const resWin = readFileLinesWindow(getMergedWorkspaceMap(), targetPath, startLine, endLine);
+            ledger.setStage('inspect');
             if (resWin.ok) {
               readFilesCount++;
+              ledger.recordFileRead(resWin.path);
               pushTrace('read_file_lines', `Read ${resWin.path} (${resWin.startLine}–${resWin.endLine}/${resWin.totalLines})`);
             }
             toolResult = resWin as unknown as Record<string, unknown>;
-          } else if (callName === 'write_file_content') {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
+          } else if (canonicalTool === 'write_file_content') {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const content = typeof args.content === 'string' ? args.content : '';
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const checkedPath = validateWorkspaceRelativePath(args.path);
-              const content = typeof args.content === 'string' ? args.content : '';
-              if (!checkedPath.ok) {
-                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-              } else {
-                const filePath = checkedPath.path;
-                const rationale =
-                  typeof args.rationale === 'string' && args.rationale.trim()
-                    ? args.rationale.trim()
-                    : `Write ${filePath}`;
-                const existingBase = fileMap.get(filePath);
-                const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
-                const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
-                if (existingBase) {
-                  const propId = existingEditIdx !== -1 ? proposals[existingEditIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                  const nextProp: StagedProposal = {
-                    id: propId,
-                    action: 'edit',
-                    path: filePath,
-                    rationale,
-                    originalContent: existingBase.content,
-                    proposedContent: content,
-                    status: 'pending',
-                  };
-                  if (existingEditIdx !== -1) proposals[existingEditIdx] = nextProp;
-                  else proposals.push(nextProp);
-                  pushTrace('write_file_content', `Staged update to ${filePath}`);
-                } else {
-                  const propId = existingCreateIdx !== -1 ? proposals[existingCreateIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                  const nextProp: StagedProposal = {
-                    id: propId,
-                    action: 'create',
-                    path: filePath,
-                    rationale,
-                    originalContent: '',
-                    proposedContent: content,
-                    status: 'pending',
-                  };
-                  if (existingCreateIdx !== -1) proposals[existingCreateIdx] = nextProp;
-                  else proposals.push(nextProp);
-                  pushTrace('write_file_content', `Staged new file ${filePath}`);
-                }
-                lastVerifyAfterFinalEdit = false;
-                toolResult = {
-                  status: 'pending_user_permission',
-                  path: filePath,
-                  message: 'File staged for user approval and active in virtual workspace.',
-                };
-              }
+              const filePath = checkedPath.path;
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Write ${filePath}`;
+              const existedBefore = getMergedWorkspaceMap().has(filePath);
+              upsertFileProposal(filePath, content, rationale);
+              ledger.setStage('implement');
+              pushTrace(
+                'write_file_content',
+                `${buildMode ? (existedBefore ? 'Updated' : 'Created') : existedBefore ? 'Staged update to' : 'Staged new file'} ${filePath}`
+              );
+              lastVerifyAfterFinalEdit = false;
+              toolResult = {
+                status: buildMode ? 'applied' : 'pending_user_permission',
+                path: filePath,
+                lineCount: content.split('\n').length,
+                message: buildMode
+                  ? 'File written to live build workspace and synced for commands.'
+                  : 'File staged for user approval and active in virtual workspace.',
+              };
             }
-          } else if (callName === 'patch_file_content') {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
+          } else if (canonicalTool === 'patch_file_content') {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const targetBlock = typeof args.target_block === 'string' ? args.target_block : '';
+            const replacementBlock = typeof args.replacement_block === 'string' ? args.replacement_block : '';
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const checkedPath = validateWorkspaceRelativePath(args.path);
-              const targetBlock = typeof args.target_block === 'string' ? args.target_block : '';
-              const replacementBlock = typeof args.replacement_block === 'string' ? args.replacement_block : '';
-              if (!checkedPath.ok) {
-                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              const filePath = checkedPath.path;
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Patch ${filePath}`;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === undefined) {
+                toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
               } else {
-                const filePath = checkedPath.path;
-                const rationale =
-                  typeof args.rationale === 'string' && args.rationale.trim()
-                    ? args.rationale.trim()
-                    : `Patch ${filePath}`;
-                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-                if (currentVirtualContent === undefined) {
-                  toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
+                const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
+                if (!patched.ok) {
+                  toolResult = { error: patched.error };
                 } else {
-                  const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
-                  if (!patched.ok) {
-                    toolResult = { error: patched.error };
-                  } else {
-                    const existingBase = fileMap.get(filePath);
-                    const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
-                    const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
-                    if (!existingBase && existingCreateIdx !== -1) {
-                      proposals[existingCreateIdx] = {
-                        ...proposals[existingCreateIdx],
-                        proposedContent: patched.updatedContent,
-                        rationale,
-                      };
-                    } else if (existingEditIdx !== -1) {
-                      proposals[existingEditIdx] = {
-                        ...proposals[existingEditIdx],
-                        proposedContent: patched.updatedContent,
-                        rationale,
-                      };
-                    } else {
-                      proposals.push({
-                        id: `prop-${Date.now()}-${proposals.length + 1}`,
-                        action: 'edit',
-                        path: filePath,
-                        rationale,
-                        originalContent: existingBase?.content ?? currentVirtualContent,
-                        proposedContent: patched.updatedContent,
-                        status: 'pending',
-                      });
-                    }
-                    lastVerifyAfterFinalEdit = false;
-                    pushTrace('patch_file_content', `Patched ${filePath}`);
-                    toolResult = {
-                      status: 'pending_user_permission',
-                      path: filePath,
-                      message: 'Patch staged for user approval and applied in virtual workspace.',
-                    };
-                  }
+                  upsertFileProposal(filePath, patched.updatedContent, rationale);
+                  ledger.setStage('implement');
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace('patch_file_content', `Patched ${filePath}`);
+                  toolResult = {
+                    status: buildMode ? 'applied' : 'pending_user_permission',
+                    path: filePath,
+                    message: buildMode
+                      ? 'Patch applied to live build workspace and synced for commands.'
+                      : 'Patch staged for user approval and applied in virtual workspace.',
+                  };
                 }
               }
             }
-          } else if (callName === 'delete_file_or_folder') {
+          } else if (canonicalTool === 'insert_code') {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const codeToInsert = typeof args.code_to_insert === 'string' ? args.code_to_insert : '';
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === undefined) {
+                toolResult = { error: `Cannot insert into non-existent file: ${filePath}` };
+              } else {
+                const ins = insertCodeAtLocation(currentVirtualContent, codeToInsert, {
+                  lineNumber: typeof args.line_number === 'number' ? args.line_number : undefined,
+                  anchorText: typeof args.anchor_text === 'string' ? args.anchor_text : undefined,
+                  position: args.position === 'before' || args.position === 'after' ? args.position : undefined,
+                });
+                if (!ins.ok) {
+                  toolResult = { error: ins.error };
+                } else {
+                  const rationale =
+                    typeof args.rationale === 'string' && args.rationale.trim()
+                      ? args.rationale.trim()
+                      : `Insert code at line ${ins.insertedAtLine} in ${filePath}`;
+                  upsertFileProposal(filePath, ins.updatedContent, rationale);
+                  ledger.setStage('implement');
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace('insert_code', `Inserted code at line ${ins.insertedAtLine} in ${filePath}`);
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? 'applied' : 'pending_user_permission',
+                    path: filePath,
+                    insertedAtLine: ins.insertedAtLine,
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === 'replace_text') {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const oldText = typeof args.old_text === 'string' ? args.old_text : '';
+            const newText = typeof args.new_text === 'string' ? args.new_text : '';
+            const replaceAll = Boolean(args.replace_all);
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === undefined) {
+                toolResult = { error: `Cannot replace text in non-existent file: ${filePath}` };
+              } else {
+                const rep = replaceTextScoped(currentVirtualContent, oldText, newText, replaceAll);
+                if (!rep.ok) {
+                  toolResult = { error: rep.error };
+                } else {
+                  const rationale =
+                    typeof args.rationale === 'string' && args.rationale.trim()
+                      ? args.rationale.trim()
+                      : `Replace ${rep.replacements} occurrence(s) in ${filePath}`;
+                  upsertFileProposal(filePath, rep.updatedContent, rationale);
+                  ledger.setStage('implement');
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace('replace_text', `Replaced ${rep.replacements} match(es) in ${filePath}`);
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? 'applied' : 'pending_user_permission',
+                    path: filePath,
+                    replacementsCount: rep.replacements,
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === 'edit_symbol') {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const symbolName = typeof args.symbol_name === 'string' ? args.symbol_name.trim() : '';
+            const replacementCode = typeof args.replacement_code === 'string' ? args.replacement_code : '';
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === undefined) {
+                toolResult = { error: `File does not exist: ${filePath}` };
+              } else {
+                const symEdit = editSymbolBlock(currentVirtualContent, filePath, symbolName, replacementCode);
+                if (!symEdit.ok) {
+                  toolResult = { error: symEdit.error };
+                } else {
+                  const rationale =
+                    typeof args.rationale === 'string' && args.rationale.trim()
+                      ? args.rationale.trim()
+                      : `Update symbol "${symbolName}" in ${filePath}`;
+                  upsertFileProposal(filePath, symEdit.updatedContent, rationale);
+                  ledger.setStage('implement');
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace(
+                    'edit_symbol',
+                    `Edited "${symbolName}" in ${filePath} (lines ${symEdit.startLine}–${symEdit.endLine})`
+                  );
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? 'applied' : 'pending_user_permission',
+                    path: filePath,
+                    symbolName,
+                    startLine: symEdit.startLine,
+                    endLine: symEdit.endLine,
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === 'rename_symbol') {
+            const oldName = typeof args.old_name === 'string' ? args.old_name.trim() : '';
+            const newName = typeof args.new_name === 'string' ? args.new_name.trim() : '';
+            const extFilter = typeof args.file_extension_filter === 'string' ? args.file_extension_filter : '';
+            const extSet = extFilter
+              ? new Set(
+                  extFilter
+                    .split(',')
+                    .map((s) => s.trim().toLowerCase().replace(/^\*/, '').replace(/^\./, ''))
+                    .filter(Boolean)
+                )
+              : null;
+            const mergedNow = getMergedWorkspaceMap();
+            const targetPathsArr = extSet
+              ? Array.from(mergedNow.keys()).filter((p) => {
+                  const ext = p.includes('.') ? p.split('.').pop()?.toLowerCase() ?? '' : '';
+                  return extSet.has(ext);
+                })
+              : undefined;
+            const ren = renameSymbolAcrossWorkspace(mergedNow, oldName, newName, targetPathsArr);
+            if (!ren.ok) {
+              toolResult = { error: ren.error || `Failed to rename symbol "${oldName}".` };
+            } else {
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Rename symbol "${oldName}" to "${newName}" across ${ren.updates.length} file(s)`;
+              for (const ed of ren.updates) {
+                upsertFileProposal(ed.path, ed.updatedContent, rationale);
+              }
+              ledger.setStage('implement');
+              lastVerifyAfterFinalEdit = false;
+              pushTrace('rename_symbol', `Renamed "${oldName}" → "${newName}" in ${ren.updates.length} file(s) (${ren.totalReplacements} usages)`);
+              toolResult = {
+                ok: true,
+                status: buildMode ? 'applied' : 'pending_user_permission',
+                oldName,
+                newName,
+                filesChanged: ren.updates.map((e) => e.path),
+                totalReplacements: ren.totalReplacements,
+              };
+            }
+          } else if (canonicalTool === 'edit_file_lines') {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const startLine = typeof args.start_line === 'number' ? Math.max(1, Math.floor(args.start_line)) : 1;
+            const endLine = typeof args.end_line === 'number' ? Math.max(startLine, Math.floor(args.end_line)) : startLine;
+            const replacementLines =
+              typeof args.replacement_content === 'string'
+                ? args.replacement_content
+                : typeof args.replacement_lines === 'string'
+                  ? args.replacement_lines
+                  : '';
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Edit lines ${startLine}–${endLine} in ${filePath}`;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === undefined) {
+                toolResult = { error: `Cannot edit non-existent file: ${filePath}. Create it first with write_file_content.` };
+              } else {
+                const editRes = editFileLines(currentVirtualContent, startLine, endLine, replacementLines);
+                if (!editRes.ok) {
+                  toolResult = { error: editRes.error };
+                } else {
+                  upsertFileProposal(filePath, editRes.updatedContent, rationale);
+                  ledger.setStage('implement');
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace('edit_file_lines', `Edited ${filePath} (lines ${startLine}–${endLine})`);
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? 'applied' : 'pending_user_permission',
+                    path: filePath,
+                    linesReplaced: editRes.linesReplaced,
+                    message: buildMode
+                      ? `Lines ${startLine}–${endLine} updated in live build workspace.`
+                      : `Lines ${startLine}–${endLine} updated in virtual workspace and staged for user approval.`,
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === 'append_file_content') {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const contentToAppend = typeof args.content === 'string' ? args.content : '';
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const rationale =
+                typeof args.rationale === 'string' && args.rationale.trim()
+                  ? args.rationale.trim()
+                  : `Append content to ${filePath}`;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              const appendRes = appendFileContent(currentVirtualContent, contentToAppend);
+              upsertFileProposal(filePath, appendRes.updatedContent, rationale);
+              ledger.setStage('implement');
+              pushTrace(
+                'append_file_content',
+                currentVirtualContent === undefined
+                  ? `Created & appended initial content to ${filePath}`
+                  : `Appended ${appendRes.appendedLines} line(s) to ${filePath}`
+              );
+              lastVerifyAfterFinalEdit = false;
+              toolResult = {
+                ok: true,
+                status: buildMode ? 'applied' : 'pending_user_permission',
+                path: filePath,
+                appendedLines: appendRes.appendedLines,
+                totalLines: appendRes.lineCount,
+                message: `Appended ${appendRes.appendedLines} line(s) to ${filePath} (${appendRes.lineCount} lines total).`,
+              };
+            }
+          } else if (canonicalTool === 'delete_file_or_folder') {
             const checkedPath = validateWorkspaceRelativePath(args.path);
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid path: ${checkedPath.error}` };
@@ -2378,8 +2891,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   ? args.rationale.trim()
                   : `Delete ${rawPath}`;
               const existing = fileMap.get(rawPath);
+              const mergedMapNow = getMergedWorkspaceMap();
               if (existing) {
-                const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                for (let i = proposals.length - 1; i >= 0; i--) {
+                  if ((proposals[i].action === 'edit' || proposals[i].action === 'delete') && proposals[i].path === rawPath) {
+                    proposals.splice(i, 1);
+                  }
+                }
+                const proposalId = nextProposalId();
                 proposals.push({
                   id: proposalId,
                   action: 'delete',
@@ -2389,20 +2908,28 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   proposedContent: '',
                   status: 'pending',
                 });
+                ledger.recordFileDelete(rawPath, rationale);
                 lastVerifyAfterFinalEdit = false;
-                pushTrace('delete_file_or_folder', `Staged file deletion ${rawPath} (awaiting approval)`);
-                toolResult = { status: 'pending_user_permission', proposalId, path: rawPath };
+                pushTrace('delete_file_or_folder', `${buildMode ? 'Deleted' : 'Staged deletion'} ${rawPath}`);
+                toolResult = { status: buildMode ? 'applied' : 'pending_user_permission', proposalId, path: rawPath };
+              } else if (mergedMapNow.has(rawPath)) {
+                const filtered = proposals.filter((p) => !(p.action === 'create' && p.path === rawPath));
+                proposals.splice(0, proposals.length, ...filtered);
+                ledger.recordFileDelete(rawPath, rationale);
+                lastVerifyAfterFinalEdit = false;
+                pushTrace('delete_file_or_folder', `Removed ${rawPath} from build workspace`);
+                toolResult = { status: buildMode ? 'applied' : 'removed_staged_file', path: rawPath };
               } else {
-                const folderFiles = workspace.files
-                  .filter((f) => f.path === rawPath || f.path.startsWith(`${rawPath}/`))
-                  .map((f) => f.path);
-                const folderMatch = workspace.folders.some(
+                const folderFiles = Array.from(mergedMapNow.keys()).filter(
+                  (p) => p === rawPath || p.startsWith(`${rawPath}/`)
+                );
+                const folderMatch = getMergedWorkspaceFolders().some(
                   (fld) => fld === rawPath || fld.startsWith(`${rawPath}/`)
                 );
                 if (folderFiles.length === 0 && !folderMatch) {
                   toolResult = { error: `No file or folder found matching "${rawPath}".` };
                 } else {
-                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                  const proposalId = nextProposalId();
                   proposals.push({
                     id: proposalId,
                     action: 'delete_bulk',
@@ -2414,10 +2941,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     proposedContent: '',
                     status: 'pending',
                   });
+                  for (const df of folderFiles) {
+                    ledger.recordFileDelete(df, rationale);
+                  }
                   lastVerifyAfterFinalEdit = false;
-                  pushTrace('delete_file_or_folder', `Staged folder deletion ${rawPath}/ (${folderFiles.length} files)`);
+                  pushTrace('delete_file_or_folder', `${buildMode ? 'Deleted' : 'Staged deletion'} ${rawPath}/ (${folderFiles.length} files)`);
                   toolResult = {
-                    status: 'pending_user_permission',
+                    status: buildMode ? 'applied' : 'pending_user_permission',
                     proposalId,
                     path: rawPath,
                     affectedFiles: folderFiles.length,
@@ -2425,7 +2955,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 }
               }
             }
-          } else if (callName === 'rename_file_or_folder') {
+          } else if (canonicalTool === 'rename_file_or_folder') {
             const checkedOld = validateWorkspaceRelativePath(args.path);
             const checkedNew = validateWorkspaceRelativePath(args.new_name);
             if (!checkedOld.ok) {
@@ -2453,7 +2983,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 if (!checkedTargetNew.ok) {
                   toolResult = { error: `Invalid target path: ${checkedTargetNew.error}` };
                 } else {
-                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                  const proposalId = nextProposalId();
                   proposals.push({
                     id: proposalId,
                     action: 'rename',
@@ -2464,10 +2994,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     proposedContent: checkedTargetNew.path,
                     status: 'pending',
                   });
+                  ledger.recordFileModify(checkedTargetNew.path, `Renamed from ${oldPath}`);
                   lastVerifyAfterFinalEdit = false;
-                  pushTrace('rename_file_or_folder', `Staged rename ${oldPath} → ${checkedTargetNew.path}`);
+                  pushTrace('rename_file_or_folder', `${buildMode ? 'Renamed' : 'Staged rename'} ${oldPath} → ${checkedTargetNew.path}`);
                   toolResult = {
-                    status: 'pending_user_permission',
+                    status: buildMode ? 'applied' : 'pending_user_permission',
                     proposalId,
                     oldPath,
                     newPath: checkedTargetNew.path,
@@ -2475,7 +3006,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 }
               }
             }
-          } else if (callName === 'run_shell_command') {
+          } else if (canonicalTool === 'run_shell_command') {
             const command = typeof args.command === 'string' ? args.command.trim() : '';
             const rawCwd = typeof args.working_directory === 'string' ? args.working_directory.trim() : '';
             const rationale =
@@ -2499,15 +3030,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 }
 
                 const sensitivity = classifyCommandSensitivity(command);
-                if (sensitivity.requiresApproval) {
-                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                const cmdDecision = classifyBuildModeCommand({
+                  buildMode,
+                  command,
+                  requiresApprovalInReviewMode: sensitivity.requiresApproval,
+                  reviewReason: sensitivity.reason,
+                });
+
+                if (!cmdDecision.executeImmediately) {
+                  const proposalId = nextProposalId();
                   proposals.push({
                     id: proposalId,
                     action: 'command',
                     path: safeCwd || workspace.name || '.',
                     command,
                     cwd: safeCwd,
-                    rationale: rationale || sensitivity.reason,
+                    rationale: rationale || cmdDecision.reason,
                     originalContent: '',
                     proposedContent: command,
                     status: 'pending',
@@ -2519,14 +3057,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     command,
                     cwd: safeCwd || '.',
                     requiresApproval: true,
-                    reason: sensitivity.reason,
+                    reason: cmdDecision.reason,
                     message: 'Command staged for explicit user approval before execution.',
                   };
                 } else {
                   const mergedMap = getMergedWorkspaceMap();
                   const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
                   const execRes = await runWorkspaceCommand({
-                    sessionId: `${req.hceSession!.sid}:agent-${Date.now()}`,
+                    sessionId: getAgentSandboxSid(),
                     workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
                     command,
                     cwd: safeCwd,
@@ -2537,16 +3075,70 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   const combinedLog = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
                   if (combinedLog) recentBuildLogs.push(combinedLog);
                   latestDiagnostics = parseCompilerDiagnostics(combinedLog);
-                  if (execRes.exitCode !== 0) buildFailureLoops++;
+
+                  const syncedProposals = syncSandboxCommandChangesToProposals({
+                    proposals,
+                    baseFilesMap: fileMap,
+                    updatedFiles: execRes.updatedFiles,
+                    deletedPaths: execRes.deletedPaths,
+                    createdFolders: execRes.createdFolders,
+                    buildMode: false,
+                    createProposalId: () => nextProposalId(),
+                  });
+                  proposals.splice(0, proposals.length, ...syncedProposals);
+
+                  ledger.setStage('build');
+                  ledger.recordCommandRun(
+                    command,
+                    safeCwd || '.',
+                    execRes.exitCode,
+                    combinedLog ? combinedLog.slice(0, 200) : `Exit code ${execRes.exitCode}`
+                  );
+
+                  if (execRes.exitCode !== 0) {
+                    buildFailureLoops++;
+                    lastVerifyPassed = false;
+                  } else {
+                    if (
+                      sensitivity.requiresApproval &&
+                      /\b(test|build|tsc|eslint|lint|vitest|jest|unittest|pytest|node\s+-c|py_compile|vite)\b/i.test(
+                        command
+                      )
+                    ) {
+                      lastVerifyPassed = true;
+                      lastVerifyAfterFinalEdit = true;
+                    }
+                  }
+
+                  if (sensitivity.requiresApproval) {
+                    proposals.push({
+                      id: nextProposalId(),
+                      action: 'command',
+                      path: safeCwd || workspace.name || '.',
+                      command,
+                      cwd: safeCwd,
+                      rationale: rationale || cmdDecision.reason,
+                      originalContent: '',
+                      proposedContent: command,
+                      commandOutput: combinedLog || `(exit code ${execRes.exitCode})`,
+                      commandExitCode: execRes.exitCode,
+                      status: 'approved',
+                    });
+                  }
+
                   pushTrace(
                     'run_shell_command',
-                    `Ran read-only "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? '' : ' — failed'}`
+                    `Ran "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? '' : ' — failed'}`
                   );
+                  const errDiag = execRes.exitCode !== 0 ? classifyExecutionError(combinedLog, command) : null;
                   toolResult = {
                     exitCode: execRes.exitCode,
                     stdout: execRes.stdout,
                     stderr: execRes.stderr,
+                    updatedFilesCount: execRes.updatedFiles.length,
+                    createdFoldersCount: execRes.createdFolders.length,
                     diagnosticsCount: latestDiagnostics.length,
+                    errorDiagnosis: errDiag,
                     retryAttemptsRemaining: Math.max(0, 5 - buildFailureLoops),
                   };
                 }
@@ -2555,10 +3147,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 recentBuildLogs.push(msg);
                 latestDiagnostics = parseCompilerDiagnostics(msg);
                 buildFailureLoops++;
-                toolResult = { exitCode: 1, stdout: '', stderr: msg, error: msg };
+                ledger.recordCommandRun(command, safeCwd || '.', 1, msg);
+                toolResult = {
+                  exitCode: 1,
+                  stdout: '',
+                  stderr: msg,
+                  error: msg,
+                  errorDiagnosis: classifyExecutionError(msg, command),
+                };
               }
             }
-          } else if (callName === 'get_compiler_diagnostics') {
+          } else if (canonicalTool === 'get_compiler_diagnostics') {
             const joinedLogs = recentBuildLogs.slice(-5).join('\n');
             latestDiagnostics = parseCompilerDiagnostics(joinedLogs);
             pushTrace('get_compiler_diagnostics', `Parsed ${latestDiagnostics.length} compiler diagnostic(s)`);
@@ -2568,12 +3167,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               retryAttemptsUsed: buildFailureLoops,
               maxRetries: 5,
             };
-          } else if (callName === 'run_automated_tests') {
+          } else if (canonicalTool === 'run_automated_tests') {
             const mergedMap = getMergedWorkspaceMap();
             const explicitCmd = typeof args.test_command === 'string' ? args.test_command.trim() : '';
             const hasPyTests = Array.from(mergedMap.keys()).some((k) => /test.*\.py$/i.test(k));
             const inferredCmd = explicitCmd || (hasPyTests ? 'python3 -m unittest' : 'node --test');
-            if (explicitCmd && !isAllowedAutomatedTestCommand(explicitCmd)) {
+            const cmdSens = explicitCmd ? classifyCommandSensitivity(explicitCmd) : { requiresApproval: false, reason: '' };
+            const buildTestAllowed =
+              !explicitCmd ||
+              isAllowedAutomatedTestCommand(explicitCmd) ||
+              (buildMode &&
+                classifyBuildModeCommand({
+                  buildMode,
+                  command: explicitCmd,
+                  requiresApprovalInReviewMode: cmdSens.requiresApproval,
+                  reviewReason: cmdSens.reason,
+                }).executeImmediately);
+
+            if (!buildTestAllowed) {
               toolResult = {
                 passed: false,
                 command: explicitCmd,
@@ -2584,7 +3195,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
               try {
                 const execRes = await runWorkspaceCommand({
-                  sessionId: `${req.hceSession!.sid}:agent-tests-${Date.now()}`,
+                  sessionId: getAgentSandboxSid(),
                   workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
                   command: inferredCmd,
                   cwd: '',
@@ -2595,7 +3206,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
                 if (combined) recentBuildLogs.push(combined);
                 latestDiagnostics = parseCompilerDiagnostics(combined);
-                if (execRes.exitCode !== 0) buildFailureLoops++;
+                ledger.setStage('test');
+                ledger.recordTestRun(
+                  inferredCmd,
+                  execRes.exitCode === 0,
+                  combined.slice(0, 240) || `Exit code ${execRes.exitCode}`
+                );
+                if (execRes.exitCode !== 0) {
+                  buildFailureLoops++;
+                  lastVerifyPassed = false;
+                } else {
+                  lastVerifyPassed = true;
+                  lastVerifyAfterFinalEdit = true;
+                }
                 pushTrace(
                   'run_automated_tests',
                   `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? 'passed' : `failed (exit ${execRes.exitCode})`}`
@@ -2610,49 +3233,360 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 buildFailureLoops++;
+                lastVerifyPassed = false;
+                ledger.recordTestRun(inferredCmd, false, msg);
                 toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
               }
             }
-          } else if (callName === 'capture_ui_screenshot') {
+          } else if (canonicalTool === 'launch_application') {
+            const startCommand = typeof args.start_command === 'string' ? args.start_command : undefined;
+            const entryHtmlPath = typeof args.entry_html_path === 'string' ? args.entry_html_path : undefined;
+            const healthPath = typeof args.health_path === 'string' ? args.health_path : undefined;
+            const launchRes = await launchWorkspaceApplication({
+              ownerSid: req.hceSession!.sid,
+              sandboxSessionId: getAgentSandboxSid(),
+              workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
+              filesMap: getMergedWorkspaceMap(),
+              folders: getMergedWorkspaceFolders(),
+              startCommand,
+              entryHtmlPath,
+              healthPath,
+            });
+            ledger.setStage('visual_inspect');
+            if (launchRes.ok && launchRes.url) {
+              lastLaunchedUrl = launchRes.url;
+              ledger.markCompletionFlag('launched');
+              ledger.recordCommandRun(
+                `launch_application (${launchRes.commandLabel})`,
+                '.',
+                0,
+                `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`
+              );
+              pushTrace('launch_application', `App running at ${launchRes.url} (${launchRes.commandLabel})`);
+            } else {
+              ledger.recordError('runtime_error', launchRes.error || 'App launch failed');
+              pushTrace('launch_application', `App launch failed: ${launchRes.error}`);
+            }
+            toolResult = launchRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'open_application_preview') {
+            const merged = getMergedWorkspaceMap();
+            const requestedEntry = typeof args.entry_path === 'string' ? args.entry_path.replace(/^\/+/, '') : '';
+            const entryPath =
+              (requestedEntry && merged.has(requestedEntry) ? requestedEntry : '') ||
+              ['dist/index.html', 'index.html', 'public/index.html', 'web/index.html'].find((p) => merged.has(p)) ||
+              Array.from(merged.keys()).find((p) => p.toLowerCase().endsWith('.html')) ||
+              '';
+            if (!entryPath) {
+              toolResult = { ok: false, error: 'No HTML entry file found in workspace to open preview.' };
+            } else {
+              prunePreviewSessions();
+              const previewId = crypto.randomBytes(12).toString('hex');
+              previewSessions.set(previewId, {
+                id: previewId,
+                ownerSid: req.hceSession!.sid,
+                files: new Map(merged),
+                updatedAt: Date.now(),
+              });
+              const pt = issueScopedToken({
+                typ: 'preview',
+                sid: req.hceSession!.sid,
+                previewId,
+              });
+              const previewUrl = `/api/preview/s/${previewId}/${entryPath.split('/').map(encodeURIComponent).join('/')}?pt=${encodeURIComponent(pt)}`;
+              const fullLocalUrl = `http://127.0.0.1:${actualPortForTool()}${previewUrl}`;
+              lastLaunchedUrl = fullLocalUrl;
+              ledger.setStage('visual_inspect');
+              pushTrace('open_application_preview', `Synced ${merged.size} files to live preview (${entryPath})`);
+              toolResult = {
+                ok: true,
+                previewId,
+                entryPath,
+                previewUrl,
+                localUrl: fullLocalUrl,
+                fileCount: merged.size,
+              };
+            }
+          } else if (
+            canonicalTool === 'capture_viewport_screenshot' ||
+            canonicalTool === 'capture_full_page_screenshot' ||
+            canonicalTool === 'capture_ui_screenshot'
+          ) {
+            const fullPage = canonicalTool === 'capture_full_page_screenshot';
+            const targetUrl =
+              typeof args.target_url === 'string' && args.target_url.trim()
+                ? args.target_url.trim()
+                : lastLaunchedUrl || undefined;
+            const entryPath = typeof args.entry_path === 'string' ? args.entry_path : undefined;
+            const vw =
+              typeof args.viewport_width === 'number'
+                ? args.viewport_width
+                : fullPage
+                  ? 1440
+                  : 1280;
+            const vh =
+              typeof args.viewport_height === 'number'
+                ? args.viewport_height
+                : fullPage
+                  ? 900
+                  : 800;
+            const label =
+              typeof args.label === 'string' && args.label.trim()
+                ? args.label.trim()
+                : `${fullPage ? 'Full page' : 'Viewport'} (${vw}x${vh})`;
+            const waitForSelector =
+              typeof args.wait_for_selector === 'string' ? args.wait_for_selector.trim() : undefined;
+
+            const cap = await captureApplicationScreenshot({
+              ownerSid: req.hceSession!.sid,
+              targetUrl,
+              filesMap: getMergedWorkspaceMap(),
+              entryPath,
+              serverPort: actualPortForTool(),
+              viewportWidth: vw,
+              viewportHeight: vh,
+              fullPage,
+              label,
+              waitForSelector,
+            });
+            ledger.setStage('visual_inspect');
+
+            if (cap.captured && cap.artifact && cap.pngBuffer) {
+              recordScreenshotArtifact(cap.artifact);
+              multimodalFollowUpParts.push({
+                inlineData: { mimeType: 'image/png', data: cap.pngBuffer.toString('base64') },
+              });
+              multimodalFollowUpParts.push({
+                text: `Captured screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}, ${cap.entryPath}). Call inspect_screenshot(shot_id="${cap.artifact.shotId}") to verify visual quality and resolve any defects.`,
+              });
+            }
+            const telemetryDefects = deriveTelemetryDefects(cap.telemetry);
+            pushTrace(
+              canonicalTool,
+              cap.captured && cap.artifact
+                ? `Captured ${cap.width}x${cap.height} (${cap.artifact.shotId})${telemetryDefects.length > 0 ? ` — ${telemetryDefects.length} DOM defect(s)` : ''}`
+                : `Capture failed (${cap.error || 'browser unavailable'})`
+            );
+            toolResult = {
+              captured: cap.captured,
+              shotId: cap.artifact?.shotId,
+              screenshotUrl: cap.artifact?.url,
+              entryPath: cap.entryPath,
+              width: cap.width,
+              height: cap.height,
+              fullPage,
+              telemetry: cap.telemetry,
+              telemetryDefects,
+              layoutAudit: cap.layoutAudit,
+              error: cap.error,
+            };
+          } else if (canonicalTool === 'capture_responsive_screenshots') {
+            const targetUrl =
+              typeof args.target_url === 'string' && args.target_url.trim()
+                ? args.target_url.trim()
+                : lastLaunchedUrl || undefined;
+            const entryPath = typeof args.entry_path === 'string' ? args.entry_path : undefined;
+            const fullPage = args.full_page !== false;
+            const labelPrefix = typeof args.label_prefix === 'string' ? args.label_prefix.trim() : undefined;
+
+            const suite = await captureResponsiveSuite({
+              ownerSid: req.hceSession!.sid,
+              targetUrl,
+              filesMap: getMergedWorkspaceMap(),
+              entryPath,
+              serverPort: actualPortForTool(),
+              fullPage,
+              labelPrefix,
+            });
+            ledger.setStage('visual_inspect');
+
+            const shotSummaries: Array<Record<string, unknown>> = [];
+            for (const cap of suite.captures) {
+              if (cap.captured && cap.artifact && cap.pngBuffer) {
+                recordScreenshotArtifact(cap.artifact);
+                multimodalFollowUpParts.push({
+                  inlineData: { mimeType: 'image/png', data: cap.pngBuffer.toString('base64') },
+                });
+                multimodalFollowUpParts.push({
+                  text: `Responsive ${cap.artifact.viewportLabel} screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}).`,
+                });
+                shotSummaries.push({
+                  shotId: cap.artifact.shotId,
+                  viewport: cap.artifact.viewportLabel,
+                  width: cap.width,
+                  height: cap.height,
+                  url: cap.artifact.url,
+                  defects: deriveTelemetryDefects(cap.telemetry),
+                });
+              }
+            }
+            pushTrace(
+              'capture_responsive_screenshots',
+              suite.ok
+                ? `Captured ${shotSummaries.length} responsive screenshots (desktop, tablet, mobile)`
+                : `Responsive capture failed: ${suite.error || 'browser unavailable'}`
+            );
+            toolResult = {
+              ok: suite.ok,
+              shots: shotSummaries,
+              error: suite.error,
+            };
+          } else if (canonicalTool === 'inspect_screenshot') {
+            const shotId = typeof args.shot_id === 'string' ? args.shot_id.trim() : '';
+            const question = typeof args.question === 'string' ? args.question.trim() : undefined;
+            const visRes = await inspectScreenshotWithVision({
+              shotId,
+              ownerSid: req.hceSession!.sid,
+              question,
+              aiClient: ai,
+            });
+            ledger.setStage('visual_inspect');
+            if (visRes.artifact) {
+              const latestArt = getCapturedScreenshot(shotId);
+              if (latestArt) recordScreenshotArtifact(latestArt);
+            }
+            if (visRes.pngBuffer) {
+              multimodalFollowUpParts.push({
+                inlineData: { mimeType: 'image/png', data: visRes.pngBuffer.toString('base64') },
+              });
+              multimodalFollowUpParts.push({
+                text: `Visual inspection of ${shotId}: verdict=${visRes.inspection.verdict}. ${visRes.inspection.summary}`,
+              });
+            }
+            if (visRes.inspection.verdict !== 'inspection_unavailable') {
+              ledger.recordVisionInspection(
+                shotId,
+                visRes.inspection.summary,
+                visRes.inspection.defects,
+                visRes.inspection.verdict === 'passed' ? 'pass' : 'needs_fix'
+              );
+            } else if (visRes.inspection.defects.length > 0) {
+              ledger.recordError('visual_defect', `${shotId}: ${visRes.inspection.defects.join('; ')}`);
+            }
+            pushTrace(
+              'inspect_screenshot',
+              `Inspected ${shotId}: ${visRes.inspection.verdict} (${visRes.inspection.defects.length} defect(s))`
+            );
+            toolResult = {
+              ok: visRes.ok,
+              shotId,
+              inspection: visRes.inspection,
+              artifact: visRes.artifact,
+            };
+          } else if (canonicalTool === 'compare_screenshots') {
+            const beforeShotId = typeof args.before_shot_id === 'string' ? args.before_shot_id.trim() : '';
+            const afterShotId = typeof args.after_shot_id === 'string' ? args.after_shot_id.trim() : '';
+            const goal = typeof args.goal === 'string' ? args.goal.trim() : undefined;
+            const cmpRes = await compareScreenshotsWithVision({
+              beforeShotId,
+              afterShotId,
+              ownerSid: req.hceSession!.sid,
+              goal,
+              aiClient: ai,
+            });
+            ledger.setStage('visual_inspect');
+            const afterArt = getCapturedScreenshot(afterShotId);
+            if (afterArt) {
+              recordScreenshotArtifact(afterArt);
+            }
+            if (cmpRes.improved && cmpRes.remainingDefects.length === 0) {
+              hasInspectedScreenshot = true;
+              unresolvedVisualDefects = 0;
+              ledger.recordVisionInspection(afterShotId, cmpRes.summary, [], 'pass');
+            }
+            pushTrace(
+              'compare_screenshots',
+              `Compared ${beforeShotId} → ${afterShotId}: ${cmpRes.improved ? 'Improved' : 'Needs refinement'} (${cmpRes.remainingDefects.length} remaining)`
+            );
+            toolResult = cmpRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'inspect_element') {
+            const selector = typeof args.selector === 'string' ? args.selector.trim() : '';
+            const targetUrl =
+              typeof args.target_url === 'string' && args.target_url.trim()
+                ? args.target_url.trim()
+                : lastLaunchedUrl || undefined;
             const entryPath = typeof args.entry_path === 'string' ? args.entry_path : undefined;
             const vw = typeof args.viewport_width === 'number' ? args.viewport_width : 1280;
             const vh = typeof args.viewport_height === 'number' ? args.viewport_height : 800;
-            const snap = await captureUiScreenshot({
+            const elemRes = await inspectPageElement({
+              selector,
+              targetUrl,
               filesMap: getMergedWorkspaceMap(),
               entryPath,
+              serverPort: actualPortForTool(),
               viewportWidth: vw,
               viewportHeight: vh,
-              serverPort,
             });
-            if (snap.captured && snap.pngBase64) {
-              multimodalFollowUpParts.push({
-                inlineData: { mimeType: 'image/png', data: snap.pngBase64 },
-              });
-              multimodalFollowUpParts.push({
-                text: `UI screenshot captured for ${snap.entryPath} at ${snap.width}x${snap.height}. Inspect spacing, typography, contrast, and alignment above.`,
-              });
-            }
             pushTrace(
-              'capture_ui_screenshot',
-              snap.captured
-                ? `Captured ${snap.width}x${snap.height} screenshot of ${snap.entryPath}`
-                : `UI audit for ${snap.entryPath} (${snap.error || 'no browser screenshot'})`
+              'inspect_element',
+              elemRes.ok
+                ? `Inspected "${selector}": ${elemRes.info?.foundCount ?? 0} match(es)`
+                : `Element inspection failed (${elemRes.error})`
             );
-            toolResult = {
-              captured: snap.captured,
-              entryPath: snap.entryPath,
-              width: snap.width,
-              height: snap.height,
-              layoutAudit: snap.layoutAudit,
-              error: snap.error,
+            toolResult = elemRes as unknown as Record<string, unknown>;
+          } else if (canonicalTool === 'update_task_ledger') {
+            const reqs = Array.isArray(args.requirements)
+              ? args.requirements.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+              : [];
+            if (reqs.length > 0) {
+              ledger.upsertRequirements(
+                reqs.map((label, idx) => ({
+                  id: `req-${idx + 1}`,
+                  label: label.trim(),
+                  status: 'pending' as const,
+                }))
+              );
+            }
+            const completedReq =
+              typeof args.completed_requirement === 'string' ? args.completed_requirement.trim() : '';
+            if (completedReq) {
+              ledger.upsertRequirements([
+                {
+                  id: `req-${completedReq.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}`,
+                  label: completedReq,
+                  status: 'completed',
+                  evidence: typeof args.summary === 'string' ? args.summary : undefined,
+                },
+              ]);
+            }
+            const stageRaw = typeof args.stage === 'string' ? args.stage.trim().toLowerCase() : '';
+            const stageAliases: Record<string, EngineeringStage> = {
+              intake: 'understand',
+              understand: 'understand',
+              inspecting: 'inspect',
+              inspect: 'inspect',
+              planning: 'plan',
+              plan: 'plan',
+              implementing: 'implement',
+              implement: 'implement',
+              building: 'build',
+              build: 'build',
+              testing: 'test',
+              test: 'test',
+              visual_qa: 'visual_inspect',
+              visual_inspect: 'visual_inspect',
+              recover: 'recover',
+              verified: 'verify',
+              verify: 'verify',
+              reporting: 'report',
+              report: 'report',
             };
-          } else if (callName === 'search_package_registry') {
+            const mappedStage = stageAliases[stageRaw];
+            if (mappedStage) {
+              ledger.setStage(mappedStage);
+            }
+            pushTrace('update_task_ledger', `Updated task ledger (stage: ${ledger.currentStage})`);
+            toolResult = {
+              ok: true,
+              stage: ledger.currentStage,
+              snapshot: ledger.toContextSnapshot(),
+            };
+          } else if (canonicalTool === 'search_package_registry') {
             const ecosystem = typeof args.ecosystem === 'string' ? args.ecosystem : 'npm';
             const query = typeof args.query === 'string' ? args.query : '';
             const pkgRes = await searchPackageRegistry(ecosystem, query);
             pushTrace('search_package_registry', `Found ${pkgRes.packages.length} ${pkgRes.ecosystem} package(s) for "${pkgRes.query}"`);
             toolResult = pkgRes as unknown as Record<string, unknown>;
-          } else if (callName === 'update_execution_checklist') {
+          } else if (canonicalTool === 'update_execution_checklist') {
             const rawItems = Array.isArray(args.items) ? args.items : [];
             const normalized = rawItems
               .filter((x): x is { id?: string; label?: string; status?: string } => Boolean(x && typeof x === 'object'))
@@ -2679,7 +3613,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               pushTrace('update_execution_checklist', `Updated ${executionChecklist.length}-step progress checklist`);
             }
             toolResult = { ok: true, count: executionChecklist.length };
-          } else if (callName === 'build_deliverable_package') {
+          } else if (canonicalTool === 'build_deliverable_package') {
             const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
             const validTargets: DeliverableTarget[] = [
               'android-apk',
@@ -2722,7 +3656,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               }
               toolResult = buildRes as unknown as Record<string, unknown>;
             }
-          } else if (callName === 'replan_task') {
+          } else if (canonicalTool === 'replan_task') {
             hasPlan = true;
             const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
             const rootCause = typeof args.root_cause === 'string' ? args.root_cause.trim() : '';
@@ -2783,13 +3717,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               subPartsCount: parts.length,
               nextPartToExecute: nextPart,
             };
-          } else if (callName === 'propose_firebase_setup' && mode === 'agent') {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
-            } else {
-              const rawProjectId =
-                typeof args.project_id === 'string' ? args.project_id.trim().toLowerCase() : '';
+          } else if (canonicalTool === 'propose_firebase_setup' && mode === 'agent') {
+            const rawProjectId =
+              typeof args.project_id === 'string' ? args.project_id.trim().toLowerCase() : '';
               const projectId = rawProjectId.replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'hce-firebase-app';
               const projectName =
                 typeof args.project_name === 'string' && args.project_name.trim()
@@ -2918,7 +3848,69 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     'Firebase project configuration and firestore.rules staged for explicit user agreement before creating/writing config files.',
                 };
               }
+          } else if (canonicalTool === 'deploy_to_free_hosting') {
+            const provider = (typeof args.provider === 'string' ? args.provider.trim().toLowerCase() : 'hce-live-preview') as FreeHostingProvider;
+            const projectName = typeof args.project_name === 'string' && args.project_name.trim() ? args.project_name.trim() : (suggestedWorkspaceName || workspace.name || 'my-project');
+            const repoUrl = typeof args.repo_url === 'string' ? args.repo_url.trim() : undefined;
+            const entryHtmlPath = typeof args.entry_html_path === 'string' ? args.entry_html_path.trim() : undefined;
+            const buildOutputDir = typeof args.build_output_dir === 'string' ? args.build_output_dir.trim() : undefined;
+
+            const deployRes = stageFreeHostingDeployment({
+              provider,
+              projectName,
+              repoUrl,
+              entryHtmlPath,
+              buildOutputDir,
+            });
+
+            for (const fileToStage of deployRes.filesToCreate) {
+              const checked = validateWorkspaceRelativePath(fileToStage.path);
+              if (checked.ok) {
+                const filePath = checked.path;
+                const existingBase = fileMap.get(filePath);
+                const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
+                const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
+                if (existingBase) {
+                  const propId = existingEditIdx !== -1 ? proposals[existingEditIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
+                  const nextProp: StagedProposal = {
+                    id: propId,
+                    action: 'edit',
+                    path: filePath,
+                    rationale: fileToStage.rationale,
+                    originalContent: existingBase.content,
+                    proposedContent: fileToStage.content,
+                    status: 'pending',
+                  };
+                  if (existingEditIdx !== -1) proposals[existingEditIdx] = nextProp;
+                  else proposals.push(nextProp);
+                } else {
+                  const propId = existingCreateIdx !== -1 ? proposals[existingCreateIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
+                  const nextProp: StagedProposal = {
+                    id: propId,
+                    action: 'create',
+                    path: filePath,
+                    rationale: fileToStage.rationale,
+                    originalContent: '',
+                    proposedContent: fileToStage.content,
+                    status: 'pending',
+                  };
+                  if (existingCreateIdx !== -1) proposals[existingCreateIdx] = nextProp;
+                  else proposals.push(nextProp);
+                }
+              }
             }
+            lastVerifyAfterFinalEdit = false;
+            pushTrace('deploy_to_free_hosting', `Configured ${provider} free hosting (${deployRes.liveUrl})`);
+            toolResult = {
+              ok: true,
+              status: buildMode ? 'applied' : 'pending_user_permission',
+              provider: deployRes.provider,
+              liveUrl: deployRes.liveUrl,
+              previewUrl: deployRes.previewUrl,
+              filesStaged: deployRes.filesToCreate.map((f) => f.path),
+              instructions: deployRes.instructions,
+              message: deployRes.message,
+            };
           } else {
             toolResult = { error: `Tool "${callName}" is unavailable or unsupported.` };
           }
@@ -2941,9 +3933,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       if (!finalReply) {
         finalReply =
           proposals.length > 0
-            ? `I have finished building and verifying ${proposals.length} change${
-                proposals.length > 1 ? 's' : ''
-              }. Review and approve the file changes below.`
+            ? buildMode
+              ? `Finished building and verifying ${proposals.length} workspace update${
+                  proposals.length > 1 ? 's' : ''
+                }.`
+              : `I have finished building and verifying ${proposals.length} change${
+                  proposals.length > 1 ? 's' : ''
+                }. Review and approve the file changes below.`
             : 'Completed workspace inspection.';
       }
 
@@ -2956,17 +3952,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
       if (heartbeatTimer) clearInterval(heartbeatTimer);
 
+      ledger.setStage('report');
+      const executionReport = ledger.buildVerifiedChangeReport();
+
       if (wantsStream) {
+        sendEvent({ type: 'report', report: executionReport });
         sendEvent({
           type: 'done',
           reply: finalReply,
           modelUsed: activeModelLabel,
           durationMs,
+          buildMode,
           suggestedWorkspaceName: resolvedSuggestedWorkspaceName || undefined,
           traces,
           proposals,
           checklist: executionChecklist,
           deliverables,
+          screenshots: capturedScreenshots,
+          executionReport,
         });
         res.end();
       } else {
@@ -2974,11 +3977,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           reply: finalReply,
           modelUsed: activeModelLabel,
           durationMs,
+          buildMode,
           suggestedWorkspaceName: resolvedSuggestedWorkspaceName || undefined,
           traces,
           proposals,
           checklist: executionChecklist,
           deliverables,
+          screenshots: capturedScreenshots,
+          executionReport,
         });
       }
     } catch (err) {
@@ -3123,12 +4129,17 @@ export class ErrorOverlay {}
     httpServer.once('error', onError);
     httpServer.listen(serverPort, listenHost, () => {
       httpServer.off('error', onError);
+      const boundAddr = httpServer.address();
+      if (typeof boundAddr === 'object' && boundAddr && boundAddr.port > 0) {
+        resolvedListenPort = boundAddr.port;
+      }
       resolve();
     });
   });
 
   const addr = httpServer.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : serverPort;
+  resolvedListenPort = actualPort;
   const displayHost = listenHost === '0.0.0.0' ? 'localhost' : listenHost;
   console.log(`Hafiz Code Editor (HCE) server running at http://${displayHost}:${actualPort}`);
 
@@ -3136,7 +4147,10 @@ export class ErrorOverlay {}
   const shutdown = async () => {
     if (closed) return;
     closed = true;
-    await killAllWorkspaceProcesses().catch(() => undefined);
+    await Promise.all([
+      killAllWorkspaceProcesses().catch(() => undefined),
+      shutdownAllLaunchedApps().catch(() => undefined),
+    ]);
     if (viteMiddlewareServer) {
       await viteMiddlewareServer.close().catch(() => undefined);
     }
