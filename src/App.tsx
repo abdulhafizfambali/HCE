@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentAttachment,
+  AgentChangedFileSummary,
   AgentChecklistItem,
+  AgentExecutionEvent,
   AgentExecutionReport,
   AgentMessage,
+  AgentProgressUpdate,
   AgentProposal,
   AgentScreenshotArtifact,
   AppUpdateState,
@@ -260,6 +263,8 @@ export default function App() {
   const [agentLiveDeliverables, setAgentLiveDeliverables] = useState<BuildDeliverable[]>([]);
   const [agentLiveScreenshots, setAgentLiveScreenshots] = useState<AgentScreenshotArtifact[]>([]);
   const [agentLiveReport, setAgentLiveReport] = useState<AgentExecutionReport | null>(null);
+  const [agentLiveProgressUpdates, setAgentLiveProgressUpdates] = useState<AgentProgressUpdate[]>([]);
+  const [agentLiveExecutionEvents, setAgentLiveExecutionEvents] = useState<AgentExecutionEvent[]>([]);
   const [agentStartedAt, setAgentStartedAt] = useState<number | null>(null);
   const [lastAgentDurationMs, setLastAgentDurationMs] = useState<number | null>(null);
   const [agentPromptQueue, setAgentPromptQueue] = useState<QueuedAgentPrompt[]>([]);
@@ -2034,6 +2039,10 @@ export default function App() {
       ]);
       setAgentLiveChecklist([]);
       setAgentLiveDeliverables([]);
+      setAgentLiveScreenshots([]);
+      setAgentLiveReport(null);
+      setAgentLiveProgressUpdates([]);
+      setAgentLiveExecutionEvents([]);
 
       const pushLiveStep = (text: string) => {
         const clean = text.trim();
@@ -2142,9 +2151,14 @@ export default function App() {
           deliverables?: AgentMessage['deliverables'];
           screenshots?: AgentMessage['screenshots'];
           executionReport?: AgentMessage['executionReport'];
+          progressUpdates?: AgentMessage['progressUpdates'];
+          executionEvents?: AgentMessage['executionEvents'];
+          changedFilesSummary?: AgentMessage['changedFilesSummary'];
         } = {};
         let streamedScreenshots: AgentScreenshotArtifact[] = [];
         let streamedReport: AgentExecutionReport | undefined;
+        let streamedProgressUpdates: AgentProgressUpdate[] = [];
+        let streamedExecutionEvents: AgentExecutionEvent[] = [];
 
         const upsertStreamScreenshot = (shot: AgentScreenshotArtifact) => {
           const idx = streamedScreenshots.findIndex((s) => s.shotId === shot.shotId);
@@ -2154,6 +2168,29 @@ export default function App() {
             streamedScreenshots.push(shot);
           }
           setAgentLiveScreenshots([...streamedScreenshots]);
+        };
+
+        const pushStreamProgress = (update: AgentProgressUpdate) => {
+          const idx = streamedProgressUpdates.findIndex((u) => u.id === update.id);
+          if (idx !== -1) {
+            streamedProgressUpdates[idx] = update;
+          } else {
+            streamedProgressUpdates.push(update);
+          }
+          setAgentLiveProgressUpdates([...streamedProgressUpdates]);
+          if (update.message) {
+            setAgentLiveStatus(update.message);
+          }
+        };
+
+        const pushStreamExecutionEvent = (event: AgentExecutionEvent) => {
+          const idx = streamedExecutionEvents.findIndex((e) => e.id === event.id);
+          if (idx !== -1) {
+            streamedExecutionEvents[idx] = event;
+          } else {
+            streamedExecutionEvents.push(event);
+          }
+          setAgentLiveExecutionEvents([...streamedExecutionEvents]);
         };
 
         if (contentType.includes('application/x-ndjson') && response.body) {
@@ -2180,6 +2217,14 @@ export default function App() {
               }
               if (ev.type === 'status' && typeof ev.message === 'string') {
                 pushLiveStep(ev.message);
+              } else if (ev.type === 'progress' && ev.update && typeof ev.update === 'object') {
+                pushStreamProgress(ev.update as AgentProgressUpdate);
+              } else if (
+                ev.type === 'execution_event' &&
+                ev.event &&
+                typeof ev.event === 'object'
+              ) {
+                pushStreamExecutionEvent(ev.event as AgentExecutionEvent);
               } else if (ev.type === 'checklist' && Array.isArray(ev.items)) {
                 setAgentLiveChecklist(ev.items as AgentChecklistItem[]);
               } else if (ev.type === 'deliverables' && Array.isArray(ev.items)) {
@@ -2218,6 +2263,15 @@ export default function App() {
                     ev.executionReport && typeof ev.executionReport === 'object'
                       ? (ev.executionReport as AgentExecutionReport)
                       : streamedReport,
+                  progressUpdates: Array.isArray(ev.progressUpdates)
+                    ? (ev.progressUpdates as AgentProgressUpdate[])
+                    : streamedProgressUpdates,
+                  executionEvents: Array.isArray(ev.executionEvents)
+                    ? (ev.executionEvents as AgentExecutionEvent[])
+                    : streamedExecutionEvents,
+                  changedFilesSummary: Array.isArray(ev.changedFilesSummary)
+                    ? (ev.changedFilesSummary as AgentChangedFileSummary[])
+                    : undefined,
                 };
               }
             }
@@ -2261,6 +2315,15 @@ export default function App() {
                     trailingEv.executionReport && typeof trailingEv.executionReport === 'object'
                       ? (trailingEv.executionReport as AgentExecutionReport)
                       : streamedReport,
+                  progressUpdates: Array.isArray(trailingEv.progressUpdates)
+                    ? (trailingEv.progressUpdates as AgentProgressUpdate[])
+                    : streamedProgressUpdates,
+                  executionEvents: Array.isArray(trailingEv.executionEvents)
+                    ? (trailingEv.executionEvents as AgentExecutionEvent[])
+                    : streamedExecutionEvents,
+                  changedFilesSummary: Array.isArray(trailingEv.changedFilesSummary)
+                    ? (trailingEv.changedFilesSummary as AgentChangedFileSummary[])
+                    : undefined,
                 };
               } else if (trailingEv.type === 'error' && typeof trailingEv.error === 'string') {
                 throw new Error(trailingEv.error);
@@ -2296,6 +2359,7 @@ export default function App() {
         const assistantMsgId = `msg-${Date.now()}-ai`;
         const usedBuildMode = Boolean(finalPayload.buildMode ?? buildMode);
         let finalProposals = finalPayload.proposals ?? [];
+        let finalChangedSummary = finalPayload.changedFilesSummary;
 
         if (usedBuildMode && !localFolderHandleRef.current) {
           const autoApplyTargets = finalProposals.filter(
@@ -2315,9 +2379,29 @@ export default function App() {
             finalProposals = finalProposals.map((p) =>
               autoIds.has(p.id) ? { ...p, status: 'approved' as const } : p
             );
+            if (finalChangedSummary) {
+              finalChangedSummary = finalChangedSummary.map((item) =>
+                item.proposalId && autoIds.has(item.proposalId)
+                  ? { ...item, status: 'applied' as const }
+                  : item
+              );
+            }
             showToast(`Build Mode applied ${autoApplyTargets.length} workspace update${autoApplyTargets.length === 1 ? '' : 's'}`);
           }
         }
+
+        const resolvedProgress =
+          finalPayload.progressUpdates && finalPayload.progressUpdates.length > 0
+            ? finalPayload.progressUpdates
+            : streamedProgressUpdates.length > 0
+              ? streamedProgressUpdates
+              : undefined;
+        const resolvedEvents =
+          finalPayload.executionEvents && finalPayload.executionEvents.length > 0
+            ? finalPayload.executionEvents
+            : streamedExecutionEvents.length > 0
+              ? streamedExecutionEvents
+              : undefined;
 
         const assistantMsg: AgentMessage = {
           id: assistantMsgId,
@@ -2345,6 +2429,10 @@ export default function App() {
                 ? streamedScreenshots
                 : undefined,
           executionReport: finalPayload.executionReport ?? streamedReport,
+          progressUpdates: resolvedProgress,
+          executionEvents: resolvedEvents,
+          changedFilesSummary:
+            finalChangedSummary && finalChangedSummary.length > 0 ? finalChangedSummary : undefined,
         };
         setAgentMessages((prev) => [...prev, assistantMsg]);
       } catch (err) {
@@ -2367,6 +2455,8 @@ export default function App() {
         setAgentLiveDeliverables([]);
         setAgentLiveScreenshots([]);
         setAgentLiveReport(null);
+        setAgentLiveProgressUpdates([]);
+        setAgentLiveExecutionEvents([]);
         setIsAgentLoading(false);
       }
     },
@@ -2467,14 +2557,8 @@ export default function App() {
           setWorkspaceName(msg.suggestedWorkspaceName);
         }
         const cmdRes = await applyProposalToWorkspace(proposal);
-        const summaryChatMsg: AgentMessage = {
-          id: `msg-${Date.now()}-applied`,
-          role: 'assistant',
-          content: `Applied to workspace:\n${formatProposalSummaryLine(proposal, cmdRes ?? undefined)}`,
-          timestamp: Date.now(),
-        };
-        setAgentMessages((prev) => [
-          ...prev.map((m) =>
+        setAgentMessages((prev) => {
+          const updated = prev.map((m) =>
             m.id === messageId
               ? {
                   ...m,
@@ -2487,11 +2571,23 @@ export default function App() {
                         }
                       : p
                   ),
+                  changedFilesSummary: m.changedFilesSummary?.map((item) =>
+                    item.proposalId === proposalId ? { ...item, status: 'applied' as const } : item
+                  ),
                 }
               : m
-          ),
-          summaryChatMsg,
-        ]);
+          );
+          if (msg?.buildMode) {
+            return updated;
+          }
+          const summaryChatMsg: AgentMessage = {
+            id: `msg-${Date.now()}-applied`,
+            role: 'assistant',
+            content: `Applied to workspace:\n${formatProposalSummaryLine(proposal, cmdRes ?? undefined)}`,
+            timestamp: Date.now(),
+          };
+          return [...updated, summaryChatMsg];
+        });
         showToast(
           proposal.action === 'command'
             ? `Executed command: ${proposal.command || proposal.proposedContent}`
@@ -2537,6 +2633,11 @@ export default function App() {
                 ...m,
                 proposals: m.proposals?.map((p) =>
                   p.id === proposalId && p.status === 'pending' ? { ...p, status: 'rejected' } : p
+                ),
+                changedFilesSummary: m.changedFilesSummary?.map((item) =>
+                  item.proposalId === proposalId && item.status === 'pending'
+                    ? { ...item, status: 'rejected' as const }
+                    : item
                 ),
               }
             : m
@@ -2601,18 +2702,9 @@ export default function App() {
           });
         }
       }
-      const summaryLines = pendingList.map((p) =>
-        formatProposalSummaryLine(p, resultsById.get(p.id))
-      );
-      const summaryChatMsg: AgentMessage = {
-        id: `msg-${Date.now()}-applied-all`,
-        role: 'assistant',
-        content: `Applied ${pendingList.length} approved workspace action${pendingList.length === 1 ? '' : 's'}:\n${summaryLines.join('\n')}`,
-        timestamp: Date.now(),
-      };
       const approvedIds = new Set(pendingList.map((p) => p.id));
-      setAgentMessages((prev) => [
-        ...prev.map((m) =>
+      setAgentMessages((prev) => {
+        const updated = prev.map((m) =>
           m.id === messageId
             ? {
                 ...m,
@@ -2621,11 +2713,28 @@ export default function App() {
                     ? { ...p, status: 'approved' as const, ...(resultsById.get(p.id) ?? {}) }
                     : p
                 ),
+                changedFilesSummary: m.changedFilesSummary?.map((item) =>
+                  item.proposalId && approvedIds.has(item.proposalId)
+                    ? { ...item, status: 'applied' as const }
+                    : item
+                ),
               }
             : m
-        ),
-        summaryChatMsg,
-      ]);
+        );
+        if (msg.buildMode) {
+          return updated;
+        }
+        const summaryLines = pendingList.map((p) =>
+          formatProposalSummaryLine(p, resultsById.get(p.id))
+        );
+        const summaryChatMsg: AgentMessage = {
+          id: `msg-${Date.now()}-applied-all`,
+          role: 'assistant',
+          content: `Applied ${pendingList.length} approved workspace action${pendingList.length === 1 ? '' : 's'}:\n${summaryLines.join('\n')}`,
+          timestamp: Date.now(),
+        };
+        return [...updated, summaryChatMsg];
+      });
       showToast('Applied all approved AI Agent actions');
     },
     [agentMessages, applyBatchToWorkspaceState, handleExecuteWorkspaceCommand, showToast]
@@ -2667,6 +2776,9 @@ export default function App() {
                     ? { ...p, status: 'pending' as const }
                     : p
                 ),
+                changedFilesSummary: m.changedFilesSummary?.map((item) =>
+                  item.status === 'applied' ? { ...item, status: 'pending' as const } : item
+                ),
               }
             : m
         )
@@ -2685,6 +2797,9 @@ export default function App() {
               ...m,
               proposals: m.proposals?.map((p) =>
                 p.status === 'pending' ? { ...p, status: 'rejected' } : p
+              ),
+              changedFilesSummary: m.changedFilesSummary?.map((item) =>
+                item.status === 'pending' ? { ...item, status: 'rejected' as const } : item
               ),
             }
           : m
@@ -3445,6 +3560,8 @@ export default function App() {
                 liveDeliverables={agentLiveDeliverables}
                 liveScreenshots={agentLiveScreenshots}
                 liveReport={agentLiveReport}
+                liveProgressUpdates={agentLiveProgressUpdates}
+                liveExecutionEvents={agentLiveExecutionEvents}
                 activeRequestStartedAt={agentStartedAt}
                 lastRunDurationMs={lastAgentDurationMs}
                 promptQueue={agentPromptQueue}

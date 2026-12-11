@@ -1,9 +1,9 @@
 // server.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 import express from "express";
-import fs8 from "node:fs";
-import http from "node:http";
-import path8 from "node:path";
+import fs9 from "node:fs";
+import http2 from "node:http";
+import path11 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { GoogleGenAI } from "@google/genai";
 
@@ -228,6 +228,11 @@ var LARGE_ARG_KEYS = /* @__PURE__ */ new Set([
   "proposedContent",
   "replacement_block",
   "target_block",
+  "replacement_content",
+  "code_to_insert",
+  "replacement_code",
+  "old_text",
+  "new_text",
   "firestore_rules",
   "blueprint_json",
   "firebase_json",
@@ -292,7 +297,7 @@ function compactPart(part) {
     const { value, changed } = compactObjectFields(
       args,
       LARGE_ARG_KEYS,
-      260,
+      2e3,
       true
     );
     if (!changed) {
@@ -314,7 +319,7 @@ function compactPart(part) {
     const { value, changed } = compactObjectFields(
       resp,
       LARGE_RESPONSE_KEYS,
-      380,
+      1e3,
       false
     );
     if (!changed) {
@@ -328,15 +333,15 @@ function compactPart(part) {
       }
     };
   }
-  if (!part.thought && typeof part.text === "string" && part.text.length > 700) {
+  if (!part.thought && typeof part.text === "string" && part.text.length > 1500) {
     return {
       ...part,
-      text: summarizeText(part.text, 700)
+      text: summarizeText(part.text, 1500)
     };
   }
   return part;
 }
-function compactAgentConversationContents(contents, keepRecentTurns = 4) {
+function compactAgentConversationContents(contents, keepRecentTurns = 6) {
   if (contents.length <= keepRecentTurns + 1) {
     return contents;
   }
@@ -583,10 +588,12 @@ async function generateWithModelFallback({
     ] : candidatesNotSkipped;
     for (let i = 0; i < activeCandidates.length; i++) {
       const candidate = activeCandidates[i];
+      let currentMaxOutputTokens = 65536;
       const buildConfig = (includeThinking) => {
         const cfg = {
           systemInstruction,
-          tools
+          tools,
+          maxOutputTokens: currentMaxOutputTokens
         };
         if (includeThinking && candidate.supportsThinkingLevel) {
           cfg.thinkingConfig = {
@@ -611,6 +618,10 @@ async function generateWithModelFallback({
           } catch (compatErr) {
             const parsedCompatErr = parseGeminiError(compatErr);
             const msgLower = parsedCompatErr.message.toLowerCase();
+            if (currentMaxOutputTokens > 8192 && parsedCompatErr.status === 400 && (msgLower.includes("max_output_tokens") || msgLower.includes("maxoutputtokens"))) {
+              currentMaxOutputTokens = 8192;
+              continue;
+            }
             if (includeThinking && parsedCompatErr.status === 400 && (msgLower.includes("thinking") || msgLower.includes("thinkinglevel"))) {
               includeThinking = false;
               continue;
@@ -1910,6 +1921,26 @@ async function getWindowsFallbackPythonDirs(env, fsProbe) {
   candidateDirs.push(winDir);
   return candidateDirs;
 }
+async function getWindowsFallbackGitDirs(env, fsProbe) {
+  const winPath = path3.win32;
+  const candidateDirs = [];
+  const programFiles = getEnvValueCI(env, "ProgramFiles") || "C:\\Program Files";
+  const programFilesX86 = getEnvValueCI(env, "ProgramFiles(x86)") || "C:\\Program Files (x86)";
+  const localAppData = getEnvValueCI(env, "LOCALAPPDATA");
+  const programData = getEnvValueCI(env, "ProgramData") || "C:\\ProgramData";
+  candidateDirs.push(winPath.join(programFiles, "Git", "cmd"));
+  candidateDirs.push(winPath.join(programFiles, "Git", "bin"));
+  candidateDirs.push(winPath.join(programFilesX86, "Git", "cmd"));
+  candidateDirs.push(winPath.join(programFilesX86, "Git", "bin"));
+  if (localAppData) {
+    candidateDirs.push(winPath.join(localAppData, "Programs", "Git", "cmd"));
+    candidateDirs.push(winPath.join(localAppData, "Programs", "Git", "bin"));
+  }
+  candidateDirs.push(winPath.join(programData, "Git", "cmd"));
+  candidateDirs.push("C:\\Git\\cmd");
+  candidateDirs.push("C:\\Git\\bin");
+  return candidateDirs;
+}
 async function searchDirsForCommand(names, dirs, extensions, platform, fsProbe) {
   const p = getPathModule(platform);
   for (const dir of dirs) {
@@ -2046,6 +2077,18 @@ async function resolveExecutable(commandName, options = {}) {
       viaVenv: false,
       source: "path"
     };
+  }
+  if (platform === "win32" && cmdLower === "git") {
+    const winGitDirs = await getWindowsFallbackGitDirs(env, fsProbe);
+    const gitExe = await searchDirsForCommand(["git"], winGitDirs, extList, platform, fsProbe);
+    if (gitExe) {
+      return {
+        resolvedPath: gitExe,
+        isBatchScript: isWindowsBatchFile(gitExe),
+        viaVenv: false,
+        source: "windows-git"
+      };
+    }
   }
   if (platform === "win32" && (cmdLower === "python" || cmdLower === "python3" || cmdLower === "pip" || cmdLower === "pip3" || cmdLower === "pytest")) {
     const winPyDirs = await getWindowsFallbackPythonDirs(env, fsProbe);
@@ -2633,7 +2676,7 @@ function isWorkspaceCompiledBinaryInvocation(cmd) {
   const normalized = cmd.replace(/\\/g, "/");
   return normalized.startsWith("./") || normalized.startsWith(".hce-bin/");
 }
-function validateArgsForSandbox(cmd, args, sandboxRoot, cwdDir) {
+function validateArgsForSandbox(cmd, args, sandboxRoot, cwdDir, options) {
   if (cmd === "find" && args.some(
     (a) => ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"].includes(a)
   )) {
@@ -2643,11 +2686,12 @@ function validateArgsForSandbox(cmd, args, sandboxRoot, cwdDir) {
     validateGitArgsForSandbox(args);
   }
   if (cmd === "python3" || cmd === "python" || cmd === "py") {
+    const isHuman = options?.callerContext === "human";
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
-      if (arg === "-c" || arg === "--command" || arg === "-i" || arg === "--interactive" || arg === "-" || /^-[A-Za-z]*[ci]/.test(arg) || arg.startsWith("--command=")) {
+      if (!isHuman && (arg === "-c" || arg === "--command" || /^-[A-Za-z]*c/.test(arg) || arg.startsWith("--command=")) || arg === "-i" || arg === "--interactive" || arg === "-" || /^-[A-Za-z]*i/.test(arg)) {
         throw new Error(
-          `Inline or interactive Python execution flag "${arg}" is blocked. Write code to a workspace .py file and run python <file.py> instead.`
+          `Inline or interactive Python execution flag "${arg}" is blocked${isHuman ? "" : " for AI agents"}. Write code to a workspace .py file and run python <file.py> instead.`
         );
       }
       if (arg === "-m" || arg.startsWith("-m")) {
@@ -2762,6 +2806,20 @@ async function pruneOldSandboxes() {
     }
   } catch {
   }
+}
+async function prepareSandboxWorkspace(params) {
+  const safeProjectName = (params.workspaceName || "workspace").replace(/[^A-Za-z0-9._-]/g, "_") || "workspace";
+  const sessionHash = crypto2.createHash("sha256").update(params.sessionId || "default").digest("hex").slice(0, 16);
+  const sandboxParent = path4.join(SANDBOX_BASE_DIR, sessionHash);
+  const sandboxRoot = path4.join(sandboxParent, safeProjectName);
+  await syncWorkspaceFilesToPersistentSandbox({
+    sandboxParent,
+    sandboxRoot,
+    files: params.files,
+    folders: params.folders
+  });
+  const realSandboxRoot = await fs4.realpath(sandboxRoot);
+  return { sandboxParent, sandboxRoot, realSandboxRoot };
 }
 async function syncWorkspaceFilesToPersistentSandbox(params) {
   await fs4.mkdir(params.sandboxRoot, { recursive: true });
@@ -3239,6 +3297,29 @@ async function runWorkspaceCommand(params) {
         );
         continue;
       }
+      if (sub === "--version") {
+        try {
+          const resolvedGit = await resolveExecutable("git", { sandboxRoot, cwd: currentAbsCwd });
+          if (resolvedGit) {
+            const spec = await buildSafeSpawnCommand(resolvedGit, seg.args);
+            const execRes = await spawnStreamedSegment({
+              sessionId: params.sessionId,
+              command: spec.command,
+              args: spec.args,
+              cwd: currentAbsCwd,
+              env: buildSanitizedChildEnv(sandboxRoot),
+              timeoutMs: 1e4
+            });
+            emitStdout(execRes.stdout);
+            if (execRes.stderr) emitStderr(execRes.stderr);
+            exitCode = execRes.exitCode;
+            continue;
+          }
+        } catch {
+        }
+        emitStdout("git version 2.40.0-HCE-Virtual\n");
+        continue;
+      }
       if (sub === "init") {
         emitStdout(`Initialized Git repository in /${safeProjectName}/.git/ (branch: ${activeBranch})
 `);
@@ -3633,7 +3714,9 @@ Cloned ${Object.keys(cloned.files).length} files into ./${cloned.workspaceName}/
       const binAbs = resolveConfinedWorkspacePath(currentAbsCwd, seg.cmd);
       await assertRealPathWithinSandbox(realSandboxRoot, binAbs);
     }
-    validateArgsForSandbox(seg.cmd, seg.args, sandboxRoot, currentAbsCwd);
+    validateArgsForSandbox(seg.cmd, seg.args, sandboxRoot, currentAbsCwd, {
+      callerContext: params.callerContext
+    });
     const resolvedExec = await resolveExecutable(seg.cmd, {
       sandboxRoot,
       cwd: currentAbsCwd
@@ -4169,21 +4252,39 @@ function formatToolLiveStatus(toolName, args) {
       return prefix ? `Inspecting files inside ${prefix}` : "Inspecting project directory tree";
     }
     case "read_file":
-    case "read_file_lines": {
+    case "read_file_lines":
+    case "read_file_range": {
       const p = typeof args.path === "string" ? args.path.trim() : "file";
       return `Reading ${p} to inspect existing code`;
     }
+    case "get_file_metadata": {
+      const p = typeof args.path === "string" ? args.path.trim() : "file";
+      return `Checking size & metadata for ${p}`;
+    }
+    case "inspect_project_structure":
+      return "Inspecting project stacks, entry points, and directory layout";
     case "search_workspace":
-    case "search_codebase": {
+    case "search_codebase":
+    case "search_files": {
       const q = typeof args.query === "string" ? args.query.trim() : typeof args.regex_pattern === "string" ? args.regex_pattern.trim() : "";
       return q ? `Searching codebase for "${q}"` : "Searching project codebase";
     }
-    case "propose_create_folder": {
-      const folderPath = typeof args.folderPath === "string" ? args.folderPath.trim() : "project";
+    case "search_symbols": {
+      const q = typeof args.query === "string" ? args.query.trim() : "";
+      return q ? `Searching symbols matching "${q}"` : "Indexing functions, classes, and symbols";
+    }
+    case "find_references": {
+      const sym = typeof args.symbol === "string" ? args.symbol.trim() : "symbol";
+      return `Finding references to "${sym}" across workspace`;
+    }
+    case "propose_create_folder":
+    case "create_directory": {
+      const folderPath = typeof args.folderPath === "string" ? args.folderPath.trim() : typeof args.path === "string" ? args.path.trim() : "project";
       const isRoot = Boolean(args.isWorkspaceRoot);
       return isRoot ? `Creating project workspace folder "${folderPath}"` : `Creating folder ${folderPath}/`;
     }
-    case "propose_create_file": {
+    case "propose_create_file":
+    case "create_file": {
       const p = typeof args.path === "string" ? args.path.trim() : "file";
       return rationale ? `Creating ${p} \u2014 ${rationale}` : `Creating ${p}`;
     }
@@ -4191,19 +4292,53 @@ function formatToolLiveStatus(toolName, args) {
       const p = typeof args.path === "string" ? args.path.trim() : "file";
       return rationale ? `Writing ${p} \u2014 ${rationale}` : `Writing ${p}`;
     }
-    case "propose_edit_file": {
+    case "propose_edit_file":
+    case "edit_file": {
       const p = typeof args.path === "string" ? args.path.trim() : "file";
       return rationale ? `Editing ${p} \u2014 ${rationale}` : `Editing ${p}`;
     }
-    case "patch_file_content": {
+    case "patch_file_content":
+    case "apply_patch":
+    case "replace_text": {
       const p = typeof args.path === "string" ? args.path.trim() : "file";
-      return rationale ? `Patching ${p} \u2014 ${rationale}` : `Patching ${p}`;
+      return rationale ? `Patching ${p} \u2014 ${rationale}` : `Updating targeted block in ${p}`;
+    }
+    case "edit_file_lines": {
+      const p = typeof args.path === "string" ? args.path.trim() : "file";
+      const s = typeof args.start_line === "number" ? args.start_line : 1;
+      const e = typeof args.end_line === "number" ? args.end_line : s;
+      return rationale ? `Surgically editing lines ${s}\u2013${e} in ${p} \u2014 ${rationale}` : `Surgically editing lines ${s}\u2013${e} in ${p}`;
+    }
+    case "insert_code": {
+      const p = typeof args.path === "string" ? args.path.trim() : "file";
+      const ln = typeof args.line_number === "number" ? args.line_number : void 0;
+      return ln ? `Inserting code near line ${ln} in ${p}` : `Inserting code into ${p}`;
+    }
+    case "edit_symbol": {
+      const sym = typeof args.symbol_name === "string" ? args.symbol_name.trim() : "symbol";
+      const p = typeof args.path === "string" ? args.path.trim() : "file";
+      return `Updating symbol "${sym}" in ${p}`;
+    }
+    case "rename_symbol": {
+      const oldN = typeof args.old_name === "string" ? args.old_name.trim() : "symbol";
+      const newN = typeof args.new_name === "string" ? args.new_name.trim() : "newName";
+      return `Renaming symbol "${oldN}" \u2192 "${newN}" across workspace`;
+    }
+    case "append_file_content": {
+      const p = typeof args.path === "string" ? args.path.trim() : "file";
+      return rationale ? `Appending code to ${p} \u2014 ${rationale}` : `Appending code to ${p}`;
+    }
+    case "deploy_to_free_hosting": {
+      const provider = typeof args.provider === "string" ? args.provider : "hosting";
+      return `Configuring free hosting & live URL on ${provider}`;
     }
     case "propose_delete_file":
+    case "delete_file":
     case "delete_file_or_folder": {
       const p = typeof args.path === "string" ? args.path.trim() : "file";
       return rationale ? `Preparing removal of ${p} \u2014 ${rationale}` : `Preparing removal of ${p}`;
     }
+    case "rename_file":
     case "rename_file_or_folder": {
       const p = typeof args.path === "string" ? args.path.trim() : "item";
       const newName = typeof args.new_name === "string" ? args.new_name.trim() : "";
@@ -4225,8 +4360,28 @@ function formatToolLiveStatus(toolName, args) {
     }
     case "get_compiler_diagnostics":
       return "Parsing compiler & build diagnostics for self-healing";
+    case "launch_application": {
+      const cmd = typeof args.start_command === "string" ? args.start_command.trim() : "";
+      return cmd ? `Launching app (${cmd}) & checking HTTP readiness` : "Launching workspace application for live inspection";
+    }
+    case "open_application_preview":
+      return "Syncing live application preview & entry URL";
     case "capture_ui_screenshot":
-      return "Rendering headless browser UI snapshot for visual audit";
+    case "capture_screenshot":
+    case "capture_viewport_screenshot":
+      return "Capturing live browser viewport screenshot & DOM audit";
+    case "capture_full_page_screenshot":
+      return "Capturing full-page scrollable screenshot in Chromium";
+    case "capture_responsive_screenshots":
+      return "Capturing desktop, tablet, and mobile responsive screenshots";
+    case "inspect_screenshot":
+      return "Visually inspecting captured screenshot with multimodal analysis";
+    case "compare_screenshots":
+      return "Comparing before & after screenshots to verify visual fixes";
+    case "inspect_element": {
+      const sel = typeof args.selector === "string" ? args.selector.trim() : "element";
+      return `Inspecting computed styles & bounds for "${sel}"`;
+    }
     case "run_automated_tests": {
       const testCmd = typeof args.test_command === "string" ? args.test_command.trim() : "";
       return testCmd ? `Running automated tests (${testCmd})` : "Running automated workspace tests";
@@ -4238,6 +4393,8 @@ function formatToolLiveStatus(toolName, args) {
     }
     case "update_execution_checklist":
       return "Updating live execution checklist";
+    case "update_task_ledger":
+      return "Recording requirement & verification status in task ledger";
     case "replan_task": {
       const nextPart = typeof args.next_part_to_execute === "string" ? args.next_part_to_execute.trim() : "";
       return nextPart ? `Replanning next step \u2014 ${nextPart}` : "Breaking task into smaller parts & replanning";
@@ -4338,6 +4495,15 @@ function assessProjectCompleteness(input) {
         `Enrich these brief or placeholder files with real, production-grade logic and features: ${shallowOrStubFiles.slice(0, 5).join(", ")}.`
       );
     }
+    if (input.buildMode && fileChanges.length > 0) {
+      const codeLines = fileChanges.filter((f) => !/\.(json|env|gitignore|md|txt)$/i.test(f.path)).map((f) => (f.proposedContent ?? "").split("\n").length);
+      const maxCodeLines = codeLines.length > 0 ? Math.max(...codeLines) : 0;
+      if (maxCodeLines < 55) {
+        missing.push(
+          `Your largest code/UI file is only ${maxCodeLines} lines. Expand core backend routes, business logic, UI views, and styling into complete, production-grade modules (use \`append_file_content\` or \`edit_file_lines\` to build thorough implementations).`
+        );
+      }
+    }
     if (missing.length > 0) {
       return {
         complete: false,
@@ -4345,11 +4511,11 @@ function assessProjectCompleteness(input) {
         isComplexProject: true,
         nudgeReason: `Continue building and enriching the project before finishing:
 - ${missing.join("\n- ")}
-Use \`propose_create_folder\`, \`propose_create_file\`, or \`propose_edit_file\`, and finish with \`verify_workspace_project\`.`
+Use \`propose_create_folder\`, \`write_file_content\`, \`edit_file_lines\`, or \`append_file_content\`, and finish with \`verify_workspace_project\` or \`run_shell_command\`.`
       };
     }
   }
-  if (input.enforcePlanningLoops) {
+  if (input.enforcePlanningLoops && !input.buildMode) {
     const reviewsDone = input.planReviewCount ?? 0;
     if (reviewsDone < REQUIRED_PLAN_REVIEW_LOOPS || !input.planSatisfied) {
       return {
@@ -4374,8 +4540,37 @@ Use \`propose_create_folder\`, \`propose_create_file\`, or \`propose_edit_file\`
       complete: false,
       isProjectBuild: intent.isProjectBuild,
       isComplexProject: intent.isComplexProject,
-      nudgeReason: !input.lastVerifyAfterFinalEdit ? "You staged file creations or edits without running `verify_workspace_project` afterward. Call `verify_workspace_project` now (with an appropriate `verifyCommand` if tests or scripts exist) and resolve any errors before giving your final summary." : "The latest `verify_workspace_project` run did not pass cleanly. Fix every reported error with `propose_edit_file` and re-run `verify_workspace_project` until `passed` is true."
+      nudgeReason: !input.lastVerifyAfterFinalEdit ? "You changed files without running `verify_workspace_project` afterward. Call `verify_workspace_project` (or `run_automated_tests` / `run_shell_command` in Build Mode) now and resolve any errors before giving your final summary." : "The latest verification run did not pass cleanly. Fix every reported error with `edit_file_lines`, `patch_file_content`, or `write_file_content`, then re-verify until it passes."
     };
+  }
+  if (input.requireVisualInspection) {
+    const changedUiFiles = fileChanges.some((f) => /\.(html|htm|css|jsx|tsx)$/i.test(f.path));
+    if ((input.hasUiFiles || changedUiFiles) && fileChanges.length > 0) {
+      if (!input.hasCapturedScreenshot) {
+        return {
+          complete: false,
+          isProjectBuild: intent.isProjectBuild,
+          isComplexProject: intent.isComplexProject,
+          nudgeReason: "This workspace includes UI files. Before concluding, launch the running application with `launch_application` (if needed), capture desktop/mobile renders using `capture_responsive_screenshots` or `capture_viewport_screenshot`, and inspect them with `inspect_screenshot`."
+        };
+      }
+      if (!input.hasInspectedScreenshot) {
+        return {
+          complete: false,
+          isProjectBuild: intent.isProjectBuild,
+          isComplexProject: intent.isComplexProject,
+          nudgeReason: "You captured a screenshot, now call `inspect_screenshot` on the captured shotId to verify visual layout, readability, responsiveness, and zero overlaps/overflows."
+        };
+      }
+      if ((input.unresolvedVisualDefects ?? 0) > 0) {
+        return {
+          complete: false,
+          isProjectBuild: intent.isProjectBuild,
+          isComplexProject: intent.isComplexProject,
+          nudgeReason: `Visual inspection found ${input.unresolvedVisualDefects} unresolved defect(s). Fix the layout/CSS/markup issue, re-capture the screenshot, and confirm the improvement with \`compare_screenshots\` or \`inspect_screenshot\`.`
+        };
+      }
+    }
   }
   return {
     complete: true,
@@ -4388,8 +4583,971 @@ Use \`propose_create_folder\`, \`propose_create_file\`, or \`propose_edit_file\`
 import { execFile as execFile4 } from "node:child_process";
 import fs5 from "node:fs/promises";
 import os3 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 import { promisify as promisify4 } from "node:util";
+
+// server/workspaceTools.ts
+import path5 from "node:path";
+var IGNORED_TREE_SEGMENTS = /* @__PURE__ */ new Set([".git", "build", "node_modules", ".gradle", "__pycache__", ".venv", "dist"]);
+function isIgnoredWorkspacePath(relPath) {
+  const segments = relPath.split("/").filter(Boolean);
+  return segments.some((seg) => IGNORED_TREE_SEGMENTS.has(seg));
+}
+function listDirectoryTree(fileMap, folders, targetPath = "", maxDepth = 6) {
+  const validatedRoot = validateWorkspaceRelativePath(targetPath || "", {
+    allowEmpty: true,
+    allowDotDir: true
+  });
+  if (!validatedRoot.ok) {
+    return { entries: [], truncated: false };
+  }
+  const cleanRoot = validatedRoot.path;
+  const safeMaxDepth = Math.max(1, Math.min(12, Math.floor(maxDepth || 6)));
+  const entries = [];
+  const seenFolders = /* @__PURE__ */ new Set();
+  const withinTarget = (p) => {
+    if (!cleanRoot) return true;
+    return p === cleanRoot || p.startsWith(`${cleanRoot}/`);
+  };
+  const relativeDepth = (p) => {
+    const sub = cleanRoot ? p === cleanRoot ? "" : p.slice(cleanRoot.length + 1) : p;
+    if (!sub) return 0;
+    return sub.split("/").filter(Boolean).length;
+  };
+  const recordFolderChain = (relFilePath) => {
+    const parts = relFilePath.split("/").filter(Boolean);
+    for (let i = 1; i < parts.length; i++) {
+      const folder = parts.slice(0, i).join("/");
+      if (isIgnoredWorkspacePath(folder) || !withinTarget(folder)) continue;
+      if (relativeDepth(folder) <= safeMaxDepth && !seenFolders.has(folder)) {
+        seenFolders.add(folder);
+        entries.push({ path: folder, type: "folder" });
+      }
+    }
+  };
+  for (const folder of folders) {
+    const clean = folder.replace(/^\/+|\/+$/g, "");
+    if (!clean || isIgnoredWorkspacePath(clean) || !withinTarget(clean)) continue;
+    if (relativeDepth(clean) <= safeMaxDepth && !seenFolders.has(clean)) {
+      seenFolders.add(clean);
+      entries.push({ path: clean, type: "folder" });
+    }
+  }
+  for (const [filePath, content] of fileMap.entries()) {
+    const clean = filePath.replace(/^\/+/, "");
+    if (!clean || isIgnoredWorkspacePath(clean) || !withinTarget(clean)) continue;
+    recordFolderChain(clean);
+    if (relativeDepth(clean) <= safeMaxDepth) {
+      entries.push({
+        path: clean,
+        type: "file",
+        lines: content.split("\n").length
+      });
+    }
+  }
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  const truncated = entries.length > 300;
+  return {
+    entries: truncated ? entries.slice(0, 300) : entries,
+    truncated
+  };
+}
+function searchCodebaseRegex(fileMap, regexPattern, fileExtensionFilter) {
+  const pattern = (regexPattern || "").trim();
+  if (!pattern) {
+    return { matches: [], error: "regex_pattern cannot be empty." };
+  }
+  let regex;
+  try {
+    regex = new RegExp(pattern, "i");
+  } catch (err) {
+    return {
+      matches: [],
+      error: `Invalid regex pattern "${pattern}": ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+  const extFilter = (fileExtensionFilter || "").split(",").map((e) => e.trim().toLowerCase().replace(/^\*/, "").replace(/^\./, "")).filter(Boolean);
+  const matches = [];
+  const sortedPaths = Array.from(fileMap.keys()).sort();
+  for (const filePath of sortedPaths) {
+    if (isIgnoredWorkspacePath(filePath)) continue;
+    if (extFilter.length > 0) {
+      const ext = filePath.includes(".") ? filePath.split(".").pop()?.toLowerCase() ?? "" : "";
+      if (!extFilter.includes(ext)) continue;
+    }
+    const content = fileMap.get(filePath) ?? "";
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (regex.test(lines[i])) {
+        matches.push({
+          path: filePath,
+          line: i + 1,
+          text: lines[i].trim().slice(0, 220)
+        });
+        if (matches.length >= 80) {
+          return { matches };
+        }
+      }
+    }
+  }
+  return { matches };
+}
+function readFileLinesWindow(fileMap, targetPath, startLine = 1, endLine) {
+  const checked = validateWorkspaceRelativePath(targetPath || "");
+  if (!checked.ok) {
+    return { ok: false, error: checked.error };
+  }
+  const clean = checked.path;
+  const content = fileMap.get(clean);
+  if (content === void 0) {
+    return { ok: false, error: `File not found: ${clean || targetPath}` };
+  }
+  const allLines = content.split("\n");
+  const safeStart = Math.max(1, Math.floor(startLine || 1));
+  const safeEnd = typeof endLine === "number" && endLine === -1 ? allLines.length : typeof endLine === "number" && endLine >= safeStart ? Math.min(allLines.length, Math.floor(endLine)) : Math.min(allLines.length, safeStart + 999);
+  const numbered = allLines.slice(safeStart - 1, safeEnd).map((lineText, idx) => `${safeStart + idx}: ${lineText}`).join("\n");
+  return {
+    ok: true,
+    path: clean,
+    totalLines: allLines.length,
+    startLine: safeStart,
+    endLine: safeEnd,
+    content: numbered
+  };
+}
+function applyContiguousPatch(originalContent, targetBlock, replacementBlock) {
+  if (!targetBlock) {
+    return { ok: false, error: "target_block cannot be empty." };
+  }
+  const normalizedOrig = originalContent.replace(/\r\n/g, "\n");
+  const normalizedTarget = targetBlock.replace(/\r\n/g, "\n");
+  const normalizedReplacement = replacementBlock.replace(/\r\n/g, "\n");
+  const firstIdx = normalizedOrig.indexOf(normalizedTarget);
+  if (firstIdx === -1) {
+    return {
+      ok: false,
+      error: "target_block was not found verbatim in the file. Call read_file_lines first to copy exact lines."
+    };
+  }
+  const secondIdx = normalizedOrig.indexOf(normalizedTarget, firstIdx + 1);
+  if (secondIdx !== -1) {
+    return {
+      ok: false,
+      error: "target_block matched multiple locations in the file. Include more surrounding lines so it is unique."
+    };
+  }
+  const updatedContent = normalizedOrig.slice(0, firstIdx) + normalizedReplacement + normalizedOrig.slice(firstIdx + normalizedTarget.length);
+  return { ok: true, updatedContent };
+}
+function editFileLines(originalContent, startLine, endLine, replacementContent) {
+  const allLines = originalContent.split("\n");
+  const safeStart = Math.max(1, Math.floor(startLine));
+  const safeEnd = Math.min(allLines.length, Math.floor(endLine));
+  if (safeStart > allLines.length || safeStart > safeEnd) {
+    return {
+      ok: false,
+      error: `Invalid line range ${startLine}..${endLine} for file with ${allLines.length} lines.`
+    };
+  }
+  const before = allLines.slice(0, safeStart - 1);
+  const after = allLines.slice(safeEnd);
+  const replacementLines = replacementContent.split("\n");
+  const updatedLines = [...before, ...replacementLines, ...after];
+  return {
+    ok: true,
+    updatedContent: updatedLines.join("\n"),
+    linesReplaced: safeEnd - safeStart + 1
+  };
+}
+function appendFileContent(originalContent, contentToAppend) {
+  const existing = originalContent ?? "";
+  let updated;
+  if (!existing) {
+    updated = contentToAppend;
+  } else if (existing.endsWith("\n")) {
+    updated = existing + contentToAppend;
+  } else {
+    updated = existing + "\n" + contentToAppend;
+  }
+  return {
+    ok: true,
+    updatedContent: updated,
+    lineCount: updated.split("\n").length,
+    appendedLines: contentToAppend.split("\n").length
+  };
+}
+function guessLanguageFromExtension(ext) {
+  switch (ext.toLowerCase()) {
+    case "ts":
+      return "TypeScript";
+    case "tsx":
+      return "TypeScript React";
+    case "js":
+    case "mjs":
+    case "cjs":
+      return "JavaScript";
+    case "jsx":
+      return "JavaScript React";
+    case "py":
+      return "Python";
+    case "html":
+    case "htm":
+      return "HTML";
+    case "css":
+    case "scss":
+      return "CSS";
+    case "json":
+      return "JSON";
+    case "java":
+      return "Java";
+    case "c":
+    case "h":
+      return "C";
+    case "cpp":
+    case "cc":
+    case "hpp":
+      return "C++";
+    case "md":
+      return "Markdown";
+    default:
+      return ext ? ext.toUpperCase() : "Plain Text";
+  }
+}
+function extractFileSymbols(filePath, content) {
+  const symbols = [];
+  const lower = filePath.toLowerCase();
+  const ext = lower.includes(".") ? lower.split(".").pop() ?? "" : "";
+  const lines = content.split("\n");
+  const seen = /* @__PURE__ */ new Set();
+  const pushSym = (line, kind, name, rawLine) => {
+    const cleanName = name.trim();
+    if (!cleanName) return;
+    const key = `${line}:${cleanName}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    symbols.push({
+      path: filePath,
+      line,
+      kind,
+      name: cleanName,
+      signature: rawLine.trim().slice(0, 140)
+    });
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*") || trimmed.startsWith("#")) {
+      continue;
+    }
+    if (ext === "py") {
+      const pyClass = trimmed.match(/^class\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+      if (pyClass) {
+        pushSym(i + 1, "class", pyClass[1], raw);
+        continue;
+      }
+      const pyDef = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (pyDef) {
+        const isMethod = /^\s+/.test(raw);
+        pushSym(i + 1, isMethod ? "method" : "function", pyDef[1], raw);
+        continue;
+      }
+      continue;
+    }
+    if (ext === "java" || ext === "c" || ext === "cpp" || ext === "cc" || ext === "h" || ext === "hpp") {
+      const cls = trimmed.match(/^(?:public|private|protected|abstract|final|static|\s)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+      if (cls) {
+        pushSym(i + 1, "class", cls[1], raw);
+        continue;
+      }
+      const iface = trimmed.match(/^(?:public\s+)?interface\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+      if (iface) {
+        pushSym(i + 1, "interface", iface[1], raw);
+        continue;
+      }
+      const fn = trimmed.match(/^(?:public|private|protected|static|final|inline|virtual|extern|const|\s)*[A-Za-z_][A-Za-z0-9_<>:*&\s]*?\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const)?\s*\{?$/);
+      if (fn && !["if", "for", "while", "switch", "catch"].includes(fn[1])) {
+        pushSym(i + 1, "function", fn[1], raw);
+        continue;
+      }
+      continue;
+    }
+    const fnMatch = trimmed.match(/^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+    if (fnMatch) {
+      const name = fnMatch[1];
+      const kind = /^[A-Z]/.test(name) && (ext === "tsx" || ext === "jsx") ? "component" : "function";
+      pushSym(i + 1, kind, name, raw);
+      continue;
+    }
+    const clsMatch = trimmed.match(/^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+    if (clsMatch) {
+      pushSym(i + 1, "class", clsMatch[1], raw);
+      continue;
+    }
+    const ifaceMatch = trimmed.match(/^(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+    if (ifaceMatch) {
+      pushSym(i + 1, "interface", ifaceMatch[1], raw);
+      continue;
+    }
+    const typeMatch = trimmed.match(/^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+    if (typeMatch) {
+      pushSym(i + 1, "type", typeMatch[1], raw);
+      continue;
+    }
+    const enumMatch = trimmed.match(/^(?:export\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+    if (enumMatch) {
+      pushSym(i + 1, "enum", enumMatch[1], raw);
+      continue;
+    }
+    const constFnMatch = trimmed.match(
+      /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=]+)?\s*=\s*(?:React\.memo|React\.forwardRef|async\s*\(|\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>|function\b)/
+    );
+    if (constFnMatch) {
+      const name = constFnMatch[1];
+      const kind = /^[A-Z]/.test(name) && (ext === "tsx" || ext === "jsx") ? "component" : "function";
+      pushSym(i + 1, kind, name, raw);
+      continue;
+    }
+    const routeMatch = trimmed.match(/^(?:app|router)\.(get|post|put|patch|delete|all|use)\s*\(\s*['"`]([^'"`]+)['"`]/);
+    if (routeMatch) {
+      pushSym(i + 1, "route", `${routeMatch[1].toUpperCase()} ${routeMatch[2]}`, raw);
+    }
+  }
+  return symbols;
+}
+function readFileWithChunking(fileMap, targetPath, startLine = 1, maxLines = 400) {
+  const checked = validateWorkspaceRelativePath(targetPath || "");
+  if (!checked.ok) {
+    return {
+      ok: false,
+      path: targetPath,
+      totalLines: 0,
+      startLine: 1,
+      endLine: 0,
+      truncated: false,
+      content: "",
+      error: checked.error
+    };
+  }
+  const clean = checked.path;
+  const raw = fileMap.get(clean);
+  if (raw === void 0) {
+    return {
+      ok: false,
+      path: clean,
+      totalLines: 0,
+      startLine: 1,
+      endLine: 0,
+      truncated: false,
+      content: "",
+      error: `File not found: ${clean || targetPath}`
+    };
+  }
+  const allLines = raw.split("\n");
+  const safeStart = Math.max(1, Math.floor(startLine || 1));
+  const safeWindow = Math.max(1, Math.min(1200, Math.floor(maxLines || 400)));
+  const safeEnd = Math.min(allLines.length, safeStart + safeWindow - 1);
+  const numbered = allLines.slice(safeStart - 1, safeEnd).map((lineText, idx) => `${safeStart + idx}: ${lineText}`).join("\n");
+  const truncated = safeEnd < allLines.length;
+  return {
+    ok: true,
+    path: clean,
+    totalLines: allLines.length,
+    startLine: safeStart,
+    endLine: safeEnd,
+    truncated,
+    nextStartLine: truncated ? safeEnd + 1 : void 0,
+    content: numbered
+  };
+}
+function getFileMetadata(fileMap, targetPath) {
+  const checked = validateWorkspaceRelativePath(targetPath || "");
+  if (!checked.ok) {
+    return {
+      ok: false,
+      path: targetPath,
+      exists: false,
+      lineCount: 0,
+      byteSize: 0,
+      charCount: 0,
+      extension: "",
+      languageGuess: "Unknown",
+      symbolCount: 0,
+      topSymbols: [],
+      error: checked.error
+    };
+  }
+  const clean = checked.path;
+  const content = fileMap.get(clean);
+  if (content === void 0) {
+    return {
+      ok: false,
+      path: clean,
+      exists: false,
+      lineCount: 0,
+      byteSize: 0,
+      charCount: 0,
+      extension: "",
+      languageGuess: "Unknown",
+      symbolCount: 0,
+      topSymbols: [],
+      error: `File not found: ${clean}`
+    };
+  }
+  const ext = clean.includes(".") ? clean.split(".").pop()?.toLowerCase() ?? "" : "";
+  const symbols = extractFileSymbols(clean, content);
+  return {
+    ok: true,
+    path: clean,
+    exists: true,
+    lineCount: content.split("\n").length,
+    byteSize: Buffer.byteLength(content, "utf8"),
+    charCount: content.length,
+    extension: ext,
+    languageGuess: guessLanguageFromExtension(ext),
+    symbolCount: symbols.length,
+    topSymbols: symbols.slice(0, 30).map((s) => ({ name: s.name, kind: s.kind, line: s.line }))
+  };
+}
+function searchSymbolsInWorkspace(fileMap, query = "", fileExtensionFilter) {
+  const q = query.trim().toLowerCase();
+  const extFilter = (fileExtensionFilter || "").split(",").map((e) => e.trim().toLowerCase().replace(/^\*/, "").replace(/^\./, "")).filter(Boolean);
+  const matched = [];
+  for (const filePath of Array.from(fileMap.keys()).sort()) {
+    if (isIgnoredWorkspacePath(filePath)) continue;
+    if (extFilter.length > 0) {
+      const ext = filePath.includes(".") ? filePath.split(".").pop()?.toLowerCase() ?? "" : "";
+      if (!extFilter.includes(ext)) continue;
+    }
+    const syms = extractFileSymbols(filePath, fileMap.get(filePath) ?? "");
+    for (const sym of syms) {
+      if (!q || sym.name.toLowerCase().includes(q) || sym.signature.toLowerCase().includes(q)) {
+        matched.push(sym);
+      }
+    }
+  }
+  return {
+    symbols: matched.slice(0, 100),
+    totalMatched: matched.length
+  };
+}
+function findSymbolReferences(fileMap, symbolName, fileExtensionFilter) {
+  const cleanSym = symbolName.trim();
+  if (!cleanSym) {
+    return { references: [], totalMatched: 0, error: "symbol_name cannot be empty." };
+  }
+  const escaped = cleanSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wordRegex = new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`);
+  const extFilter = (fileExtensionFilter || "").split(",").map((e) => e.trim().toLowerCase().replace(/^\*/, "").replace(/^\./, "")).filter(Boolean);
+  const refs = [];
+  let total = 0;
+  for (const filePath of Array.from(fileMap.keys()).sort()) {
+    if (isIgnoredWorkspacePath(filePath)) continue;
+    if (extFilter.length > 0) {
+      const ext = filePath.includes(".") ? filePath.split(".").pop()?.toLowerCase() ?? "" : "";
+      if (!extFilter.includes(ext)) continue;
+    }
+    const content = fileMap.get(filePath) ?? "";
+    const defLines = new Set(
+      extractFileSymbols(filePath, content).filter((s) => s.name === cleanSym).map((s) => s.line)
+    );
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (wordRegex.test(lines[i])) {
+        total++;
+        if (refs.length < 100) {
+          refs.push({
+            path: filePath,
+            line: i + 1,
+            isDefinition: defLines.has(i + 1),
+            text: lines[i].trim().slice(0, 220)
+          });
+        }
+      }
+    }
+  }
+  return { references: refs, totalMatched: total };
+}
+function inspectProjectStructure(fileMap, folders) {
+  const keys = Array.from(fileMap.keys()).filter((k) => !isIgnoredWorkspacePath(k)).sort();
+  const folderCounts = /* @__PURE__ */ new Map();
+  const stacksSet = /* @__PURE__ */ new Set();
+  const entryPoints = [];
+  const testFiles = [];
+  const configFiles = [];
+  let packageName;
+  let scripts = {};
+  let dependencies = [];
+  let devDependencies = [];
+  for (const k of keys) {
+    const top = k.includes("/") ? k.split("/")[0] : "(root)";
+    folderCounts.set(top, (folderCounts.get(top) ?? 0) + 1);
+    const lower = k.toLowerCase();
+    const base = path5.posix.basename(lower);
+    if (/^(index|main|app|server|manage)\.(html|ts|tsx|js|jsx|mjs|py|java|c|cpp)$/.test(base) || /^(src|server|app)\/(index|main|app|server)\.(ts|tsx|js|jsx|py)$/.test(lower)) {
+      entryPoints.push(k);
+    }
+    if (/(?:^|\/)(?:tests?|__tests__)\/|(?:\.test\.|\.spec\.|_test\.py$|test_.*\.py$)/.test(lower)) {
+      testFiles.push(k);
+    }
+    if (/^(package\.json|tsconfig\.json|vite\.config\..*|requirements\.txt|pyproject\.toml|pom\.xml|build\.gradle.*|cmakelists\.txt|makefile|\.env\.example|firebase\.json|vercel\.json|netlify\.toml)$/.test(
+      base
+    )) {
+      configFiles.push(k);
+    }
+    if (lower.endsWith(".ts") || lower.endsWith(".tsx")) stacksSet.add("TypeScript");
+    if (lower.endsWith(".py")) stacksSet.add("Python");
+    if (lower.endsWith(".java")) stacksSet.add("Java");
+    if (/\.(c|cpp|cc|h|hpp)$/.test(lower)) stacksSet.add("C/C++");
+    if (lower.endsWith(".html")) stacksSet.add("Web/HTML");
+  }
+  const pkgRaw = fileMap.get("package.json");
+  if (pkgRaw) {
+    stacksSet.add("Node.js");
+    try {
+      const parsed = JSON.parse(pkgRaw);
+      if (typeof parsed.name === "string") packageName = parsed.name;
+      if (parsed.scripts && typeof parsed.scripts === "object") scripts = parsed.scripts;
+      if (parsed.dependencies && typeof parsed.dependencies === "object") {
+        dependencies = Object.keys(parsed.dependencies);
+      }
+      if (parsed.devDependencies && typeof parsed.devDependencies === "object") {
+        devDependencies = Object.keys(parsed.devDependencies);
+      }
+      const allDeps = /* @__PURE__ */ new Set([...dependencies, ...devDependencies]);
+      if (allDeps.has("react") || allDeps.has("react-dom")) stacksSet.add("React");
+      if (allDeps.has("vite")) stacksSet.add("Vite");
+      if (allDeps.has("express")) stacksSet.add("Express");
+    } catch {
+    }
+  }
+  if (fileMap.has("requirements.txt") || fileMap.has("pyproject.toml")) {
+    stacksSet.add("Python");
+  }
+  return {
+    totalFiles: keys.length,
+    totalFolders: new Set(folders.filter((f) => !isIgnoredWorkspacePath(f))).size,
+    stacks: Array.from(stacksSet),
+    packageName,
+    scripts,
+    dependencies,
+    devDependencies,
+    entryPoints: entryPoints.slice(0, 20),
+    testFiles: testFiles.slice(0, 25),
+    configFiles: configFiles.slice(0, 20),
+    topLevelFolders: Array.from(folderCounts.entries()).map(([folder, fileCount]) => ({
+      folder,
+      fileCount
+    }))
+  };
+}
+function insertCodeAtLocation(originalContent, codeToInsert, options) {
+  const normalizedOrig = originalContent.replace(/\r\n/g, "\n");
+  const normalizedInsert = codeToInsert.replace(/\r\n/g, "\n");
+  const lines = normalizedOrig.split("\n");
+  const pos = options.position ?? "after";
+  if (typeof options.anchorText === "string" && options.anchorText.length > 0) {
+    const anchor = options.anchorText.replace(/\r\n/g, "\n");
+    const firstIdx = normalizedOrig.indexOf(anchor);
+    if (firstIdx === -1) {
+      return {
+        ok: false,
+        error: "anchor_text was not found in the file. Read the target region first to supply a unique anchor."
+      };
+    }
+    const secondIdx = normalizedOrig.indexOf(anchor, firstIdx + 1);
+    if (secondIdx !== -1) {
+      return {
+        ok: false,
+        error: "anchor_text matched multiple locations. Provide a longer, unique anchor."
+      };
+    }
+    const beforeAnchor = normalizedOrig.slice(0, firstIdx);
+    const afterAnchorStart = firstIdx + anchor.length;
+    const anchorStartLine = beforeAnchor.split("\n").length;
+    let updatedContent;
+    let insertedAtLine;
+    if (pos === "before") {
+      const needsTrailingNewline = normalizedInsert && !normalizedInsert.endsWith("\n") ? "\n" : "";
+      updatedContent = beforeAnchor + normalizedInsert + needsTrailingNewline + normalizedOrig.slice(firstIdx);
+      insertedAtLine = anchorStartLine;
+    } else {
+      const needsLeadingNewline = !normalizedOrig.slice(0, afterAnchorStart).endsWith("\n") && normalizedInsert && !normalizedInsert.startsWith("\n") ? "\n" : "";
+      const afterSlice = normalizedOrig.slice(afterAnchorStart);
+      const needsTrailingNewline = afterSlice.length > 0 && !afterSlice.startsWith("\n") && !normalizedInsert.endsWith("\n") ? "\n" : "";
+      updatedContent = normalizedOrig.slice(0, afterAnchorStart) + needsLeadingNewline + normalizedInsert + needsTrailingNewline + afterSlice;
+      insertedAtLine = normalizedOrig.slice(0, afterAnchorStart).split("\n").length + (needsLeadingNewline ? 1 : 0);
+    }
+    return { ok: true, updatedContent, insertedAtLine };
+  }
+  if (typeof options.lineNumber === "number" && Number.isFinite(options.lineNumber)) {
+    const rawLine = Math.max(1, Math.min(lines.length + 1, Math.floor(options.lineNumber)));
+    const insertIdx = pos === "before" ? rawLine - 1 : Math.min(lines.length, rawLine);
+    const insertLines = normalizedInsert.split("\n");
+    const updatedLines = [...lines.slice(0, insertIdx), ...insertLines, ...lines.slice(insertIdx)];
+    return {
+      ok: true,
+      updatedContent: updatedLines.join("\n"),
+      insertedAtLine: insertIdx + 1
+    };
+  }
+  return { ok: false, error: "Provide either anchor_text or line_number to insert_code." };
+}
+function replaceTextScoped(originalContent, oldText, newText, replaceAll = false) {
+  if (!oldText) {
+    return { ok: false, error: "old_text cannot be empty." };
+  }
+  const normalizedOrig = originalContent.replace(/\r\n/g, "\n");
+  const normalizedOld = oldText.replace(/\r\n/g, "\n");
+  const normalizedNew = newText.replace(/\r\n/g, "\n");
+  const firstIdx = normalizedOrig.indexOf(normalizedOld);
+  if (firstIdx === -1) {
+    return {
+      ok: false,
+      error: "old_text was not found verbatim in file. Read the section first before replacing."
+    };
+  }
+  if (!replaceAll) {
+    const secondIdx = normalizedOrig.indexOf(normalizedOld, firstIdx + 1);
+    if (secondIdx !== -1) {
+      return {
+        ok: false,
+        error: "old_text appears multiple times. Include surrounding context or pass replace_all: true."
+      };
+    }
+    return {
+      ok: true,
+      updatedContent: normalizedOrig.slice(0, firstIdx) + normalizedNew + normalizedOrig.slice(firstIdx + normalizedOld.length),
+      replacements: 1
+    };
+  }
+  const parts = normalizedOrig.split(normalizedOld);
+  return {
+    ok: true,
+    updatedContent: parts.join(normalizedNew),
+    replacements: parts.length - 1
+  };
+}
+function editSymbolBlock(originalContent, filePath, symbolName, replacementCode) {
+  const cleanName = symbolName.trim();
+  if (!cleanName) {
+    return { ok: false, error: "symbol_name cannot be empty." };
+  }
+  const normalized = originalContent.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const symbols = extractFileSymbols(filePath, normalized);
+  const targetSym = symbols.find((s) => s.name === cleanName);
+  if (!targetSym) {
+    return {
+      ok: false,
+      error: `Symbol "${cleanName}" definition not found in ${filePath}. Use search_symbols or read_file to inspect available symbols.`
+    };
+  }
+  const startIdx = targetSym.line - 1;
+  const isPython = filePath.toLowerCase().endsWith(".py");
+  let endIdx = startIdx;
+  if (isPython) {
+    const defIndentMatch = lines[startIdx].match(/^(\s*)/);
+    const defIndent = defIndentMatch ? defIndentMatch[1].length : 0;
+    for (let i = startIdx + 1; i < lines.length; i++) {
+      const ln = lines[i];
+      if (!ln.trim() || ln.trim().startsWith("#")) {
+        continue;
+      }
+      const indentMatch = ln.match(/^(\s*)/);
+      const indent = indentMatch ? indentMatch[1].length : 0;
+      if (indent <= defIndent) {
+        break;
+      }
+      endIdx = i;
+    }
+  } else {
+    let braceDepth = 0;
+    let sawOpenBrace = false;
+    for (let i = startIdx; i < lines.length; i++) {
+      const ln = lines[i];
+      let inSingle = false;
+      let inDouble = false;
+      let inBacktick = false;
+      let escaped = false;
+      for (let c = 0; c < ln.length; c++) {
+        const ch = ln[c];
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === "\\") {
+          escaped = true;
+          continue;
+        }
+        if (!inDouble && !inBacktick && ch === "'") {
+          inSingle = !inSingle;
+          continue;
+        }
+        if (!inSingle && !inBacktick && ch === '"') {
+          inDouble = !inDouble;
+          continue;
+        }
+        if (!inSingle && !inDouble && ch === "`") {
+          inBacktick = !inBacktick;
+          continue;
+        }
+        if (!inSingle && !inDouble && !inBacktick) {
+          if (ch === "/" && ln[c + 1] === "/") break;
+          if (ch === "{") {
+            braceDepth++;
+            sawOpenBrace = true;
+          } else if (ch === "}") {
+            braceDepth--;
+          }
+        }
+      }
+      endIdx = i;
+      if (sawOpenBrace && braceDepth <= 0) {
+        break;
+      }
+      if (!sawOpenBrace && ln.trim().endsWith(";")) {
+        break;
+      }
+    }
+  }
+  const replacementLines = replacementCode.replace(/\r\n/g, "\n").split("\n");
+  const nextLines = [...lines.slice(0, startIdx), ...replacementLines, ...lines.slice(endIdx + 1)];
+  return {
+    ok: true,
+    updatedContent: nextLines.join("\n"),
+    startLine: startIdx + 1,
+    endLine: endIdx + 1,
+    linesBefore: lines.length,
+    linesAfter: nextLines.length
+  };
+}
+function renameSymbolAcrossWorkspace(fileMap, symbolName, newName, targetPaths) {
+  const oldSym = symbolName.trim();
+  const nextSym = newName.trim();
+  if (!oldSym || !nextSym) {
+    return { ok: false, updates: [], totalReplacements: 0, error: "Both symbol_name and new_name are required." };
+  }
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(nextSym)) {
+    return {
+      ok: false,
+      updates: [],
+      totalReplacements: 0,
+      error: `Invalid target identifier "${nextSym}".`
+    };
+  }
+  if (oldSym === nextSym) {
+    return { ok: true, updates: [], totalReplacements: 0 };
+  }
+  const escaped = oldSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const regex = new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, "g");
+  const allowedTargets = targetPaths && targetPaths.length > 0 ? new Set(targetPaths.map((p) => p.replace(/^\/+/, ""))) : null;
+  const updates = [];
+  let totalReplacements = 0;
+  for (const [filePath, content] of Array.from(fileMap.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (isIgnoredWorkspacePath(filePath)) continue;
+    if (allowedTargets && !allowedTargets.has(filePath)) continue;
+    let count = 0;
+    const updatedContent = content.replace(regex, () => {
+      count++;
+      return nextSym;
+    });
+    if (count > 0) {
+      updates.push({ path: filePath, updatedContent, replacements: count });
+      totalReplacements += count;
+    }
+  }
+  return {
+    ok: true,
+    updates,
+    totalReplacements
+  };
+}
+function stageFreeHostingDeployment(params) {
+  const cleanName = (params.projectName || "my-app").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const filesToCreate = [];
+  const instructions = [];
+  let liveUrl = "";
+  switch (params.provider) {
+    case "hce-live-preview": {
+      liveUrl = `/api/preview/${cleanName}/index.html`;
+      instructions.push(
+        "Your application is immediately hosted on the HCE Live Server.",
+        `Access URL: ${liveUrl}`,
+        "Supports live hot reload, client-side routing, and integrated AI gateway endpoints."
+      );
+      break;
+    }
+    case "github-pages": {
+      let owner = "username";
+      if (params.repoUrl) {
+        const match = params.repoUrl.match(/github\.com[/:]([^/]+)\/([^/.]+)/);
+        if (match) owner = match[1];
+      }
+      liveUrl = `https://${owner}.github.io/${cleanName}/`;
+      filesToCreate.push({
+        path: ".github/workflows/deploy.yml",
+        content: `name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: \${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Pages
+        uses: actions/configure-pages@v4
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '${params.buildOutputDir || "."}'
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+`,
+        rationale: "Configure automated free GitHub Pages deployment workflow."
+      });
+      instructions.push(
+        "1. Commit and push code to your GitHub repository main branch.",
+        "2. In GitHub, navigate to Settings -> Pages -> Build and deployment -> Source: GitHub Actions.",
+        `3. Your website will be live at: ${liveUrl}`
+      );
+      break;
+    }
+    case "vercel": {
+      liveUrl = `https://${cleanName}.vercel.app`;
+      filesToCreate.push({
+        path: "vercel.json",
+        content: JSON.stringify(
+          {
+            version: 2,
+            rewrites: [{ source: "/(.*)", destination: "/index.html" }]
+          },
+          null,
+          2
+        ),
+        rationale: "Configure free static SPA hosting and routing on Vercel."
+      });
+      instructions.push(
+        "1. Connect your repository at https://vercel.com/new or run `npx vercel` in the terminal.",
+        `2. Free deployment is automatic and published at: ${liveUrl}`
+      );
+      break;
+    }
+    case "netlify": {
+      liveUrl = `https://${cleanName}.netlify.app`;
+      filesToCreate.push({
+        path: "netlify.toml",
+        content: `[build]
+  publish = "${params.buildOutputDir || "."}"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+`,
+        rationale: "Configure Netlify free hosting build and SPA routing rules."
+      });
+      instructions.push(
+        "1. Deploy via Netlify Drop (drag & drop folder at https://app.netlify.com/drop) or run `npx netlify deploy --prod`.",
+        `2. Your website will be live at: ${liveUrl}`
+      );
+      break;
+    }
+    case "cloudflare-pages": {
+      liveUrl = `https://${cleanName}.pages.dev`;
+      filesToCreate.push({
+        path: "wrangler.toml",
+        content: `name = "${cleanName}"
+compatibility_date = "2024-01-01"
+pages_build_output_dir = "${params.buildOutputDir || "."}"
+`,
+        rationale: "Configure Cloudflare Pages free static deployment configuration."
+      });
+      instructions.push(
+        "1. Connect GitHub repository at Cloudflare Pages dashboard (https://dash.cloudflare.com) or run `npx wrangler pages deploy`.",
+        `2. Your website will be live with free global CDN at: ${liveUrl}`
+      );
+      break;
+    }
+    case "firebase-hosting": {
+      liveUrl = `https://${cleanName}.web.app`;
+      filesToCreate.push({
+        path: "firebase.json",
+        content: JSON.stringify(
+          {
+            hosting: {
+              public: params.buildOutputDir || ".",
+              ignore: ["firebase.json", "**/.*", "**/node_modules/**"],
+              rewrites: [{ source: "**", destination: "/index.html" }]
+            }
+          },
+          null,
+          2
+        ),
+        rationale: "Configure Firebase Hosting free tier deployment."
+      });
+      instructions.push(
+        "1. Run `npx firebase-tools login` and `npx firebase-tools deploy --only hosting` in the terminal.",
+        `2. Your website will be published live at: ${liveUrl}`
+      );
+      break;
+    }
+    case "surge": {
+      liveUrl = `https://${cleanName}.surge.sh`;
+      instructions.push(
+        `1. Run \`npx surge ${params.buildOutputDir || "."} ${cleanName}.surge.sh\` in the terminal.`,
+        `2. Instant free static hosting live at: ${liveUrl}`
+      );
+      break;
+    }
+    case "render": {
+      liveUrl = `https://${cleanName}.onrender.com`;
+      filesToCreate.push({
+        path: "render.yaml",
+        content: `services:
+  - type: web
+    name: ${cleanName}
+    env: static
+    staticPublishPath: ${params.buildOutputDir || "."}
+`,
+        rationale: "Configure free static site deployment on Render."
+      });
+      instructions.push(
+        "1. Connect your repository at https://dashboard.render.com.",
+        `2. Automatic deployment will publish your site at: ${liveUrl}`
+      );
+      break;
+    }
+  }
+  return {
+    ok: true,
+    provider: params.provider,
+    liveUrl,
+    previewUrl: `/api/preview/${cleanName}/index.html`,
+    filesToCreate,
+    instructions,
+    message: `Free hosting configured for ${params.provider}. Live website link: ${liveUrl}`
+  };
+}
+
+// server/projectVerifier.ts
 var execFileAsync4 = promisify4(execFile4);
 function applyStagedChangesToVirtualMap(baseFiles, proposals) {
   const map = /* @__PURE__ */ new Map();
@@ -4459,9 +5617,14 @@ async function verifyVirtualWorkspaceProject(params) {
   } catch {
     esbuildMod = null;
   }
-  const tempDir = await fs5.mkdtemp(path5.join(os3.tmpdir(), "hce-verify-"));
+  const structure = inspectProjectStructure(merged, params.folders);
+  const detectedStacks = structure.stacks;
+  const tempDir = await fs5.mkdtemp(path6.join(os3.tmpdir(), "hce-verify-"));
   try {
     const pyFiles = [];
+    const cFiles = [];
+    const cppFiles = [];
+    const javaFiles = [];
     for (const [relPath, content] of merged.entries()) {
       checkedFiles++;
       const checkedPath = validateWorkspaceRelativePath(relPath);
@@ -4489,7 +5652,7 @@ async function verifyVirtualWorkspaceProject(params) {
             errors.push(`${safeRelPath}: Syntax error \u2014 ${err instanceof Error ? err.message : String(err)}`);
           }
         } else if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
-          const dest = resolveConfinedWorkspacePath(tempDir, path5.basename(safeRelPath));
+          const dest = resolveConfinedWorkspacePath(tempDir, path6.basename(safeRelPath));
           await fs5.writeFile(dest, content, "utf8");
           const nodeResolved = await resolveExecutable("node");
           if (nodeResolved) {
@@ -4508,11 +5671,11 @@ async function verifyVirtualWorkspaceProject(params) {
         }
       } else if (lower.endsWith(".py")) {
         const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
-        await fs5.mkdir(path5.dirname(dest), { recursive: true });
+        await fs5.mkdir(path6.dirname(dest), { recursive: true });
         await fs5.writeFile(dest, content, "utf8");
         pyFiles.push(dest);
       } else if (lower.endsWith(".html") || lower.endsWith(".htm")) {
-        const htmlDir = path5.posix.dirname(safeRelPath);
+        const htmlDir = path6.posix.dirname(safeRelPath);
         const assetAttrRegex = /<(?:script\b[^>]*\bsrc|link\b[^>]*\bhref)=["']([^"']+)["']/gi;
         let assetMatch;
         while ((assetMatch = assetAttrRegex.exec(content)) !== null) {
@@ -4521,7 +5684,7 @@ async function verifyVirtualWorkspaceProject(params) {
             continue;
           }
           const cleanRef = ref.split("?")[0].split("#")[0];
-          const resolved = cleanRef.startsWith("/") ? cleanRef.replace(/^\/+/, "") : path5.posix.normalize(htmlDir === "." ? cleanRef : path5.posix.join(htmlDir, cleanRef));
+          const resolved = cleanRef.startsWith("/") ? cleanRef.replace(/^\/+/, "") : path6.posix.normalize(htmlDir === "." ? cleanRef : path6.posix.join(htmlDir, cleanRef));
           if (!merged.has(resolved)) {
             errors.push(`${safeRelPath}: Referenced local asset "${ref}" (resolved to "${resolved}") does not exist in workspace.`);
           }
@@ -4546,6 +5709,35 @@ async function verifyVirtualWorkspaceProject(params) {
             }
           }
         }
+      } else if (lower.endsWith(".css")) {
+        let depth = 0;
+        for (let ci = 0; ci < content.length; ci++) {
+          const ch = content[ci];
+          if (ch === "{") depth++;
+          else if (ch === "}") depth--;
+          if (depth < 0) {
+            errors.push(`${safeRelPath}: Unmatched closing '}' in CSS stylesheet.`);
+            break;
+          }
+        }
+        if (depth > 0) {
+          errors.push(`${safeRelPath}: Unclosed '{' block in CSS stylesheet.`);
+        }
+      } else if (lower.endsWith(".c")) {
+        const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
+        await fs5.mkdir(path6.dirname(dest), { recursive: true });
+        await fs5.writeFile(dest, content, "utf8");
+        cFiles.push(dest);
+      } else if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".cxx")) {
+        const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
+        await fs5.mkdir(path6.dirname(dest), { recursive: true });
+        await fs5.writeFile(dest, content, "utf8");
+        cppFiles.push(dest);
+      } else if (lower.endsWith(".java")) {
+        const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
+        await fs5.mkdir(path6.dirname(dest), { recursive: true });
+        await fs5.writeFile(dest, content, "utf8");
+        javaFiles.push(dest);
       }
     }
     if (pyFiles.length > 0) {
@@ -4563,6 +5755,60 @@ async function verifyVirtualWorkspaceProject(params) {
             const msg = err.stderr || String(err);
             errors.push(`Python compile error: ${msg.trim()}`);
           }
+        }
+      }
+    }
+    if (cFiles.length > 0) {
+      const gccResolved = await resolveExecutable("gcc");
+      if (gccResolved) {
+        for (const cPath of cFiles.slice(0, 12)) {
+          try {
+            const spec = await buildSafeSpawnCommand(gccResolved, ["-fsyntax-only", cPath]);
+            await execFileAsync4(spec.command, spec.args, {
+              timeout: 8e3,
+              windowsHide: true,
+              env: buildSanitizedChildEnv(tempDir)
+            });
+          } catch (err) {
+            const msg = err.stderr || String(err);
+            errors.push(`C syntax check error: ${msg.trim()}`);
+          }
+        }
+      }
+    }
+    if (cppFiles.length > 0) {
+      const gppResolved = await resolveExecutable("g++");
+      if (gppResolved) {
+        for (const cppPath of cppFiles.slice(0, 12)) {
+          try {
+            const spec = await buildSafeSpawnCommand(gppResolved, ["-fsyntax-only", cppPath]);
+            await execFileAsync4(spec.command, spec.args, {
+              timeout: 8e3,
+              windowsHide: true,
+              env: buildSanitizedChildEnv(tempDir)
+            });
+          } catch (err) {
+            const msg = err.stderr || String(err);
+            errors.push(`C++ syntax check error: ${msg.trim()}`);
+          }
+        }
+      }
+    }
+    if (javaFiles.length > 0) {
+      const javacResolved = await resolveExecutable("javac");
+      if (javacResolved) {
+        try {
+          const outDir = path6.join(tempDir, ".javac-out");
+          await fs5.mkdir(outDir, { recursive: true });
+          const spec = await buildSafeSpawnCommand(javacResolved, ["-d", outDir, ...javaFiles.slice(0, 15)]);
+          await execFileAsync4(spec.command, spec.args, {
+            timeout: 12e3,
+            windowsHide: true,
+            env: buildSanitizedChildEnv(tempDir)
+          });
+        } catch (err) {
+          const msg = err.stderr || String(err);
+          errors.push(`Java compile error: ${msg.trim()}`);
         }
       }
     }
@@ -4584,7 +5830,7 @@ async function verifyVirtualWorkspaceProject(params) {
       }
       try {
         const execRes = await runWorkspaceCommand({
-          sessionId: `verify-${Date.now()}`,
+          sessionId: params.sandboxSessionId || `verify-${Date.now()}`,
           workspaceName: params.workspaceName || "workspace",
           command: params.verifyCommand.trim(),
           cwd: "",
@@ -4609,6 +5855,7 @@ async function verifyVirtualWorkspaceProject(params) {
       checkedFiles,
       errors,
       warnings,
+      detectedStacks,
       commandOutput,
       commandExitCode
     };
@@ -5310,167 +6557,16 @@ async function searchPackageRegistry(ecosystemInput, queryInput) {
   };
 }
 
-// server/workspaceTools.ts
-var IGNORED_TREE_SEGMENTS = /* @__PURE__ */ new Set([".git", "build", "node_modules", ".gradle", "__pycache__", ".venv", "dist"]);
-function isIgnoredWorkspacePath(relPath) {
-  const segments = relPath.split("/").filter(Boolean);
-  return segments.some((seg) => IGNORED_TREE_SEGMENTS.has(seg));
-}
-function listDirectoryTree(fileMap, folders, targetPath = "", maxDepth = 6) {
-  const validatedRoot = validateWorkspaceRelativePath(targetPath || "", {
-    allowEmpty: true,
-    allowDotDir: true
-  });
-  if (!validatedRoot.ok) {
-    return { entries: [], truncated: false };
-  }
-  const cleanRoot = validatedRoot.path;
-  const safeMaxDepth = Math.max(1, Math.min(12, Math.floor(maxDepth || 6)));
-  const entries = [];
-  const seenFolders = /* @__PURE__ */ new Set();
-  const withinTarget = (p) => {
-    if (!cleanRoot) return true;
-    return p === cleanRoot || p.startsWith(`${cleanRoot}/`);
-  };
-  const relativeDepth = (p) => {
-    const sub = cleanRoot ? p === cleanRoot ? "" : p.slice(cleanRoot.length + 1) : p;
-    if (!sub) return 0;
-    return sub.split("/").filter(Boolean).length;
-  };
-  const recordFolderChain = (relFilePath) => {
-    const parts = relFilePath.split("/").filter(Boolean);
-    for (let i = 1; i < parts.length; i++) {
-      const folder = parts.slice(0, i).join("/");
-      if (isIgnoredWorkspacePath(folder) || !withinTarget(folder)) continue;
-      if (relativeDepth(folder) <= safeMaxDepth && !seenFolders.has(folder)) {
-        seenFolders.add(folder);
-        entries.push({ path: folder, type: "folder" });
-      }
-    }
-  };
-  for (const folder of folders) {
-    const clean = folder.replace(/^\/+|\/+$/g, "");
-    if (!clean || isIgnoredWorkspacePath(clean) || !withinTarget(clean)) continue;
-    if (relativeDepth(clean) <= safeMaxDepth && !seenFolders.has(clean)) {
-      seenFolders.add(clean);
-      entries.push({ path: clean, type: "folder" });
-    }
-  }
-  for (const [filePath, content] of fileMap.entries()) {
-    const clean = filePath.replace(/^\/+/, "");
-    if (!clean || isIgnoredWorkspacePath(clean) || !withinTarget(clean)) continue;
-    recordFolderChain(clean);
-    if (relativeDepth(clean) <= safeMaxDepth) {
-      entries.push({
-        path: clean,
-        type: "file",
-        lines: content.split("\n").length
-      });
-    }
-  }
-  entries.sort((a, b) => a.path.localeCompare(b.path));
-  const truncated = entries.length > 300;
-  return {
-    entries: truncated ? entries.slice(0, 300) : entries,
-    truncated
-  };
-}
-function searchCodebaseRegex(fileMap, regexPattern, fileExtensionFilter) {
-  const pattern = (regexPattern || "").trim();
-  if (!pattern) {
-    return { matches: [], error: "regex_pattern cannot be empty." };
-  }
-  let regex;
-  try {
-    regex = new RegExp(pattern, "i");
-  } catch (err) {
-    return {
-      matches: [],
-      error: `Invalid regex pattern "${pattern}": ${err instanceof Error ? err.message : String(err)}`
-    };
-  }
-  const extFilter = (fileExtensionFilter || "").split(",").map((e) => e.trim().toLowerCase().replace(/^\*/, "").replace(/^\./, "")).filter(Boolean);
-  const matches = [];
-  const sortedPaths = Array.from(fileMap.keys()).sort();
-  for (const filePath of sortedPaths) {
-    if (isIgnoredWorkspacePath(filePath)) continue;
-    if (extFilter.length > 0) {
-      const ext = filePath.includes(".") ? filePath.split(".").pop()?.toLowerCase() ?? "" : "";
-      if (!extFilter.includes(ext)) continue;
-    }
-    const content = fileMap.get(filePath) ?? "";
-    const lines = content.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      if (regex.test(lines[i])) {
-        matches.push({
-          path: filePath,
-          line: i + 1,
-          text: lines[i].trim().slice(0, 220)
-        });
-        if (matches.length >= 80) {
-          return { matches };
-        }
-      }
-    }
-  }
-  return { matches };
-}
-function readFileLinesWindow(fileMap, targetPath, startLine = 1, endLine) {
-  const checked = validateWorkspaceRelativePath(targetPath || "");
-  if (!checked.ok) {
-    return { ok: false, error: checked.error };
-  }
-  const clean = checked.path;
-  const content = fileMap.get(clean);
-  if (content === void 0) {
-    return { ok: false, error: `File not found: ${clean || targetPath}` };
-  }
-  const allLines = content.split("\n");
-  const safeStart = Math.max(1, Math.floor(startLine || 1));
-  const safeEnd = typeof endLine === "number" && endLine >= safeStart ? Math.min(allLines.length, Math.floor(endLine)) : Math.min(allLines.length, safeStart + 249);
-  const numbered = allLines.slice(safeStart - 1, safeEnd).map((lineText, idx) => `${safeStart + idx}: ${lineText}`).join("\n");
-  return {
-    ok: true,
-    path: clean,
-    totalLines: allLines.length,
-    startLine: safeStart,
-    endLine: safeEnd,
-    content: numbered
-  };
-}
-function applyContiguousPatch(originalContent, targetBlock, replacementBlock) {
-  if (!targetBlock) {
-    return { ok: false, error: "target_block cannot be empty." };
-  }
-  const normalizedOrig = originalContent.replace(/\r\n/g, "\n");
-  const normalizedTarget = targetBlock.replace(/\r\n/g, "\n");
-  const normalizedReplacement = replacementBlock.replace(/\r\n/g, "\n");
-  const firstIdx = normalizedOrig.indexOf(normalizedTarget);
-  if (firstIdx === -1) {
-    return {
-      ok: false,
-      error: "target_block was not found verbatim in the file. Call read_file_lines first to copy exact lines."
-    };
-  }
-  const secondIdx = normalizedOrig.indexOf(normalizedTarget, firstIdx + 1);
-  if (secondIdx !== -1) {
-    return {
-      ok: false,
-      error: "target_block matched multiple locations in the file. Include more surrounding lines so it is unique."
-    };
-  }
-  const updatedContent = normalizedOrig.slice(0, firstIdx) + normalizedReplacement + normalizedOrig.slice(firstIdx + normalizedTarget.length);
-  return { ok: true, updatedContent };
-}
-
 // server/uiSnapshot.ts
 import { execFile as execFile5 } from "node:child_process";
 import crypto3 from "node:crypto";
 import fs6 from "node:fs/promises";
+import { createRequire } from "node:module";
 import os4 from "node:os";
-import path6 from "node:path";
+import path7 from "node:path";
 import { promisify as promisify5 } from "node:util";
 var execFileAsync5 = promisify5(execFile5);
+var nodeRequire = createRequire(import.meta.url);
 function getChromeCandidates(platform = process.platform, env = process.env) {
   const explicit = env.CHROME_PATH?.trim() || "";
   if (platform === "win32") {
@@ -5479,12 +6575,12 @@ function getChromeCandidates(platform = process.platform, env = process.env) {
     const localAppData = env.LOCALAPPDATA || "";
     return [
       explicit,
-      localAppData ? path6.win32.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") : "",
-      path6.win32.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
-      path6.win32.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
-      path6.win32.join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path6.win32.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
-      localAppData ? path6.win32.join(localAppData, "Chromium", "Application", "chrome.exe") : ""
+      localAppData ? path7.win32.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") : "",
+      path7.win32.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
+      path7.win32.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
+      path7.win32.join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path7.win32.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
+      localAppData ? path7.win32.join(localAppData, "Chromium", "Application", "chrome.exe") : ""
     ].filter(Boolean);
   }
   if (platform === "darwin") {
@@ -5548,6 +6644,79 @@ async function findHeadlessBrowserBinary() {
   }
   return null;
 }
+var cachedPlaywrightCore;
+async function loadPlaywrightCore() {
+  if (cachedPlaywrightCore !== void 0) return cachedPlaywrightCore;
+  const candidates = [
+    "playwright-core",
+    "playwright",
+    "/usr/local/share/bun-global/node_modules/playwright-core/index.js"
+  ];
+  for (const modPath of candidates) {
+    try {
+      const mod = nodeRequire(modPath);
+      if (mod?.chromium?.launch) {
+        cachedPlaywrightCore = mod;
+        return mod;
+      }
+    } catch {
+    }
+  }
+  cachedPlaywrightCore = null;
+  return null;
+}
+var activeScreenshots = /* @__PURE__ */ new Map();
+var MAX_STORED_SCREENSHOTS = 60;
+var SCREENSHOT_TTL_MS = 30 * 60 * 1e3;
+function serializeScreenshotArtifact(art) {
+  const { pngBuffer: _omitted, ...meta } = art;
+  return meta;
+}
+function registerCapturedScreenshot(params) {
+  const cutoff = Date.now() - SCREENSHOT_TTL_MS;
+  for (const [id, art] of activeScreenshots.entries()) {
+    if (Date.parse(art.capturedAt) < cutoff) {
+      activeScreenshots.delete(id);
+    }
+  }
+  while (activeScreenshots.size >= MAX_STORED_SCREENSHOTS) {
+    const oldest = activeScreenshots.keys().next().value;
+    if (!oldest) break;
+    activeScreenshots.delete(oldest);
+  }
+  const shotId = `shot-${crypto3.randomBytes(8).toString("hex")}`;
+  const token = issueScopedToken(
+    {
+      typ: "screenshot",
+      sid: params.ownerSid,
+      shotId
+    },
+    SCREENSHOT_TTL_MS
+  );
+  const url = `/api/agent/screenshots/${shotId}?token=${encodeURIComponent(token)}`;
+  const artifact = {
+    shotId,
+    ownerSid: params.ownerSid,
+    url,
+    targetUrl: params.targetUrl,
+    label: params.label,
+    viewportLabel: params.viewportLabel,
+    width: params.width,
+    height: params.height,
+    fullPage: params.fullPage,
+    entryPath: params.entryPath,
+    capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    previousShotId: params.previousShotId,
+    telemetry: params.telemetry,
+    visionInspection: params.visionInspection,
+    pngBuffer: params.pngBuffer
+  };
+  activeScreenshots.set(shotId, artifact);
+  return artifact;
+}
+function getCapturedScreenshot(shotId) {
+  return activeScreenshots.get(shotId);
+}
 function auditHtmlAccessibilityAndLayout(htmlContent) {
   const scriptErrorsRisk = [];
   const hasTitle = /<title\b[^>]*>[\s\S]*?<\/title>/i.test(htmlContent);
@@ -5567,126 +6736,1474 @@ function auditHtmlAccessibilityAndLayout(htmlContent) {
     scriptErrorsRisk
   };
 }
-async function captureUiScreenshot(params) {
-  const width = Math.max(320, Math.min(1920, Math.floor(params.viewportWidth || 1280)));
-  const height = Math.max(480, Math.min(1440, Math.floor(params.viewportHeight || 800)));
-  const candidateEntries = [
-    params.entryPath?.replace(/^\/+/, ""),
-    "index.html",
-    "public/index.html",
-    "web/index.html",
-    "src/index.html"
-  ].filter((x) => Boolean(x));
-  let resolvedEntry = "";
-  for (const cand of candidateEntries) {
-    if (params.filesMap.has(cand)) {
-      resolvedEntry = cand;
-      break;
-    }
-  }
-  if (!resolvedEntry) {
-    for (const key of params.filesMap.keys()) {
-      if (key.toLowerCase().endsWith(".html")) {
-        resolvedEntry = key;
-        break;
+function buildEmptyTelemetry(mode) {
+  return {
+    mode,
+    documentTitle: "",
+    consoleErrors: [],
+    pageErrors: [],
+    failedRequests: [],
+    scrollWidth: 0,
+    clientWidth: 0,
+    horizontalOverflowPx: 0,
+    hasHorizontalOverflow: false,
+    overlappingElements: [],
+    clippedTextCount: 0,
+    brokenImages: [],
+    missingAltImages: 0,
+    emptySections: 0
+  };
+}
+async function collectLiveDomTelemetry(page) {
+  const script = `(() => {
+    var docEl = document.documentElement;
+    var scrollWidth = Math.max(docEl ? docEl.scrollWidth : 0, document.body ? document.body.scrollWidth : 0);
+    var clientWidth = (docEl && docEl.clientWidth) || window.innerWidth || 0;
+    var horizontalOverflowPx = Math.max(0, scrollWidth - clientWidth);
+
+    var brokenImages = [];
+    var missingAltImages = 0;
+    var imgs = Array.from(document.querySelectorAll('img'));
+    for (var ii = 0; ii < imgs.length; ii++) {
+      var img = imgs[ii];
+      var style = window.getComputedStyle(img);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      if (img.complete && img.naturalWidth === 0) {
+        brokenImages.push(img.getAttribute('src') || '<img>');
+      }
+      if (!img.hasAttribute('alt') && img.getAttribute('aria-hidden') !== 'true') {
+        missingAltImages++;
       }
     }
-  }
-  if (!resolvedEntry) {
-    return {
-      captured: false,
-      entryPath: params.entryPath || "index.html",
-      width,
-      height,
-      layoutAudit: {
-        hasTitle: false,
-        hasLangAttr: false,
-        hasViewportMeta: false,
-        hasMainHeading: false,
-        scriptErrorsRisk: ["No HTML entry file found in workspace to render UI snapshot."]
-      },
-      error: "No HTML entry file found in workspace for browser rendering."
-    };
-  }
-  const htmlText = params.filesMap.get(resolvedEntry) ?? "";
-  const layoutAudit = auditHtmlAccessibilityAndLayout(htmlText);
-  const browserBin = await findHeadlessBrowserBinary();
-  if (!browserBin) {
-    return {
-      captured: false,
-      entryPath: resolvedEntry,
-      width,
-      height,
-      layoutAudit,
-      error: "Headless Chromium binary not available on host."
-    };
-  }
-  const checkedEntry = validateWorkspaceRelativePath(resolvedEntry);
-  if (!checkedEntry.ok) {
-    return {
-      captured: false,
-      entryPath: resolvedEntry,
-      width,
-      height,
-      layoutAudit,
-      error: checkedEntry.error
-    };
-  }
-  const { id: snapId, token: snapToken } = registerSnapshotSession(params.filesMap);
-  const outPng = path6.join(os4.tmpdir(), `hce-snap-${snapId}.png`);
-  const encodedEntry = checkedEntry.path.split("/").map(encodeURIComponent).join("/");
-  const targetUrl = `http://127.0.0.1:${params.serverPort}/api/preview-snap/${snapId}/${encodedEntry}?st=${encodeURIComponent(snapToken)}`;
-  try {
-    await execFileAsync5(
-      browserBin,
-      [
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--virtual-time-budget=2500",
-        `--window-size=${width},${height}`,
-        `--screenshot=${outPng}`,
-        targetUrl
-      ],
-      {
-        timeout: 15e3,
-        env: buildSanitizedChildEnv(os4.tmpdir())
+
+    var clippedTextCount = 0;
+    var textEls = Array.from(document.querySelectorAll('h1,h2,h3,h4,p,span,a,button,label,div'));
+    for (var ti = 0; ti < textEls.length; ti++) {
+      var el = textEls[ti];
+      var st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      if (
+        (st.overflowX === 'hidden' || st.overflowX === 'clip') &&
+        el.clientWidth > 0 &&
+        el.scrollWidth > el.clientWidth + 6 &&
+        el.childElementCount === 0 &&
+        (el.textContent || '').trim().length > 0
+      ) {
+        clippedTextCount++;
       }
+    }
+
+    var emptySections = 0;
+    var secs = Array.from(document.querySelectorAll('main,section,article'));
+    for (var si = 0; si < secs.length; si++) {
+      var sec = secs[si];
+      var stSec = window.getComputedStyle(sec);
+      if (stSec.display === 'none' || stSec.visibility === 'hidden') continue;
+      var rectSec = sec.getBoundingClientRect();
+      var hasMedia = sec.querySelector('img,svg,canvas,video,input,textarea,button,table') !== null;
+      if (!hasMedia && !(sec.textContent || '').trim() && rectSec.height >= 0) {
+        emptySections++;
+      }
+    }
+
+    function describeEl(el) {
+      var tag = el.tagName.toLowerCase();
+      var id = el.id ? '#' + el.id : '';
+      var cls =
+        typeof el.className === 'string' && el.className.trim()
+          ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+          : '';
+      return tag + id + cls;
+    }
+
+    var allCandidates = Array.from(
+      document.querySelectorAll('h1,h2,h3,button,a,input,select,textarea,nav,header,section,[data-overlap-check]')
     );
-    const pngBuffer = await fs6.readFile(outPng);
+    var candidates = [];
+    for (var ci = 0; ci < allCandidates.length && candidates.length < 80; ci++) {
+      var cand = allCandidates[ci];
+      var stCand = window.getComputedStyle(cand);
+      if (stCand.display === 'none' || stCand.visibility === 'hidden' || Number(stCand.opacity) === 0) {
+        continue;
+      }
+      var rCand = cand.getBoundingClientRect();
+      if (rCand.width > 8 && rCand.height > 8) {
+        candidates.push(cand);
+      }
+    }
+
+    var overlappingElements = [];
+    for (var i = 0; i < candidates.length && overlappingElements.length < 8; i++) {
+      var elA = candidates[i];
+      var rA = elA.getBoundingClientRect();
+      var stA = window.getComputedStyle(elA);
+      for (var j = i + 1; j < candidates.length && overlappingElements.length < 8; j++) {
+        var elB = candidates[j];
+        if (elA.contains(elB) || elB.contains(elA)) continue;
+        var stB = window.getComputedStyle(elB);
+        if ((stA.position === 'fixed' || stB.position === 'fixed') && stA.position !== stB.position) {
+          continue;
+        }
+        var rB = elB.getBoundingClientRect();
+        var overlapX = Math.min(rA.right, rB.right) - Math.max(rA.left, rB.left);
+        var overlapY = Math.min(rA.bottom, rB.bottom) - Math.max(rA.top, rB.top);
+        if (overlapX > 8 && overlapY > 8) {
+          overlappingElements.push({
+            a: describeEl(elA),
+            b: describeEl(elB),
+            overlapPx: Math.round(overlapX * overlapY)
+          });
+        }
+      }
+    }
+
+    return {
+      documentTitle: document.title || '',
+      scrollWidth: scrollWidth,
+      clientWidth: clientWidth,
+      horizontalOverflowPx: horizontalOverflowPx,
+      hasHorizontalOverflow: horizontalOverflowPx > 2,
+      overlappingElements: overlappingElements,
+      clippedTextCount: clippedTextCount,
+      brokenImages: brokenImages,
+      missingAltImages: missingAltImages,
+      emptySections: emptySections
+    };
+  })()`;
+  return page.evaluate(script);
+}
+function deriveTelemetryDefects(telemetry) {
+  const defects = [];
+  if (telemetry.pageErrors.length > 0) {
+    defects.push(`Uncaught page error(s): ${telemetry.pageErrors.slice(0, 3).join("; ")}`);
+  }
+  if (telemetry.consoleErrors.length > 0) {
+    defects.push(`Console error(s): ${telemetry.consoleErrors.slice(0, 3).join("; ")}`);
+  }
+  if (telemetry.failedRequests.length > 0) {
+    defects.push(`Failed resource request(s): ${telemetry.failedRequests.slice(0, 3).join("; ")}`);
+  }
+  if (telemetry.hasHorizontalOverflow) {
+    defects.push(
+      `Horizontal overflow detected (${telemetry.horizontalOverflowPx}px excess width: scrollWidth ${telemetry.scrollWidth}px > viewport ${telemetry.clientWidth}px).`
+    );
+  }
+  if (telemetry.overlappingElements.length > 0) {
+    const sample = telemetry.overlappingElements.slice(0, 3).map((o) => `${o.a} overlaps ${o.b}`).join(", ");
+    defects.push(`Overlapping UI elements detected: ${sample}.`);
+  }
+  if (telemetry.brokenImages.length > 0) {
+    defects.push(`Broken images detected (${telemetry.brokenImages.slice(0, 3).join(", ")}).`);
+  }
+  if (telemetry.clippedTextCount > 0) {
+    defects.push(`${telemetry.clippedTextCount} text element(s) appear horizontally clipped inside overflow:hidden containers.`);
+  }
+  return defects;
+}
+async function captureSingleWithPlaywrightBrowser(browser, params) {
+  const context = await browser.newContext({
+    viewport: { width: params.width, height: params.height }
+  });
+  const telemetry = buildEmptyTelemetry("playwright");
+  try {
+    const page = await context.newPage();
+    page.on("console", (msg) => {
+      const m = msg;
+      if (m.type?.() === "error") {
+        const text = (m.text?.() || "").trim();
+        if (text && !text.includes("favicon.ico")) {
+          telemetry.consoleErrors.push(text.slice(0, 300));
+        }
+      }
+    });
+    page.on("pageerror", (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg) telemetry.pageErrors.push(msg.slice(0, 300));
+    });
+    page.on("requestfailed", (req) => {
+      const r = req;
+      const u = r.url?.() || "";
+      if (u && !u.endsWith("/favicon.ico")) {
+        telemetry.failedRequests.push(`${u} (${r.failure?.()?.errorText || "failed"})`);
+      }
+    });
+    page.on("response", (res) => {
+      const resp = res;
+      const st = resp.status?.() ?? 200;
+      const u = resp.url?.() || "";
+      if (st >= 400 && u && !u.endsWith("/favicon.ico")) {
+        telemetry.failedRequests.push(`HTTP ${st} on ${u}`);
+      }
+    });
+    await page.goto(params.targetUrl, { waitUntil: "domcontentloaded", timeout: 15e3 });
+    if (params.waitForSelector) {
+      await page.waitForSelector(params.waitForSelector, { timeout: 5e3 }).catch(() => void 0);
+    }
+    await page.waitForTimeout(350);
+    const domAudit = await collectLiveDomTelemetry(page);
+    Object.assign(telemetry, domAudit);
+    const pngBuffer = await page.screenshot({
+      fullPage: params.fullPage,
+      type: "png"
+    });
+    const artifact = registerCapturedScreenshot({
+      ownerSid: params.ownerSid,
+      targetUrl: params.targetUrl,
+      label: params.label,
+      viewportLabel: params.viewportLabel,
+      width: params.width,
+      height: params.height,
+      fullPage: params.fullPage,
+      entryPath: params.entryPath,
+      previousShotId: params.previousShotId,
+      telemetry,
+      pngBuffer
+    });
     return {
       captured: true,
-      entryPath: resolvedEntry,
-      width,
-      height,
-      pngBase64: pngBuffer.toString("base64"),
-      layoutAudit
+      artifact,
+      pngBuffer,
+      entryPath: params.entryPath,
+      width: params.width,
+      height: params.height,
+      telemetry,
+      layoutAudit: params.layoutAudit
     };
   } catch (err) {
     return {
       captured: false,
-      entryPath: resolvedEntry,
-      width,
-      height,
-      layoutAudit,
-      error: err instanceof Error ? err.message : "Failed to capture headless browser screenshot."
+      entryPath: params.entryPath,
+      width: params.width,
+      height: params.height,
+      telemetry,
+      layoutAudit: params.layoutAudit,
+      error: err instanceof Error ? err.message : String(err)
     };
   } finally {
-    activeSnapshots.delete(snapId);
-    await fs6.rm(outPng, { force: true }).catch(() => void 0);
+    await context.close().catch(() => void 0);
+  }
+}
+async function captureApplicationScreenshot(params) {
+  const width = Math.max(320, Math.min(1920, Math.floor(params.viewportWidth || 1280)));
+  const height = Math.max(480, Math.min(1440, Math.floor(params.viewportHeight || 800)));
+  const viewportLabel = params.viewportLabel || (width <= 480 ? "mobile" : width <= 900 ? "tablet" : "desktop");
+  const fullPage = Boolean(params.fullPage);
+  let resolvedEntry = params.entryPath?.replace(/^\/+/, "") || "index.html";
+  let layoutAudit = {
+    hasTitle: true,
+    hasLangAttr: true,
+    hasViewportMeta: true,
+    hasMainHeading: true,
+    scriptErrorsRisk: []
+  };
+  let snapSessionId = null;
+  let effectiveUrl = params.targetUrl?.trim() || "";
+  if (!effectiveUrl) {
+    if (!params.filesMap || !params.serverPort) {
+      return {
+        captured: false,
+        entryPath: resolvedEntry,
+        width,
+        height,
+        telemetry: buildEmptyTelemetry("cli-fallback"),
+        layoutAudit,
+        error: "Provide either a live targetUrl (from launch_application) or workspace filesMap + serverPort."
+      };
+    }
+    const candidates = [
+      params.entryPath?.replace(/^\/+/, ""),
+      "dist/index.html",
+      "index.html",
+      "public/index.html",
+      "web/index.html",
+      "src/index.html"
+    ].filter((x) => Boolean(x));
+    resolvedEntry = candidates.find((c) => params.filesMap.has(c)) || "";
+    if (!resolvedEntry) {
+      for (const k of params.filesMap.keys()) {
+        if (k.toLowerCase().endsWith(".html")) {
+          resolvedEntry = k;
+          break;
+        }
+      }
+    }
+    if (!resolvedEntry) {
+      return {
+        captured: false,
+        entryPath: params.entryPath || "index.html",
+        width,
+        height,
+        telemetry: buildEmptyTelemetry("cli-fallback"),
+        layoutAudit: {
+          hasTitle: false,
+          hasLangAttr: false,
+          hasViewportMeta: false,
+          hasMainHeading: false,
+          scriptErrorsRisk: ["No HTML entry file found in workspace to render UI snapshot."]
+        },
+        error: "No HTML entry file found in workspace for browser rendering."
+      };
+    }
+    layoutAudit = auditHtmlAccessibilityAndLayout(params.filesMap.get(resolvedEntry) ?? "");
+    const checked = validateWorkspaceRelativePath(resolvedEntry);
+    if (!checked.ok) {
+      return {
+        captured: false,
+        entryPath: resolvedEntry,
+        width,
+        height,
+        telemetry: buildEmptyTelemetry("cli-fallback"),
+        layoutAudit,
+        error: checked.error
+      };
+    }
+    const snap = registerSnapshotSession(params.filesMap);
+    snapSessionId = snap.id;
+    const encodedEntry = checked.path.split("/").map(encodeURIComponent).join("/");
+    effectiveUrl = `http://127.0.0.1:${params.serverPort}/api/preview-snap/${snap.id}/${encodedEntry}?st=${encodeURIComponent(snap.token)}`;
+  }
+  const label = params.label?.trim() || `${viewportLabel} (${width}x${height})`;
+  const browserBin = await findHeadlessBrowserBinary();
+  const pw = await loadPlaywrightCore();
+  try {
+    if (pw?.chromium && browserBin) {
+      const browser = await pw.chromium.launch({
+        executablePath: browserBin,
+        headless: true,
+        args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+      });
+      try {
+        return await captureSingleWithPlaywrightBrowser(browser, {
+          ownerSid: params.ownerSid,
+          targetUrl: effectiveUrl,
+          entryPath: resolvedEntry,
+          label,
+          viewportLabel,
+          width,
+          height,
+          fullPage,
+          previousShotId: params.previousShotId,
+          waitForSelector: params.waitForSelector,
+          layoutAudit
+        });
+      } finally {
+        await browser.close().catch(() => void 0);
+      }
+    }
+    if (!browserBin) {
+      return {
+        captured: false,
+        entryPath: resolvedEntry,
+        width,
+        height,
+        telemetry: buildEmptyTelemetry("cli-fallback"),
+        layoutAudit,
+        error: "Headless Chromium binary not available on host."
+      };
+    }
+    const outPng = path7.join(os4.tmpdir(), `hce-cli-shot-${crypto3.randomBytes(8).toString("hex")}.png`);
+    try {
+      await execFileAsync5(
+        browserBin,
+        [
+          "--headless",
+          "--no-sandbox",
+          "--disable-gpu",
+          "--virtual-time-budget=2500",
+          `--window-size=${width},${height}`,
+          `--screenshot=${outPng}`,
+          effectiveUrl
+        ],
+        {
+          timeout: 15e3,
+          env: buildSanitizedChildEnv(os4.tmpdir())
+        }
+      );
+      const pngBuffer = await fs6.readFile(outPng);
+      const telemetry = buildEmptyTelemetry("cli-fallback");
+      const artifact = registerCapturedScreenshot({
+        ownerSid: params.ownerSid,
+        targetUrl: effectiveUrl,
+        label,
+        viewportLabel,
+        width,
+        height,
+        fullPage: false,
+        entryPath: resolvedEntry,
+        previousShotId: params.previousShotId,
+        telemetry,
+        pngBuffer
+      });
+      return {
+        captured: true,
+        artifact,
+        pngBuffer,
+        entryPath: resolvedEntry,
+        width,
+        height,
+        telemetry,
+        layoutAudit
+      };
+    } finally {
+      await fs6.rm(outPng, { force: true }).catch(() => void 0);
+    }
+  } finally {
+    if (snapSessionId) {
+      activeSnapshots.delete(snapSessionId);
+    }
+  }
+}
+async function captureResponsiveSuite(params) {
+  const presets = [
+    { label: "desktop", width: 1440, height: 900 },
+    { label: "tablet", width: 768, height: 1024 },
+    { label: "mobile", width: 390, height: 844 }
+  ];
+  const pw = await loadPlaywrightCore();
+  const browserBin = await findHeadlessBrowserBinary();
+  let snapId = null;
+  let effectiveUrl = params.targetUrl?.trim() || "";
+  let resolvedEntry = params.entryPath?.replace(/^\/+/, "") || "index.html";
+  let layoutAudit = {
+    hasTitle: true,
+    hasLangAttr: true,
+    hasViewportMeta: true,
+    hasMainHeading: true,
+    scriptErrorsRisk: []
+  };
+  if (!effectiveUrl) {
+    if (!params.filesMap || !params.serverPort) {
+      return {
+        ok: false,
+        captures: [],
+        error: "Provide targetUrl or filesMap + serverPort for responsive screenshot suite."
+      };
+    }
+    const candidates = [resolvedEntry, "dist/index.html", "index.html", "public/index.html", "web/index.html"].filter(Boolean);
+    resolvedEntry = candidates.find((c) => params.filesMap.has(c)) || "";
+    if (!resolvedEntry) {
+      return { ok: false, captures: [], error: "No HTML entry file found in workspace." };
+    }
+    layoutAudit = auditHtmlAccessibilityAndLayout(params.filesMap.get(resolvedEntry) ?? "");
+    const snap = registerSnapshotSession(params.filesMap);
+    snapId = snap.id;
+    const encoded = resolvedEntry.split("/").map(encodeURIComponent).join("/");
+    effectiveUrl = `http://127.0.0.1:${params.serverPort}/api/preview-snap/${snap.id}/${encoded}?st=${encodeURIComponent(snap.token)}`;
+  }
+  try {
+    if (pw?.chromium && browserBin) {
+      const browser = await pw.chromium.launch({
+        executablePath: browserBin,
+        headless: true,
+        args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+      });
+      try {
+        const captures2 = [];
+        for (const preset of presets) {
+          const prefix = params.labelPrefix ? `${params.labelPrefix} \u2014 ` : "";
+          const res = await captureSingleWithPlaywrightBrowser(browser, {
+            ownerSid: params.ownerSid,
+            targetUrl: effectiveUrl,
+            entryPath: resolvedEntry,
+            label: `${prefix}${preset.label} (${preset.width}x${preset.height})`,
+            viewportLabel: preset.label,
+            width: preset.width,
+            height: preset.height,
+            fullPage: Boolean(params.fullPage),
+            layoutAudit
+          });
+          captures2.push(res);
+        }
+        return { ok: captures2.some((c) => c.captured), captures: captures2 };
+      } finally {
+        await browser.close().catch(() => void 0);
+      }
+    }
+    const captures = [];
+    for (const preset of presets) {
+      const res = await captureApplicationScreenshot({
+        ownerSid: params.ownerSid,
+        targetUrl: effectiveUrl,
+        entryPath: resolvedEntry,
+        viewportWidth: preset.width,
+        viewportHeight: preset.height,
+        viewportLabel: preset.label,
+        fullPage: Boolean(params.fullPage),
+        label: `${params.labelPrefix ? `${params.labelPrefix} \u2014 ` : ""}${preset.label} (${preset.width}x${preset.height})`
+      });
+      captures.push(res);
+    }
+    return { ok: captures.some((c) => c.captured), captures };
+  } finally {
+    if (snapId) activeSnapshots.delete(snapId);
+  }
+}
+async function inspectPageElement(params) {
+  const pw = await loadPlaywrightCore();
+  const browserBin = await findHeadlessBrowserBinary();
+  if (!pw?.chromium || !browserBin) {
+    return { ok: false, error: "Playwright Chromium is required to inspect live computed DOM elements." };
+  }
+  let snapId = null;
+  let effectiveUrl = params.targetUrl?.trim() || "";
+  if (!effectiveUrl) {
+    if (!params.filesMap || !params.serverPort) {
+      return { ok: false, error: "Provide targetUrl or workspace filesMap + serverPort." };
+    }
+    const candidates = [params.entryPath?.replace(/^\/+/, ""), "dist/index.html", "index.html", "public/index.html"].filter(
+      (x) => Boolean(x)
+    );
+    const entry = candidates.find((c) => params.filesMap.has(c));
+    if (!entry) return { ok: false, error: "No HTML entry file found in workspace." };
+    const snap = registerSnapshotSession(params.filesMap);
+    snapId = snap.id;
+    effectiveUrl = `http://127.0.0.1:${params.serverPort}/api/preview-snap/${snap.id}/${entry.split("/").map(encodeURIComponent).join("/")}?st=${encodeURIComponent(snap.token)}`;
+  }
+  const width = Math.max(320, Math.min(1920, Math.floor(params.viewportWidth || 1280)));
+  const height = Math.max(480, Math.min(1440, Math.floor(params.viewportHeight || 800)));
+  const browser = await pw.chromium.launch({
+    executablePath: browserBin,
+    headless: true,
+    args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+  });
+  try {
+    const ctx = await browser.newContext({ viewport: { width, height } });
+    const page = await ctx.newPage();
+    await page.goto(effectiveUrl, { waitUntil: "domcontentloaded", timeout: 15e3 });
+    await page.waitForTimeout(250);
+    const elemScript = `(() => {
+      var sel = ${JSON.stringify(params.selector)};
+      var nodes = Array.from(document.querySelectorAll(sel));
+      var vw = document.documentElement.clientWidth || window.innerWidth;
+      return {
+        selector: sel,
+        foundCount: nodes.length,
+        matches: nodes.slice(0, 8).map(function(el) {
+          var r = el.getBoundingClientRect();
+          var st = window.getComputedStyle(el);
+          return {
+            tagName: el.tagName.toLowerCase(),
+            text: (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 140),
+            visible:
+              st.display !== 'none' &&
+              st.visibility !== 'hidden' &&
+              Number(st.opacity) > 0 &&
+              r.width > 0 &&
+              r.height > 0,
+            rect: {
+              x: Math.round(r.x),
+              y: Math.round(r.y),
+              width: Math.round(r.width),
+              height: Math.round(r.height)
+            },
+            overflowsViewport: r.right > vw + 2 || r.left < -2,
+            styles: {
+              display: st.display,
+              visibility: st.visibility,
+              opacity: st.opacity,
+              color: st.color,
+              backgroundColor: st.backgroundColor,
+              fontSize: st.fontSize,
+              padding: st.padding,
+              overflowX: st.overflowX,
+              overflowY: st.overflowY
+            }
+          };
+        })
+      };
+    })()`;
+    const info = await page.evaluate(elemScript);
+    await ctx.close().catch(() => void 0);
+    return { ok: true, info };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    await browser.close().catch(() => void 0);
+    if (snapId) activeSnapshots.delete(snapId);
+  }
+}
+async function inspectScreenshotWithVision(params) {
+  const artifact = getCapturedScreenshot(params.shotId);
+  if (!artifact || artifact.ownerSid !== params.ownerSid) {
+    return {
+      ok: false,
+      inspection: {
+        inspected: false,
+        verdict: "inspection_unavailable",
+        summary: `Screenshot "${params.shotId}" was not found or expired for this session.`,
+        defects: [`Screenshot "${params.shotId}" missing.`],
+        recommendedFixes: []
+      }
+    };
+  }
+  const telemetryDefects = deriveTelemetryDefects(artifact.telemetry);
+  if (!params.aiClient) {
+    const inspection = {
+      inspected: false,
+      verdict: telemetryDefects.length > 0 ? "defects_found" : "inspection_unavailable",
+      summary: telemetryDefects.length > 0 ? `DOM/browser telemetry detected ${telemetryDefects.length} issue(s); Gemini vision inspection is unavailable because GEMINI_API_KEY is not configured.` : "Screenshot PNG and DOM telemetry captured, but multimodal Gemini vision inspection requires GEMINI_API_KEY.",
+      defects: telemetryDefects,
+      recommendedFixes: telemetryDefects.length > 0 ? ["Resolve the detected DOM overflow/console/overlap issues and recapture."] : []
+    };
+    artifact.visionInspection = inspection;
+    return {
+      ok: false,
+      artifact: serializeScreenshotArtifact(artifact),
+      inspection,
+      pngBuffer: artifact.pngBuffer
+    };
+  }
+  const promptText = [
+    `Inspect this captured application UI screenshot (${artifact.viewportLabel}, ${artifact.width}x${artifact.height}, entry: ${artifact.entryPath}).`,
+    params.question ? `Focus question: ${params.question}` : "",
+    `Live DOM telemetry observed: horizontalOverflowPx=${artifact.telemetry.horizontalOverflowPx}, overlaps=${artifact.telemetry.overlappingElements.length}, consoleErrors=${artifact.telemetry.consoleErrors.length}, pageErrors=${artifact.telemetry.pageErrors.length}, brokenImages=${artifact.telemetry.brokenImages.length}.`,
+    "Critique layout hierarchy, alignment, contrast/readability, overlapping or clipped elements, spacing, responsiveness, and broken states.",
+    'Respond ONLY as valid JSON: {"verdict":"passed"|"defects_found","summary":"concise objective visual assessment","defects":["specific visual defect if any"],"recommendedFixes":["concrete fix"]}.'
+  ].filter(Boolean).join("\n");
+  const parts = [
+    { text: promptText },
+    {
+      inlineData: {
+        mimeType: "image/png",
+        data: artifact.pngBuffer.toString("base64")
+      }
+    }
+  ];
+  try {
+    const res = await generateWithModelFallback({
+      generateContent: (p) => params.aiClient.models.generateContent(p),
+      contents: [{ role: "user", parts }],
+      systemInstruction: "You are a strict UI visual QA engineer. Describe only what is visibly rendered in the PNG screenshot and DOM telemetry.",
+      tools: void 0,
+      reasoning: "fast",
+      mode: "ask",
+      preferredModelId: params.preferredModelId
+    });
+    const rawText = (res.response.text ?? "").trim();
+    let verdict = telemetryDefects.length > 0 ? "defects_found" : "passed";
+    let summary = rawText;
+    let defects = [...telemetryDefects];
+    let recommendedFixes = [];
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+          summary = parsed.summary.trim();
+        }
+        if (Array.isArray(parsed.defects)) {
+          for (const d of parsed.defects) {
+            if (typeof d === "string" && d.trim() && !defects.includes(d.trim())) {
+              defects.push(d.trim());
+            }
+          }
+        }
+        if (Array.isArray(parsed.recommendedFixes)) {
+          recommendedFixes = parsed.recommendedFixes.filter((f) => typeof f === "string" && f.trim().length > 0);
+        }
+        verdict = parsed.verdict === "defects_found" || defects.length > 0 ? "defects_found" : "passed";
+      } catch {
+      }
+    }
+    const inspection = {
+      inspected: true,
+      verdict,
+      summary,
+      defects,
+      recommendedFixes,
+      modelUsed: res.model.label
+    };
+    artifact.visionInspection = inspection;
+    return {
+      ok: true,
+      artifact: serializeScreenshotArtifact(artifact),
+      inspection,
+      pngBuffer: artifact.pngBuffer
+    };
+  } catch (err) {
+    const inspection = {
+      inspected: false,
+      verdict: telemetryDefects.length > 0 ? "defects_found" : "inspection_unavailable",
+      summary: `Vision model call failed (${err instanceof Error ? err.message : String(err)}). DOM telemetry is attached.`,
+      defects: telemetryDefects,
+      recommendedFixes: []
+    };
+    artifact.visionInspection = inspection;
+    return {
+      ok: false,
+      artifact: serializeScreenshotArtifact(artifact),
+      inspection,
+      pngBuffer: artifact.pngBuffer
+    };
+  }
+}
+async function compareScreenshotsWithVision(params) {
+  const before = getCapturedScreenshot(params.beforeShotId);
+  const after = getCapturedScreenshot(params.afterShotId);
+  if (!before || before.ownerSid !== params.ownerSid || !after || after.ownerSid !== params.ownerSid) {
+    return {
+      ok: false,
+      improved: false,
+      summary: "One or both screenshots were not found for this session.",
+      remainingDefects: ["Missing screenshot artifact for comparison."],
+      telemetryDelta: {
+        overflowBeforePx: 0,
+        overflowAfterPx: 0,
+        errorsBefore: 0,
+        errorsAfter: 0,
+        overlapsBefore: 0,
+        overlapsAfter: 0
+      }
+    };
+  }
+  after.previousShotId = before.shotId;
+  const afterDefects = deriveTelemetryDefects(after.telemetry);
+  const beforeDefects = deriveTelemetryDefects(before.telemetry);
+  const errorsBefore = before.telemetry.consoleErrors.length + before.telemetry.pageErrors.length;
+  const errorsAfter = after.telemetry.consoleErrors.length + after.telemetry.pageErrors.length;
+  const telemetryDelta = {
+    overflowBeforePx: before.telemetry.horizontalOverflowPx,
+    overflowAfterPx: after.telemetry.horizontalOverflowPx,
+    errorsBefore,
+    errorsAfter,
+    overlapsBefore: before.telemetry.overlappingElements.length,
+    overlapsAfter: after.telemetry.overlappingElements.length
+  };
+  if (!params.aiClient) {
+    const improved = afterDefects.length < beforeDefects.length && afterDefects.length === 0;
+    return {
+      ok: false,
+      improved,
+      summary: `DOM comparison: defects changed from ${beforeDefects.length} to ${afterDefects.length}. Multimodal pixel comparison requires GEMINI_API_KEY.`,
+      remainingDefects: afterDefects,
+      telemetryDelta
+    };
+  }
+  try {
+    const res = await generateWithModelFallback({
+      generateContent: (p) => params.aiClient.models.generateContent(p),
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text: [
+                "Compare Image 1 (BEFORE fix) vs Image 2 (AFTER fix).",
+                params.goal ? `Target improvement: ${params.goal}` : "",
+                `Telemetry delta: overflow ${telemetryDelta.overflowBeforePx}px -> ${telemetryDelta.overflowAfterPx}px, errors ${errorsBefore} -> ${errorsAfter}, overlaps ${telemetryDelta.overlapsBefore} -> ${telemetryDelta.overlapsAfter}.`,
+                'Respond ONLY as JSON: {"improved":boolean,"summary":"concise comparison","remainingDefects":["any issue still visible"]}.'
+              ].filter(Boolean).join("\n")
+            },
+            { inlineData: { mimeType: "image/png", data: before.pngBuffer.toString("base64") } },
+            { inlineData: { mimeType: "image/png", data: after.pngBuffer.toString("base64") } }
+          ]
+        }
+      ],
+      systemInstruction: "You are a strict visual regression reviewer comparing before and after PNG screenshots.",
+      tools: void 0,
+      reasoning: "fast",
+      mode: "ask",
+      preferredModelId: params.preferredModelId
+    });
+    const raw = (res.response.text ?? "").trim();
+    const match = raw.match(/\{[\s\S]*\}/);
+    let improved = afterDefects.length === 0 && afterDefects.length <= beforeDefects.length;
+    let summary = raw;
+    let remainingDefects = [...afterDefects];
+    if (match) {
+      try {
+        const parsed = JSON.parse(match[0]);
+        if (typeof parsed.improved === "boolean") improved = parsed.improved && afterDefects.length === 0;
+        if (typeof parsed.summary === "string" && parsed.summary.trim()) summary = parsed.summary.trim();
+        if (Array.isArray(parsed.remainingDefects)) {
+          for (const d of parsed.remainingDefects) {
+            if (typeof d === "string" && d.trim() && !remainingDefects.includes(d.trim())) {
+              remainingDefects.push(d.trim());
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    after.visionInspection = {
+      inspected: true,
+      verdict: remainingDefects.length > 0 ? "defects_found" : "passed",
+      summary,
+      defects: remainingDefects,
+      recommendedFixes: [],
+      modelUsed: res.model.label
+    };
+    return {
+      ok: true,
+      improved,
+      summary,
+      remainingDefects,
+      telemetryDelta
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      improved: false,
+      summary: `Vision comparison failed (${err instanceof Error ? err.message : String(err)}).`,
+      remainingDefects: afterDefects,
+      telemetryDelta
+    };
   }
 }
 
-// server/appBuilder.ts
-import { execFile as execFile6 } from "node:child_process";
+// server/appLauncher.ts
+import { spawn as spawn2 } from "node:child_process";
 import crypto4 from "node:crypto";
 import fs7 from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import path8 from "node:path";
+var activeAppsById = /* @__PURE__ */ new Map();
+var MAX_APP_SESSIONS = 24;
+var APP_IDLE_TTL_MS = 20 * 60 * 1e3;
+function getMimeType(relPath) {
+  const lower = relPath.toLowerCase();
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html; charset=utf-8";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+  if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+  if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+  if (lower.endsWith(".svg")) return "image/svg+xml; charset=utf-8";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "application/octet-stream";
+}
+async function allocateFreeLocalPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => {
+        if (err) reject(err);
+        else resolve(port);
+      });
+    });
+  });
+}
+async function pruneOldLaunchedApps() {
+  const cutoff = Date.now() - APP_IDLE_TTL_MS;
+  for (const [id, sess] of Array.from(activeAppsById.entries())) {
+    if (sess.startedAt < cutoff) {
+      activeAppsById.delete(id);
+      await sess.stop().catch(() => void 0);
+    }
+  }
+  while (activeAppsById.size > MAX_APP_SESSIONS) {
+    const oldestKey = activeAppsById.keys().next().value;
+    if (!oldestKey) break;
+    const old = activeAppsById.get(oldestKey);
+    activeAppsById.delete(oldestKey);
+    await old?.stop().catch(() => void 0);
+  }
+}
+async function shutdownAllLaunchedApps() {
+  const all = Array.from(activeAppsById.values());
+  activeAppsById.clear();
+  await Promise.all(all.map((s) => s.stop().catch(() => void 0)));
+}
+async function waitForHttpHealth(url, childExitedRef, timeoutMs = 12e3) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (childExitedRef.exited) {
+      return {
+        healthy: false,
+        error: `Application process exited prematurely (exit code ${childExitedRef.code ?? "unknown"}).`
+      };
+    }
+    try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 1500);
+      const res = await fetch(url, { method: "GET", signal: controller.signal });
+      clearTimeout(t);
+      return { healthy: res.status < 500, statusCode: res.status };
+    } catch {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  return { healthy: false, error: `Timed out after ${timeoutMs}ms waiting for ${url} to respond.` };
+}
+async function launchWorkspaceApplication(params) {
+  await pruneOldLaunchedApps();
+  for (const [id, existing] of Array.from(activeAppsById.entries())) {
+    if (existing.sandboxSessionId === params.sandboxSessionId) {
+      activeAppsById.delete(id);
+      await existing.stop().catch(() => void 0);
+    }
+  }
+  const files = Array.from(params.filesMap.entries()).map(([p, content]) => ({ path: p, content }));
+  const { sandboxRoot, realSandboxRoot } = await prepareSandboxWorkspace({
+    sessionId: params.sandboxSessionId,
+    workspaceName: params.workspaceName || "workspace",
+    files,
+    folders: params.folders
+  });
+  let resolvedCmd = params.startCommand?.trim() || "";
+  const pkgRaw = params.filesMap.get("package.json");
+  let pkgScripts = {};
+  if (pkgRaw) {
+    try {
+      const parsed = JSON.parse(pkgRaw);
+      if (parsed.scripts && typeof parsed.scripts === "object") pkgScripts = parsed.scripts;
+    } catch {
+    }
+  }
+  const entryHtmlCandidates = [
+    params.entryHtmlPath?.replace(/^\/+/, ""),
+    "dist/index.html",
+    "index.html",
+    "public/index.html",
+    "web/index.html"
+  ].filter((x) => Boolean(x));
+  const staticEntry = entryHtmlCandidates.find((c) => params.filesMap.has(c)) || Array.from(params.filesMap.keys()).find((k) => k.toLowerCase().endsWith(".html")) || "";
+  if (!resolvedCmd) {
+    if (pkgScripts.start && !/\b(nodemon|concurrently)\b/i.test(pkgScripts.start)) {
+      resolvedCmd = "npm start";
+    } else if (params.filesMap.has("server.js")) {
+      resolvedCmd = "node server.js";
+    } else if (params.filesMap.has("server.mjs")) {
+      resolvedCmd = "node server.mjs";
+    } else if (params.filesMap.has("server/index.js")) {
+      resolvedCmd = "node server/index.js";
+    } else if (params.filesMap.has("app.py") && /Flask|FastAPI|uvicorn/i.test(params.filesMap.get("app.py") ?? "")) {
+      resolvedCmd = "python3 app.py";
+    }
+  }
+  const port = await allocateFreeLocalPort();
+  const cleanHealthPath = params.healthPath && params.healthPath.startsWith("/") ? params.healthPath : staticEntry && !resolvedCmd ? `/${staticEntry}` : "/";
+  const appSessionId = `app-${crypto4.randomBytes(6).toString("hex")}`;
+  if (!resolvedCmd) {
+    if (!staticEntry) {
+      return {
+        ok: false,
+        commandLabel: "none",
+        entryPath: "",
+        startupStdout: "",
+        startupStderr: "",
+        error: "No runnable server script (server.js / npm start / app.py) or HTML entry file found to launch."
+      };
+    }
+    const server = http.createServer(async (req, res) => {
+      try {
+        const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+        let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
+        if (!rel || rel.endsWith("/")) rel += staticEntry.split("/").pop() || "index.html";
+        const checked = validateWorkspaceRelativePath(rel, { allowEmpty: true });
+        const safeRel = checked.ok && checked.path ? checked.path : staticEntry;
+        let absPath = resolveConfinedWorkspacePath(sandboxRoot, safeRel);
+        let targetStat = await fs7.stat(absPath).catch(() => null);
+        if (!targetStat || !targetStat.isFile()) {
+          const staticDir = path8.posix.dirname(staticEntry);
+          if (staticDir && staticDir !== ".") {
+            const altRel = `${staticDir}/${safeRel}`;
+            const altAbs = resolveConfinedWorkspacePath(sandboxRoot, altRel);
+            const altStat = await fs7.stat(altAbs).catch(() => null);
+            if (altStat?.isFile()) {
+              absPath = altAbs;
+              targetStat = altStat;
+            }
+          }
+          if (!targetStat || !targetStat.isFile()) {
+            absPath = resolveConfinedWorkspacePath(sandboxRoot, staticEntry);
+            targetStat = await fs7.stat(absPath).catch(() => null);
+          }
+        }
+        if (!targetStat || !targetStat.isFile()) {
+          res.statusCode = 404;
+          res.end("Not found");
+          return;
+        }
+        const realFile = await fs7.realpath(absPath);
+        if (!realFile.startsWith(realSandboxRoot)) {
+          res.statusCode = 403;
+          res.end("Forbidden");
+          return;
+        }
+        const buf = await fs7.readFile(realFile);
+        res.setHeader("Content-Type", getMimeType(realFile));
+        res.statusCode = 200;
+        res.end(buf);
+      } catch {
+        res.statusCode = 500;
+        res.end("Internal preview error");
+      }
+    });
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => resolve());
+    });
+    const url2 = `http://127.0.0.1:${port}${cleanHealthPath}`;
+    const sess2 = {
+      appSessionId,
+      ownerSid: params.ownerSid,
+      sandboxSessionId: params.sandboxSessionId,
+      url: url2,
+      port,
+      kind: "static-http",
+      commandLabel: `Static HTTP (${staticEntry})`,
+      entryPath: staticEntry,
+      startedAt: Date.now(),
+      stdoutTail: `Serving confined workspace at ${url2}`,
+      stderrTail: "",
+      stop: () => new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      })
+    };
+    activeAppsById.set(appSessionId, sess2);
+    return {
+      ok: true,
+      appSessionId,
+      url: url2,
+      port,
+      kind: "static-http",
+      commandLabel: sess2.commandLabel,
+      entryPath: staticEntry,
+      httpStatus: 200,
+      startupStdout: sess2.stdoutTail,
+      startupStderr: ""
+    };
+  }
+  const segs = parseCommandSegments(resolvedCmd);
+  if (segs.length !== 1 || segs[0].redirectOut) {
+    return {
+      ok: false,
+      commandLabel: resolvedCmd,
+      entryPath: staticEntry,
+      startupStdout: "",
+      startupStderr: "",
+      error: `start_command must be a single direct launch command (got "${resolvedCmd}").`
+    };
+  }
+  const seg = segs[0];
+  try {
+    validateArgsForSandbox(seg.cmd, seg.args, sandboxRoot, sandboxRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      commandLabel: resolvedCmd,
+      entryPath: staticEntry,
+      startupStdout: "",
+      startupStderr: "",
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+  const venvInfo = await detectWorkspaceVenv(sandboxRoot);
+  const resolvedBin = await resolveExecutable(seg.cmd, { cwd: sandboxRoot, sandboxRoot });
+  if (!resolvedBin) {
+    return {
+      ok: false,
+      commandLabel: resolvedCmd,
+      entryPath: staticEntry,
+      startupStdout: "",
+      startupStderr: "",
+      error: `Executable "${seg.cmd}" was not found on this machine.`
+    };
+  }
+  const spawnSpec = await buildSafeSpawnCommand(resolvedBin, seg.args);
+  const childEnv = buildSanitizedChildEnv(
+    sandboxRoot,
+    {
+      PORT: String(port),
+      HOST: "127.0.0.1"
+    },
+    {
+      prependedPathEntries: venvInfo ? [venvInfo.binDir] : []
+    }
+  );
+  const child = spawn2(spawnSpec.command, spawnSpec.args, {
+    cwd: sandboxRoot,
+    env: childEnv,
+    windowsHide: true,
+    windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stdoutTail = "";
+  let stderrTail = "";
+  const childExitedRef = { exited: false, code: null };
+  child.stdout?.on("data", (chunk) => {
+    stdoutTail = `${stdoutTail}${chunk.toString("utf8")}`.slice(-4e3);
+  });
+  child.stderr?.on("data", (chunk) => {
+    stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4e3);
+  });
+  child.on("exit", (code) => {
+    childExitedRef.exited = true;
+    childExitedRef.code = code;
+    activeAppsById.delete(appSessionId);
+  });
+  const stopChild = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (child.pid && process.platform !== "win32") {
+      try {
+        process.kill(-child.pid, "SIGTERM");
+      } catch {
+        child.kill("SIGTERM");
+      }
+    } else {
+      child.kill("SIGTERM");
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    if (child.exitCode === null && child.signalCode === null) {
+      if (child.pid && process.platform !== "win32") {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
+    }
+  };
+  const url = `http://127.0.0.1:${port}${cleanHealthPath}`;
+  const health = await waitForHttpHealth(url, childExitedRef, 12e3);
+  if (!health.healthy) {
+    await stopChild();
+    return {
+      ok: false,
+      commandLabel: resolvedCmd,
+      entryPath: staticEntry,
+      httpStatus: health.statusCode,
+      startupStdout: stdoutTail,
+      startupStderr: stderrTail,
+      error: health.error || "Launched server failed health check."
+    };
+  }
+  const sess = {
+    appSessionId,
+    ownerSid: params.ownerSid,
+    sandboxSessionId: params.sandboxSessionId,
+    url,
+    port,
+    kind: "process",
+    commandLabel: resolvedCmd,
+    entryPath: staticEntry || cleanHealthPath,
+    startedAt: Date.now(),
+    stdoutTail,
+    stderrTail,
+    stop: stopChild
+  };
+  activeAppsById.set(appSessionId, sess);
+  return {
+    ok: true,
+    appSessionId,
+    url,
+    port,
+    kind: "process",
+    commandLabel: resolvedCmd,
+    entryPath: sess.entryPath,
+    httpStatus: health.statusCode,
+    startupStdout: stdoutTail,
+    startupStderr: stderrTail
+  };
+}
+
+// server/taskLedger.ts
+function classifyExecutionError(output, command = "") {
+  const lower = `${command}
+${output}`.toLowerCase();
+  if (/cannot find module|module_not_found|modulenotfounderror|no module named|err_module_not_found|could not resolve/.test(lower)) {
+    return {
+      category: "missing_dependency",
+      recoveryHint: "Install missing package or fix relative import path / file extension."
+    };
+  }
+  if (/not recognized as an internal or external command|command not found|enoent.*spawn/.test(lower)) {
+    return {
+      category: "invalid_command",
+      recoveryHint: "Verify executable availability or switch to a cross-platform Node.js / Python alternative."
+    };
+  }
+  if (/no such file or directory|chdir|working directory/.test(lower)) {
+    return {
+      category: "wrong_cwd",
+      recoveryHint: "Check target file path and working_directory via list_directory_tree."
+    };
+  }
+  if (/eacces|eperm|permission denied/.test(lower)) {
+    return {
+      category: "permission",
+      recoveryHint: "Ensure operation stays strictly within permitted workspace paths and sandbox permissions."
+    };
+  }
+  if (/api_key|gemini_api_key|missing.*env|environment variable/.test(lower)) {
+    return {
+      category: "missing_env",
+      recoveryHint: "Read process.env safely on the server and provide .env.example configuration."
+    };
+  }
+  if (/tsconfig|vite\.config|package\.json|json\.parse|syntaxerror.*json/.test(lower)) {
+    return {
+      category: "config_error",
+      recoveryHint: "Inspect and fix malformed project configuration file."
+    };
+  }
+  if (/ts\d{4}|syntaxerror|typeerror.*compile|unexpected token|indentationerror|compilation failed|javac|error:/.test(lower)) {
+    return {
+      category: "compilation_error",
+      recoveryHint: "Run get_compiler_diagnostics and read the failing lines before making a surgical edit."
+    };
+  }
+  if (/econnrefused|enotfound|etimedout|fetch failed|network/.test(lower)) {
+    return {
+      category: "network_failure",
+      recoveryHint: "Confirm server started on expected host/port or guard network calls cleanly."
+    };
+  }
+  if (/win32|posix|sed:|grep:|rm -rf|powershell/.test(lower)) {
+    return {
+      category: "os_incompatibility",
+      recoveryHint: "Use cross-platform Node.js/Python file scripts instead of OS-specific shell utilities."
+    };
+  }
+  return {
+    category: "runtime_error",
+    recoveryHint: "Inspect failing stack trace and source file with read_file_lines, fix logic, and re-test."
+  };
+}
+var AgentTaskLedger = class {
+  constructor(originalRequest) {
+    this.currentStage = "understand";
+    this.completedStages = /* @__PURE__ */ new Set();
+    this.requirements = [];
+    this.filesRead = /* @__PURE__ */ new Set();
+    this.filesCreated = /* @__PURE__ */ new Map();
+    this.filesModified = /* @__PURE__ */ new Map();
+    this.filesDeleted = /* @__PURE__ */ new Map();
+    this.foldersCreated = /* @__PURE__ */ new Set();
+    this.commandsExecuted = [];
+    this.testsPerformed = [];
+    this.errorsEncountered = [];
+    this.screenshots = [];
+    this.errorSeq = 0;
+    this.originalRequest = originalRequest.trim();
+  }
+  setStage(stage) {
+    this.currentStage = stage;
+  }
+  markCompletionFlag(flag) {
+    this.completedStages.add(flag);
+  }
+  upsertRequirements(items) {
+    for (const item of items.slice(0, 15)) {
+      const id = (item.id || "").trim() || `req-${this.requirements.length + 1}`;
+      const existingIdx = this.requirements.findIndex(
+        (r) => r.id === id || r.label.toLowerCase() === item.label.trim().toLowerCase()
+      );
+      const cleanItem = {
+        id,
+        label: item.label.trim(),
+        status: item.status,
+        evidence: item.evidence?.trim() || void 0
+      };
+      if (existingIdx !== -1) {
+        this.requirements[existingIdx] = cleanItem;
+      } else if (cleanItem.label) {
+        this.requirements.push(cleanItem);
+      }
+    }
+  }
+  recordFileRead(filePath) {
+    const clean = filePath.replace(/^\/+/, "");
+    if (clean) this.filesRead.add(clean);
+  }
+  recordFolderCreate(folderPath) {
+    const clean = folderPath.replace(/^\/+|\/+$/g, "");
+    if (clean) this.foldersCreated.add(clean);
+  }
+  recordFileCreate(filePath, purpose) {
+    const clean = filePath.replace(/^\/+/, "");
+    if (!clean) return;
+    this.filesDeleted.delete(clean);
+    this.filesCreated.set(clean, purpose.trim() || `Created ${clean}`);
+    this.completedStages.add("source_generated");
+  }
+  recordFileModify(filePath, changeSummary) {
+    const clean = filePath.replace(/^\/+/, "");
+    if (!clean) return;
+    if (this.filesCreated.has(clean)) {
+      this.filesCreated.set(clean, `${this.filesCreated.get(clean)} (${changeSummary.trim()})`);
+    } else {
+      this.filesModified.set(clean, changeSummary.trim() || `Updated ${clean}`);
+    }
+    this.completedStages.add("source_generated");
+  }
+  recordFileDelete(filePath, reason) {
+    const clean = filePath.replace(/^\/+/, "");
+    if (!clean) return;
+    if (this.filesCreated.has(clean)) {
+      this.filesCreated.delete(clean);
+    } else {
+      this.filesModified.delete(clean);
+      this.filesDeleted.set(clean, reason.trim() || `Removed ${clean}`);
+    }
+  }
+  recordCommandRun(command, cwd, exitCode, outputSummary) {
+    this.commandsExecuted.push({
+      command,
+      cwd: cwd || ".",
+      exitCode,
+      summary: outputSummary.trim().slice(0, 320),
+      timestamp: Date.now()
+    });
+    const lowerCmd = command.toLowerCase();
+    if (exitCode === 0) {
+      if (/\b(npm|yarn|pnpm|pip|pip3)\s+(install|ci|add)\b/.test(lowerCmd)) {
+        this.completedStages.add("dependencies_installed");
+      }
+      if (/\b(tsc|javac|gcc|g\+\+|clang|clang\+\+|py_compile)\b/.test(lowerCmd)) {
+        this.completedStages.add("compiled");
+      }
+      if (/\b(npm\s+run\s+build|vite\s+build|gradle\s+assemble|build)\b/.test(lowerCmd)) {
+        this.completedStages.add("built");
+      }
+      for (const err of this.errorsEncountered) {
+        if (!err.resolved) {
+          err.resolved = true;
+          err.resolution = `Resolved \u2014 "${command}" exited 0`;
+        }
+      }
+    } else {
+      const classified = classifyExecutionError(outputSummary, command);
+      this.errorsEncountered.push({
+        id: `err-${++this.errorSeq}`,
+        category: classified.category,
+        message: `${command}: ${outputSummary.slice(0, 180)}`,
+        resolved: false,
+        timestamp: Date.now()
+      });
+    }
+  }
+  recordTestRun(command, passed, outputSummary) {
+    this.testsPerformed.push({
+      command,
+      passed,
+      outputSummary: outputSummary.trim().slice(0, 320),
+      timestamp: Date.now()
+    });
+    if (passed) {
+      this.completedStages.add("tested");
+      for (const err of this.errorsEncountered) {
+        if (!err.resolved) {
+          err.resolved = true;
+          err.resolution = `Verified resolved by passing test "${command}"`;
+        }
+      }
+    } else {
+      const classified = classifyExecutionError(outputSummary, command);
+      this.errorsEncountered.push({
+        id: `err-${++this.errorSeq}`,
+        category: classified.category,
+        message: `Test "${command}" failed: ${outputSummary.slice(0, 180)}`,
+        resolved: false,
+        timestamp: Date.now()
+      });
+    }
+  }
+  recordError(category, message) {
+    this.errorsEncountered.push({
+      id: `err-${++this.errorSeq}`,
+      category,
+      message: message.trim().slice(0, 260),
+      resolved: false,
+      timestamp: Date.now()
+    });
+  }
+  recordScreenshot(entry) {
+    const existingIdx = this.screenshots.findIndex((s) => s.id === entry.id);
+    if (existingIdx !== -1) {
+      this.screenshots[existingIdx] = entry;
+    } else {
+      this.screenshots.push(entry);
+    }
+  }
+  recordVisionInspection(shotId, inspectionSummary, defects, verdict) {
+    this.completedStages.add("visually_inspected");
+    const target = this.screenshots.find((s) => s.id === shotId);
+    if (target) {
+      target.inspectionSummary = inspectionSummary;
+      target.defects = defects;
+      target.verdict = verdict;
+    }
+    if (verdict === "needs_fix" && defects.length > 0) {
+      this.recordError("visual_defect", `${shotId}: ${defects[0]}`);
+    } else if (verdict === "pass") {
+      for (const err of this.errorsEncountered) {
+        if (!err.resolved && err.category === "visual_defect") {
+          err.resolved = true;
+          err.resolution = `Confirmed resolved in screenshot ${shotId}`;
+        }
+      }
+    }
+  }
+  toContextSnapshot() {
+    const reqLines = this.requirements.length > 0 ? this.requirements.map((r) => `  - [${r.status}] ${r.label}${r.evidence ? ` (${r.evidence})` : ""}`).join("\n") : "  - (derived from user request \u2014 keep verifying all user requirements)";
+    const unresolvedErrors = this.errorsEncountered.filter((e) => !e.resolved);
+    const inspectedShots = this.screenshots.filter((s) => s.verdict && s.verdict !== "uninspected");
+    return [
+      "=== PERSISTENT TASK LEDGER ===",
+      `Original Request: ${this.originalRequest.slice(0, 300)}`,
+      `Current Stage: ${this.currentStage} | Completed Milestones: ${Array.from(this.completedStages).join(", ") || "none"}`,
+      `Files Read (${this.filesRead.size}): ${Array.from(this.filesRead).slice(-12).join(", ") || "none"}`,
+      `Files Created (${this.filesCreated.size}): ${Array.from(this.filesCreated.keys()).slice(-12).join(", ") || "none"}`,
+      `Files Modified (${this.filesModified.size}): ${Array.from(this.filesModified.keys()).slice(-12).join(", ") || "none"}`,
+      `Commands (${this.commandsExecuted.length}), Tests (${this.testsPerformed.length}), Screenshots (${this.screenshots.length}, Vision-Inspected: ${inspectedShots.length})`,
+      `Requirements:
+${reqLines}`,
+      unresolvedErrors.length > 0 ? `Unresolved Errors (${unresolvedErrors.length}): ${unresolvedErrors.map((e) => `[${e.category}] ${e.message}`).join(" | ")}` : ""
+    ].filter(Boolean).join("\n");
+  }
+  buildVerifiedChangeReport() {
+    const unresolvedIssues = this.errorsEncountered.filter((e) => !e.resolved).map((e) => `[${e.category}] ${e.message}`);
+    return {
+      originalRequest: this.originalRequest,
+      currentStage: this.currentStage,
+      completedStages: Array.from(this.completedStages),
+      requirements: [...this.requirements],
+      filesCreated: Array.from(this.filesCreated.entries()).map(([path12, purpose]) => ({
+        path: path12,
+        purpose
+      })),
+      filesModified: Array.from(this.filesModified.entries()).map(([path12, change]) => ({
+        path: path12,
+        change
+      })),
+      filesDeleted: Array.from(this.filesDeleted.entries()).map(([path12, reason]) => ({
+        path: path12,
+        reason
+      })),
+      foldersCreated: Array.from(this.foldersCreated).sort(),
+      commandsExecuted: [...this.commandsExecuted],
+      testsPerformed: [...this.testsPerformed],
+      screenshotsCount: this.screenshots.length,
+      visionInspectionsCount: this.screenshots.filter(
+        (s) => s.verdict && s.verdict !== "uninspected"
+      ).length,
+      errorsRecovered: this.errorsEncountered.filter((e) => e.resolved).length,
+      outstandingIssues: unresolvedIssues
+    };
+  }
+};
+
+// server/appBuilder.ts
+import { execFile as execFile6 } from "node:child_process";
+import crypto5 from "node:crypto";
+import fs8 from "node:fs/promises";
 import os5 from "node:os";
-import path7 from "node:path";
+import path9 from "node:path";
 import { promisify as promisify6 } from "node:util";
 import JSZip from "jszip";
 var execFileAsync6 = promisify6(execFile6);
-var BUILDS_ROOT = path7.join(os5.tmpdir(), "hce-builds");
+var BUILDS_ROOT = path9.join(os5.tmpdir(), "hce-builds");
 function sanitizeSlug(raw, fallback = "hce-app") {
   const cleaned = (raw || fallback).trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
   return cleaned || fallback;
@@ -5711,13 +8228,13 @@ function validateAndNormalizePackageId(raw, appSlug) {
 }
 function resolveSafeBuildArtifactPath(buildId, filename) {
   if (!/^[a-f0-9]{16,32}$/.test(buildId)) return null;
-  const baseName = path7.basename(filename);
+  const baseName = path9.basename(filename);
   if (baseName !== filename || !/^[A-Za-z0-9._-]+$/.test(baseName)) return null;
-  const baseDir = path7.resolve(BUILDS_ROOT);
-  const buildDir = path7.resolve(baseDir, buildId);
-  if (!buildDir.startsWith(baseDir + path7.sep)) return null;
-  const resolvedFile = path7.resolve(buildDir, baseName);
-  if (!resolvedFile.startsWith(buildDir + path7.sep)) return null;
+  const baseDir = path9.resolve(BUILDS_ROOT);
+  const buildDir = path9.resolve(baseDir, buildId);
+  if (!buildDir.startsWith(baseDir + path9.sep)) return null;
+  const resolvedFile = path9.resolve(buildDir, baseName);
+  if (!resolvedFile.startsWith(buildDir + path9.sep)) return null;
   return resolvedFile;
 }
 function sanitizeAppDisplayName(raw) {
@@ -5731,16 +8248,16 @@ async function validatePythonFiles(fileMap, tempDir) {
     ([p]) => p.toLowerCase().endsWith(".py")
   );
   if (pyEntries.length === 0) return { errors, diagnostics };
-  const pyCheckRoot = path7.join(tempDir, "pycheck");
-  await fs7.mkdir(pyCheckRoot, { recursive: true });
+  const pyCheckRoot = path9.join(tempDir, "pycheck");
+  await fs8.mkdir(pyCheckRoot, { recursive: true });
   const pyResolved = await resolveExecutable("python3");
   if (!pyResolved) {
     return { errors, diagnostics };
   }
   for (const [relPath, content] of pyEntries.slice(0, 30)) {
     const dest = resolveConfinedWorkspacePath(pyCheckRoot, relPath);
-    await fs7.mkdir(path7.dirname(dest), { recursive: true });
-    await fs7.writeFile(dest, content, "utf8");
+    await fs8.mkdir(path9.dirname(dest), { recursive: true });
+    await fs8.writeFile(dest, content, "utf8");
     try {
       const spec = await buildSafeSpawnCommand(pyResolved, ["-m", "py_compile", dest]);
       await execFileAsync6(spec.command, spec.args, {
@@ -5750,7 +8267,7 @@ async function validatePythonFiles(fileMap, tempDir) {
       });
     } catch (err) {
       const stderr = err.stderr || String(err);
-      const normalized = stderr.replace(pyCheckRoot + path7.sep, "");
+      const normalized = stderr.replace(pyCheckRoot + path9.sep, "");
       errors.push(`${relPath}: ${normalized.trim()}`);
       diagnostics.push(...parseCompilerDiagnostics(normalized));
     }
@@ -6265,10 +8782,10 @@ async function buildDeliverablePackage(params) {
       diagnostics: []
     };
   }
-  const buildId = crypto4.randomBytes(10).toString("hex");
-  const buildDir = path7.join(BUILDS_ROOT, buildId);
-  await fs7.mkdir(buildDir, { recursive: true });
-  const workTmp = await fs7.mkdtemp(path7.join(os5.tmpdir(), "hce-compile-"));
+  const buildId = crypto5.randomBytes(10).toString("hex");
+  const buildDir = path9.join(BUILDS_ROOT, buildId);
+  await fs8.mkdir(buildDir, { recursive: true });
+  const workTmp = await fs8.mkdtemp(path9.join(os5.tmpdir(), "hce-compile-"));
   try {
     const pyCheck = await validatePythonFiles(validatedFilesMap, workTmp);
     if (pyCheck.errors.length > 0) {
@@ -6314,8 +8831,8 @@ async function buildDeliverablePackage(params) {
       if (hasGradle && gradleResolved) {
         for (const [rel, content] of bundleMap.entries()) {
           const dest = resolveConfinedWorkspacePath(workTmp, rel);
-          await fs7.mkdir(path7.dirname(dest), { recursive: true });
-          await fs7.writeFile(dest, content, "utf8");
+          await fs8.mkdir(path9.dirname(dest), { recursive: true });
+          await fs8.writeFile(dest, content, "utf8");
         }
         try {
           const androidExtraEnv = {};
@@ -6333,11 +8850,11 @@ async function buildDeliverablePackage(params) {
             windowsVerbatimArguments: gradleSpec.windowsVerbatimArguments,
             env: buildSanitizedChildEnv(workTmp, androidExtraEnv)
           });
-          const apkCandidate = path7.join(workTmp, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
-          const apkBytes = await fs7.readFile(apkCandidate);
+          const apkCandidate = path9.join(workTmp, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
+          const apkBytes = await fs8.readFile(apkCandidate);
           filename = `${appSlug}-debug.apk`;
-          const outFile2 = path7.join(buildDir, filename);
-          await fs7.writeFile(outFile2, apkBytes);
+          const outFile2 = path9.join(buildDir, filename);
+          await fs8.writeFile(outFile2, apkBytes);
           compiledBinary = true;
           summary = `Compiled native Android debug APK (${filename}) via Gradle.`;
           instructions = "Transfer app-debug.apk to an Android device (enable Install unknown apps) or drag onto an Android Emulator.";
@@ -6411,8 +8928,8 @@ async function buildDeliverablePackage(params) {
       zip.file(checkedEntry.path, content);
     }
     const zipBytes = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
-    const outFile = path7.join(buildDir, filename);
-    await fs7.writeFile(outFile, zipBytes);
+    const outFile = path9.join(buildDir, filename);
+    await fs8.writeFile(outFile, zipBytes);
     return {
       ok: true,
       errors: [],
@@ -6430,14 +8947,14 @@ async function buildDeliverablePackage(params) {
       }
     };
   } finally {
-    await fs7.rm(workTmp, { recursive: true, force: true }).catch(() => void 0);
+    await fs8.rm(workTmp, { recursive: true, force: true }).catch(() => void 0);
   }
 }
 async function buildHcePythonDesktopInstallerKit(appOrigin) {
   const safeOrigin = appOrigin && /^https?:\/\//i.test(appOrigin) ? appOrigin : "http://localhost:3000";
-  const buildId = crypto4.randomBytes(10).toString("hex");
-  const buildDir = path7.join(BUILDS_ROOT, buildId);
-  await fs7.mkdir(buildDir, { recursive: true });
+  const buildId = crypto5.randomBytes(10).toString("hex");
+  const buildDir = path9.join(BUILDS_ROOT, buildId);
+  await fs8.mkdir(buildDir, { recursive: true });
   const launcherPy = `#!/usr/bin/env python3
 """Hafiz Code Editor (HCE) \u2014 Python Desktop Application Launcher."""
 import os
@@ -6614,7 +9131,7 @@ Option 3 (Browser Direct Desktop Install):
   zip.file("README.txt", readme);
   const filename = "HafizCodeEditor-Desktop-Python-Kit.zip";
   const bytes = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
-  await fs7.writeFile(path7.join(buildDir, filename), bytes);
+  await fs8.writeFile(path9.join(buildDir, filename), bytes);
   return {
     id: `deliv-${buildId}`,
     buildId,
@@ -6626,6 +9143,138 @@ Option 3 (Browser Direct Desktop Install):
     summary: "Generated Hafiz Code Editor (HCE) Python Desktop Launcher, Desktop Shortcut Installer, and PyInstaller .exe build kit.",
     instructions: "Extract the ZIP and run `python install_desktop_shortcut.py` to install Hafiz Code Editor onto your Desktop immediately, or run `build_windows_exe.bat` to compile `HafizCodeEditor.exe`."
   };
+}
+
+// server/buildModeEngine.ts
+function resolveAgentSandboxSessionId(sessionSid, workspaceName, buildMode) {
+  const cleanSid = (sessionSid || "default").trim() || "default";
+  const cleanWs = (workspaceName || "workspace").trim().replace(/[^A-Za-z0-9._-]/g, "_") || "workspace";
+  return buildMode ? `${cleanSid}:agent-build:${cleanWs}` : `${cleanSid}:agent-verify:${cleanWs}`;
+}
+function classifyBuildModeCommand(params) {
+  if (!params.requiresApprovalInReviewMode) {
+    return {
+      executeImmediately: true,
+      reason: "Read-only command."
+    };
+  }
+  if (!params.buildMode) {
+    return {
+      executeImmediately: false,
+      reason: params.reviewReason
+    };
+  }
+  const segments = parseCommandSegments(params.command);
+  for (const seg of segments) {
+    if (seg.cmd === "git") {
+      const sub = (seg.args[0] ?? "").toLowerCase();
+      if (sub === "push" || sub === "remote") {
+        return {
+          executeImmediately: false,
+          reason: `Git "${sub}" modifies remote repository settings or branches and still requires user permission.`
+        };
+      }
+    }
+  }
+  return {
+    executeImmediately: true,
+    reason: "Autonomous execution enabled in Build Mode (confined to workspace sandbox)."
+  };
+}
+function syncSandboxCommandChangesToProposals(params) {
+  const next = [...params.proposals];
+  const defaultStatus = params.buildMode ? "approved" : "pending";
+  let seq = 1;
+  for (const folder of params.createdFolders) {
+    const cleanFolder = folder.replace(/^\/+|\/+$/g, "");
+    if (!cleanFolder) continue;
+    const exists = next.some(
+      (p) => p.action === "create_folder" && p.path.replace(/^\/+|\/+$/g, "") === cleanFolder
+    );
+    if (!exists) {
+      next.push({
+        id: params.createProposalId(seq++),
+        action: "create_folder",
+        path: cleanFolder,
+        isWorkspaceRoot: false,
+        rationale: "Folder created by build command",
+        originalContent: "",
+        proposedContent: "",
+        status: defaultStatus
+      });
+    }
+  }
+  for (const file of params.updatedFiles) {
+    const cleanPath = file.path.replace(/^\/+/, "");
+    if (!cleanPath) continue;
+    if (cleanPath === "node_modules" || cleanPath.startsWith("node_modules/") || cleanPath === ".venv" || cleanPath.startsWith(".venv/") || cleanPath.includes("/node_modules/") || cleanPath.includes("/.venv/") || cleanPath.includes("/__pycache__/")) {
+      continue;
+    }
+    const base = params.baseFilesMap.get(cleanPath);
+    const existingCreateIdx = next.findIndex(
+      (p) => p.action === "create" && p.path === cleanPath
+    );
+    const existingEditIdx = next.findIndex(
+      (p) => p.action === "edit" && p.path === cleanPath
+    );
+    if (base) {
+      if (base.content === file.content) continue;
+      if (existingEditIdx !== -1) {
+        next[existingEditIdx] = {
+          ...next[existingEditIdx],
+          proposedContent: file.content
+        };
+      } else {
+        next.push({
+          id: params.createProposalId(seq++),
+          action: "edit",
+          path: cleanPath,
+          rationale: "Updated by build command",
+          originalContent: base.content,
+          proposedContent: file.content,
+          status: defaultStatus
+        });
+      }
+    } else if (existingCreateIdx !== -1) {
+      next[existingCreateIdx] = {
+        ...next[existingCreateIdx],
+        proposedContent: file.content
+      };
+    } else {
+      next.push({
+        id: params.createProposalId(seq++),
+        action: "create",
+        path: cleanPath,
+        rationale: "Generated by build command",
+        originalContent: "",
+        proposedContent: file.content,
+        status: defaultStatus
+      });
+    }
+  }
+  for (const del of params.deletedPaths) {
+    const cleanDel = del.replace(/^\/+/, "");
+    if (!cleanDel) continue;
+    if (cleanDel.startsWith("node_modules/") || cleanDel.startsWith(".venv/")) {
+      continue;
+    }
+    const base = params.baseFilesMap.get(cleanDel);
+    if (base) {
+      const alreadyDeleted = next.some((p) => p.action === "delete" && p.path === cleanDel);
+      if (!alreadyDeleted) {
+        next.push({
+          id: params.createProposalId(seq++),
+          action: "delete",
+          path: cleanDel,
+          rationale: "Deleted by build command",
+          originalContent: base.content,
+          proposedContent: "",
+          status: defaultStatus
+        });
+      }
+    }
+  }
+  return next;
 }
 
 // server/agentTrainingKnowledge.ts
@@ -6781,6 +9430,91 @@ var readFileLinesTool = {
     }
   }
 };
+var readFileTool = {
+  name: "read_file",
+  description: "Read a workspace file intelligently with automatic chunking/range support and extracted symbol index for large files.",
+  category: "file",
+  permission: "read_only",
+  declaration: {
+    name: "read_file",
+    description: "Read a workspace file intelligently with automatic chunking/range support and extracted symbol index for large files.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Workspace-relative file path." },
+        start_line: { type: Type.INTEGER, description: "Optional 1-based start line for large files." },
+        end_line: { type: Type.INTEGER, description: "Optional 1-based end line for large files." }
+      },
+      required: ["path"]
+    }
+  }
+};
+var getFileMetadataTool = {
+  name: "get_file_metadata",
+  description: "Get line count, byte size, detected language, and top-level symbols (functions/classes/routes/exports) of a file without loading all lines.",
+  category: "analysis",
+  permission: "read_only",
+  declaration: {
+    name: "get_file_metadata",
+    description: "Get line count, byte size, detected language, and top-level symbols (functions/classes/routes/exports) of a file without loading all lines.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Workspace-relative file path." }
+      },
+      required: ["path"]
+    }
+  }
+};
+var inspectProjectStructureTool = {
+  name: "inspect_project_structure",
+  description: "Analyze the project architecture: detected languages/stacks, manifests (package.json, requirements.txt, etc.), entry points, UI files, test files, and top-level directory breakdown.",
+  category: "analysis",
+  permission: "read_only",
+  declaration: {
+    name: "inspect_project_structure",
+    description: "Analyze the project architecture: detected languages/stacks, manifests (package.json, requirements.txt, etc.), entry points, UI files, test files, and top-level directory breakdown.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {}
+    }
+  }
+};
+var searchSymbolsTool = {
+  name: "search_symbols",
+  description: "Search functions, classes, components, interfaces, types, and methods across the workspace by symbol name.",
+  category: "analysis",
+  permission: "read_only",
+  declaration: {
+    name: "search_symbols",
+    description: "Search functions, classes, components, interfaces, types, and methods across the workspace by symbol name.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "Optional substring filter for symbol name (empty lists all symbols)." },
+        file_path: { type: Type.STRING, description: "Optional single workspace file path to restrict symbol search." }
+      }
+    }
+  }
+};
+var findReferencesTool = {
+  name: "find_references",
+  description: "Find all whole-identifier usages/references of a symbol across workspace source files.",
+  category: "analysis",
+  permission: "read_only",
+  declaration: {
+    name: "find_references",
+    description: "Find all whole-identifier usages/references of a symbol across workspace source files.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: { type: Type.STRING, description: "Exact identifier/symbol name to locate references for." },
+        file_extension_filter: { type: Type.STRING, description: 'Optional comma-separated extensions, e.g. "ts,tsx".' }
+      },
+      required: ["symbol"]
+    }
+  }
+};
 var proposeCreateFolderTool = {
   name: "propose_create_folder",
   description: 'Create/initialize a workspace root folder (when no workspace folder is open yet) or create a project subfolder (e.g. "src/components", "server/routes"). Use this at the start of new project builds unless the user requested no folders.',
@@ -6916,6 +9650,158 @@ var getCompilerDiagnosticsTool = {
     parameters: {
       type: Type.OBJECT,
       properties: {}
+    }
+  }
+};
+var launchApplicationTool = {
+  name: "launch_application",
+  description: "Launch the workspace application in an isolated sandbox on a local port (auto-detects Node/Express/Python server or serves static web entry cleanly), waits for HTTP readiness, and returns its live URL and startup logs.",
+  category: "preview",
+  permission: "auto_safe",
+  declaration: {
+    name: "launch_application",
+    description: "Launch the workspace application in an isolated sandbox on a local port (auto-detects Node/Express/Python server or serves static web entry cleanly), waits for HTTP readiness, and returns its live URL and startup logs.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        start_command: { type: Type.STRING, description: 'Optional explicit command (e.g. "node server.js", "npm start", "python3 app.py").' },
+        entry_html_path: { type: Type.STRING, description: 'Optional HTML entry path (e.g. "dist/index.html" or "index.html").' },
+        health_path: { type: Type.STRING, description: 'Optional health check HTTP path starting with "/" (default "/").' }
+      }
+    }
+  }
+};
+var openApplicationPreviewTool = {
+  name: "open_application_preview",
+  description: "Sync workspace web files to an isolated HCE live preview session and return its ready preview URL and file count.",
+  category: "preview",
+  permission: "auto_safe",
+  declaration: {
+    name: "open_application_preview",
+    description: "Sync workspace web files to an isolated HCE live preview session and return its ready preview URL and file count.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        entry_path: { type: Type.STRING, description: 'Optional HTML entry path (default "index.html").' }
+      }
+    }
+  }
+};
+var captureViewportScreenshotTool = {
+  name: "capture_viewport_screenshot",
+  description: "Capture a real Chromium viewport screenshot PNG of the running application or staged HTML entry alongside live DOM/console/pageerror/overflow/overlap telemetry.",
+  category: "preview",
+  permission: "read_only",
+  declaration: {
+    name: "capture_viewport_screenshot",
+    description: "Capture a real Chromium viewport screenshot PNG of the running application or staged HTML entry alongside live DOM/console/pageerror/overflow/overlap telemetry.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_url: { type: Type.STRING, description: "Optional live URL returned by launch_application." },
+        entry_path: { type: Type.STRING, description: "Optional HTML entry path (used if target_url omitted)." },
+        viewport_width: { type: Type.INTEGER, description: "Viewport width in pixels (default 1280)." },
+        viewport_height: { type: Type.INTEGER, description: "Viewport height in pixels (default 800)." },
+        label: { type: Type.STRING, description: 'Short label for this screenshot (e.g. "Desktop home before fix").' },
+        wait_for_selector: { type: Type.STRING, description: "Optional CSS selector to wait for before capture." }
+      }
+    }
+  }
+};
+var captureFullPageScreenshotTool = {
+  name: "capture_full_page_screenshot",
+  description: "Capture a full-page scrollable PNG screenshot in headless Chromium plus live DOM/console/overflow telemetry.",
+  category: "preview",
+  permission: "read_only",
+  declaration: {
+    name: "capture_full_page_screenshot",
+    description: "Capture a full-page scrollable PNG screenshot in headless Chromium plus live DOM/console/overflow telemetry.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_url: { type: Type.STRING, description: "Optional live URL returned by launch_application." },
+        entry_path: { type: Type.STRING, description: "Optional HTML entry path (used if target_url omitted)." },
+        viewport_width: { type: Type.INTEGER, description: "Viewport width in pixels (default 1440)." },
+        viewport_height: { type: Type.INTEGER, description: "Viewport height in pixels (default 900)." },
+        label: { type: Type.STRING, description: "Short label for this full-page capture." }
+      }
+    }
+  }
+};
+var captureResponsiveScreenshotsTool = {
+  name: "capture_responsive_screenshots",
+  description: "Capture desktop (1440x900), tablet (768x1024), and mobile (390x844) PNG screenshots plus DOM/overflow/overlap telemetry in one Chromium session.",
+  category: "preview",
+  permission: "read_only",
+  declaration: {
+    name: "capture_responsive_screenshots",
+    description: "Capture desktop (1440x900), tablet (768x1024), and mobile (390x844) PNG screenshots plus DOM/overflow/overlap telemetry in one Chromium session.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_url: { type: Type.STRING, description: "Optional live URL returned by launch_application." },
+        entry_path: { type: Type.STRING, description: "Optional HTML entry path." },
+        full_page: { type: Type.BOOLEAN, description: "Capture full scrollable page at each viewport (default true)." },
+        label_prefix: { type: Type.STRING, description: 'Optional label prefix (e.g. "Initial build" or "After fix").' }
+      }
+    }
+  }
+};
+var inspectScreenshotTool = {
+  name: "inspect_screenshot",
+  description: "Inspect an actual captured PNG screenshot (by shot_id) with multimodal vision + DOM telemetry to detect layout overlap, overflow, contrast, broken assets, or visual bugs.",
+  category: "preview",
+  permission: "read_only",
+  declaration: {
+    name: "inspect_screenshot",
+    description: "Inspect an actual captured PNG screenshot (by shot_id) with multimodal vision + DOM telemetry to detect layout overlap, overflow, contrast, broken assets, or visual bugs.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        shot_id: { type: Type.STRING, description: "The shotId returned by a screenshot capture tool." },
+        question: { type: Type.STRING, description: "Optional specific UI aspect or defect to verify." }
+      },
+      required: ["shot_id"]
+    }
+  }
+};
+var compareScreenshotsTool = {
+  name: "compare_screenshots",
+  description: "Compare a before_shot_id and after_shot_id visually and via DOM telemetry to verify a UI fix resolved defects without regressions.",
+  category: "preview",
+  permission: "read_only",
+  declaration: {
+    name: "compare_screenshots",
+    description: "Compare a before_shot_id and after_shot_id visually and via DOM telemetry to verify a UI fix resolved defects without regressions.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        before_shot_id: { type: Type.STRING, description: "shotId before the fix." },
+        after_shot_id: { type: Type.STRING, description: "shotId after the fix." },
+        goal: { type: Type.STRING, description: "Visual defect or improvement that was targeted." }
+      },
+      required: ["before_shot_id", "after_shot_id"]
+    }
+  }
+};
+var inspectElementTool = {
+  name: "inspect_element",
+  description: "Query live computed styles, bounding boxes, visibility, and viewport overflow status for a CSS selector in headless Chromium.",
+  category: "preview",
+  permission: "read_only",
+  declaration: {
+    name: "inspect_element",
+    description: "Query live computed styles, bounding boxes, visibility, and viewport overflow status for a CSS selector in headless Chromium.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        selector: { type: Type.STRING, description: 'CSS selector to inspect (e.g. "header", ".nav-bar", "#submit-btn").' },
+        target_url: { type: Type.STRING, description: "Optional live URL from launch_application." },
+        entry_path: { type: Type.STRING, description: "Optional HTML entry path if target_url omitted." },
+        viewport_width: { type: Type.INTEGER, description: "Optional viewport width (default 1280)." },
+        viewport_height: { type: Type.INTEGER, description: "Optional viewport height (default 800)." }
+      },
+      required: ["selector"]
     }
   }
 };
@@ -7274,26 +10160,233 @@ var verifyWorkspaceProjectTool = {
     }
   }
 };
+var editFileLinesTool = {
+  name: "edit_file_lines",
+  description: "Surgically replace a specific range of 1-based lines (start_line to end_line) in an existing file with replacement_content without modifying or overwriting the rest of the file.",
+  category: "file",
+  permission: "approval_required",
+  declaration: {
+    name: "edit_file_lines",
+    description: "Surgically replace a specific range of 1-based lines (start_line to end_line) in an existing file with replacement_content without modifying or overwriting the rest of the file.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Workspace-relative file path." },
+        start_line: { type: Type.INTEGER, description: "1-based starting line number to replace." },
+        end_line: { type: Type.INTEGER, description: "1-based ending line number (inclusive) to replace." },
+        replacement_content: {
+          type: Type.STRING,
+          description: "New code/text lines to insert in place of the specified range."
+        },
+        rationale: { type: Type.STRING, description: "Concise explanation of the edit." }
+      },
+      required: ["path", "start_line", "end_line", "replacement_content"]
+    }
+  }
+};
+var appendFileContentTool = {
+  name: "append_file_content",
+  description: "Append code/content to the end of a file (or create the file if it does not exist yet). Essential for constructing very large files of thousands of lines section-by-section without truncation.",
+  category: "file",
+  permission: "approval_required",
+  declaration: {
+    name: "append_file_content",
+    description: "Append code/content to the end of a file (or create the file if it does not exist yet). Essential for constructing very large files of thousands of lines section-by-section without truncation.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Workspace-relative file path." },
+        content: {
+          type: Type.STRING,
+          description: "Code or text content to append to the end of the file."
+        },
+        rationale: { type: Type.STRING, description: "Concise explanation of why this section is appended." }
+      },
+      required: ["path", "content"]
+    }
+  }
+};
+var deployToFreeHostingTool = {
+  name: "deploy_to_free_hosting",
+  description: "Configure and host the user project on free website hosting platforms (HCE Live Server Preview, GitHub Pages, Vercel, Netlify, Cloudflare Pages, Firebase Hosting, Render, or Surge) and provide the user with the direct live URL to their website.",
+  category: "build",
+  permission: "auto_safe",
+  declaration: {
+    name: "deploy_to_free_hosting",
+    description: "Configure and host the user project on free website hosting platforms (HCE Live Server Preview, GitHub Pages, Vercel, Netlify, Cloudflare Pages, Firebase Hosting, Render, or Surge) and provide the user with the direct live URL to their website.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        provider: {
+          type: Type.STRING,
+          description: 'Free hosting platform: "hce-live-preview", "github-pages", "vercel", "netlify", "cloudflare-pages", "firebase-hosting", "render", or "surge".'
+        },
+        project_name: {
+          type: Type.STRING,
+          description: 'Project or subdomain name (e.g. "school-mgmt-app").'
+        },
+        build_output_dir: {
+          type: Type.STRING,
+          description: 'Build output or static directory (defaults to "." or "dist").'
+        }
+      },
+      required: ["provider"]
+    }
+  }
+};
+var insertCodeTool = {
+  name: "insert_code",
+  description: "Insert code at a 1-based line number or before/after an anchor snippet without rewriting the entire file.",
+  category: "file",
+  permission: "approval_required",
+  declaration: {
+    name: "insert_code",
+    description: "Insert code at a 1-based line number or before/after an anchor snippet without rewriting the entire file.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Workspace-relative file path." },
+        code_to_insert: { type: Type.STRING, description: "Code snippet to insert." },
+        line_number: { type: Type.INTEGER, description: 'Optional 1-based line number to insert before (or after with position="after").' },
+        anchor_text: { type: Type.STRING, description: "Optional unique existing snippet to anchor insertion." },
+        position: { type: Type.STRING, description: '"before" or "after" (default "before" for line_number, "after" for anchor_text).' },
+        rationale: { type: Type.STRING, description: "Concise reason for this insertion." }
+      },
+      required: ["path", "code_to_insert"]
+    }
+  }
+};
+var replaceTextTool = {
+  name: "replace_text",
+  description: "Replace an exact text snippet (or all exact occurrences when replace_all=true) in an existing file safely.",
+  category: "file",
+  permission: "approval_required",
+  declaration: {
+    name: "replace_text",
+    description: "Replace an exact text snippet (or all exact occurrences when replace_all=true) in an existing file safely.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Workspace-relative file path." },
+        old_text: { type: Type.STRING, description: "Exact existing text to replace." },
+        new_text: { type: Type.STRING, description: "Replacement text." },
+        replace_all: { type: Type.BOOLEAN, description: "Set true to replace multiple exact matches in this file." },
+        rationale: { type: Type.STRING, description: "Concise explanation." }
+      },
+      required: ["path", "old_text", "new_text"]
+    }
+  }
+};
+var editSymbolTool = {
+  name: "edit_symbol",
+  description: "Surgically replace only a specific function, class, component, interface, or method block by symbol name in large files while leaving all other lines untouched.",
+  category: "file",
+  permission: "approval_required",
+  declaration: {
+    name: "edit_symbol",
+    description: "Surgically replace only a specific function, class, component, interface, or method block by symbol name in large files while leaving all other lines untouched.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Workspace-relative file path." },
+        symbol_name: { type: Type.STRING, description: "Exact symbol/function/class name to replace." },
+        replacement_code: { type: Type.STRING, description: "Complete updated definition for that symbol." },
+        rationale: { type: Type.STRING, description: "Concise explanation." }
+      },
+      required: ["path", "symbol_name", "replacement_code"]
+    }
+  }
+};
+var renameSymbolTool = {
+  name: "rename_symbol",
+  description: "Safely rename an identifier/symbol across all matching workspace source files using whole-word boundary matching.",
+  category: "file",
+  permission: "approval_required",
+  declaration: {
+    name: "rename_symbol",
+    description: "Safely rename an identifier/symbol across all matching workspace source files using whole-word boundary matching.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        old_name: { type: Type.STRING, description: "Current identifier name." },
+        new_name: { type: Type.STRING, description: "New identifier name." },
+        file_extension_filter: { type: Type.STRING, description: 'Optional extensions, e.g. "ts,tsx".' },
+        rationale: { type: Type.STRING, description: "Concise explanation." }
+      },
+      required: ["old_name", "new_name"]
+    }
+  }
+};
+var updateTaskLedgerTool = {
+  name: "update_task_ledger",
+  description: "Update the persistent task state ledger with extracted requirements, completed requirements, or current engineering stage so progress never gets lost across turns.",
+  category: "planning",
+  permission: "auto_safe",
+  declaration: {
+    name: "update_task_ledger",
+    description: "Update the persistent task state ledger with extracted requirements, completed requirements, or current engineering stage so progress never gets lost across turns.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        requirements: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "List of user requirement labels to track."
+        },
+        completed_requirement: {
+          type: Type.STRING,
+          description: "Requirement label to mark completed with current evidence."
+        },
+        stage: {
+          type: Type.STRING,
+          description: "Current workflow stage (intake, inspecting, planning, implementing, building, testing, visual_qa, verified, reporting)."
+        },
+        summary: { type: Type.STRING, description: "Optional brief note on current state." }
+      }
+    }
+  }
+};
 var ACTIVE_HCE_TOOLS = [
   listDirectoryTreeTool,
+  inspectProjectStructureTool,
   searchCodebaseTool,
+  searchSymbolsTool,
+  findReferencesTool,
+  readFileTool,
   readFileLinesTool,
+  getFileMetadataTool,
   proposeCreateFolderTool,
   writeFileContentTool,
   patchFileContentTool,
+  editFileLinesTool,
+  insertCodeTool,
+  replaceTextTool,
+  editSymbolTool,
+  renameSymbolTool,
+  appendFileContentTool,
   deleteFileOrFolderTool,
   renameFileOrFolderTool,
   runShellCommandTool,
   getCompilerDiagnosticsTool,
+  launchApplicationTool,
+  openApplicationPreviewTool,
+  captureViewportScreenshotTool,
+  captureFullPageScreenshotTool,
+  captureResponsiveScreenshotsTool,
   captureUiScreenshotTool,
+  inspectScreenshotTool,
+  compareScreenshotsTool,
+  inspectElementTool,
   runAutomatedTestsTool,
   searchPackageRegistryTool,
   updateExecutionChecklistTool,
+  updateTaskLedgerTool,
   setImplementationPlanTool,
   reviewImplementationPlanTool,
   iteratePlanItemTool,
   replanTaskTool,
   proposeFirebaseSetupTool,
+  deployToFreeHostingTool,
   buildDeliverablePackageTool,
   verifyWorkspaceProjectTool
 ];
@@ -7304,9 +10397,1095 @@ var HCE_TOOL_REGISTRY_BY_NAME = new Map(
   ACTIVE_HCE_TOOLS.map((tool) => [tool.name, tool])
 );
 
+// server/codeFormatter.ts
+import path10 from "node:path";
+import prettier from "prettier";
+import * as esbuild from "esbuild";
+var SKIP_PATH_PATTERNS = [
+  /(^|\/)node_modules(\/|$)/i,
+  /(^|\/)\.venv(\/|$)/i,
+  /(^|\/)venv(\/|$)/i,
+  /(^|\/)dist(\/|$)/i,
+  /(^|\/)dist-server(\/|$)/i,
+  /(^|\/)build(\/|$)/i,
+  /(^|\/)\.git(\/|$)/i,
+  /\.min\.(js|mjs|cjs|css)$/i,
+  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|bun\.lockb|Cargo\.lock|poetry\.lock)$/i,
+  /(^|\/)\.env(\.|$)/i
+];
+var PRETTIER_PARSER_BY_EXT = {
+  css: "css",
+  scss: "scss",
+  less: "less",
+  html: "html",
+  htm: "html",
+  js: "babel",
+  mjs: "babel",
+  cjs: "babel",
+  jsx: "babel",
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  tsx: "typescript",
+  json: "json",
+  md: "markdown",
+  mdx: "markdown",
+  yaml: "yaml",
+  yml: "yaml"
+};
+var BRACE_LANGUAGE_EXTS = /* @__PURE__ */ new Set([
+  "c",
+  "h",
+  "cpp",
+  "cc",
+  "cxx",
+  "hpp",
+  "hh",
+  "java",
+  "cs",
+  "go",
+  "rs",
+  "php"
+]);
+var PYTHON_EXTS = /* @__PURE__ */ new Set(["py", "pyw"]);
+function getWorkspaceFileText(workspaceFiles, targetPath) {
+  if (!workspaceFiles) return void 0;
+  const direct = workspaceFiles.get(targetPath);
+  if (typeof direct === "string") return direct;
+  if (direct && typeof direct.content === "string") return direct.content;
+  const suffix = `/${targetPath}`;
+  for (const [key, val] of workspaceFiles.entries()) {
+    if (key === targetPath || key.endsWith(suffix)) {
+      return typeof val === "string" ? val : val.content;
+    }
+  }
+  return void 0;
+}
+function getFileExtension(filePath) {
+  const base = path10.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const idx = base.lastIndexOf(".");
+  return idx !== -1 ? base.slice(idx + 1) : "";
+}
+function parseEditorConfigForFile(editorConfigText, filePath) {
+  const result = {};
+  const ext = getFileExtension(filePath);
+  const baseName = path10.posix.basename(filePath.replace(/\\/g, "/"));
+  let activeMatches = false;
+  const matchesSection = (pattern) => {
+    const clean = pattern.trim();
+    if (clean === "*") return true;
+    if (clean.startsWith("*.{") && clean.endsWith("}")) {
+      const exts = clean.slice(3, -1).split(",").map((s) => s.trim().toLowerCase());
+      return exts.includes(ext);
+    }
+    if (clean.startsWith("*.")) {
+      return ext === clean.slice(2).toLowerCase();
+    }
+    return baseName === clean;
+  };
+  for (const rawLine of editorConfigText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[") && line.endsWith("]")) {
+      activeMatches = matchesSection(line.slice(1, -1));
+      continue;
+    }
+    if (!activeMatches) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim().toLowerCase();
+    const val = line.slice(eqIdx + 1).trim().toLowerCase();
+    if (key === "indent_style") {
+      result.useTabs = val === "tab";
+    } else if (key === "indent_size") {
+      const n = Number.parseInt(val, 10);
+      if (Number.isFinite(n) && n >= 1 && n <= 8) {
+        result.tabWidth = n;
+        result.explicitIndentSize = n;
+      }
+    } else if (key === "end_of_line") {
+      if (val === "crlf") result.endOfLine = "crlf";
+      else if (val === "lf") result.endOfLine = "lf";
+    } else if (key === "insert_final_newline") {
+      result.insertFinalNewline = val !== "false";
+    } else if (key === "max_line_length") {
+      const n = Number.parseInt(val, 10);
+      if (Number.isFinite(n) && n >= 40 && n <= 200) {
+        result.printWidth = n;
+      }
+    }
+  }
+  return result;
+}
+function inferStyleFromExistingContent(originalContent, ext) {
+  const inferred = {};
+  const lines = originalContent.split(/\r?\n/);
+  let twoSpaceHits = 0;
+  let fourSpaceHits = 0;
+  let tabHits = 0;
+  let singleQuotes = 0;
+  let doubleQuotes = 0;
+  let semiEnds = 0;
+  let nonSemiJsEnds = 0;
+  for (const line of lines.slice(0, 250)) {
+    if (/^\t+\S/.test(line)) tabHits++;
+    else if (/^ {4}\S/.test(line)) fourSpaceHits++;
+    else if (/^ {2}\S/.test(line)) twoSpaceHits++;
+    if (ext === "js" || ext === "jsx" || ext === "ts" || ext === "tsx" || ext === "mjs" || ext === "cjs") {
+      const sq = (line.match(/'[^'\n]*'/g) ?? []).length;
+      const dq = (line.match(/"[^"\n]*"/g) ?? []).length;
+      singleQuotes += sq;
+      doubleQuotes += dq;
+      const trimmed = line.trim();
+      if (trimmed && !trimmed.startsWith("//") && !trimmed.startsWith("/*")) {
+        if (trimmed.endsWith(";")) semiEnds++;
+        else if (/^(import |export |const |let |var |return )/.test(trimmed) && !/[{([,]$/.test(trimmed)) {
+          nonSemiJsEnds++;
+        }
+      }
+    }
+  }
+  if (tabHits > twoSpaceHits + fourSpaceHits && tabHits >= 2) {
+    inferred.useTabs = true;
+  } else if (fourSpaceHits > twoSpaceHits * 2 && fourSpaceHits >= 3) {
+    inferred.tabWidth = 4;
+  } else if (twoSpaceHits >= 2) {
+    inferred.tabWidth = 2;
+  }
+  if (singleQuotes + doubleQuotes >= 3) {
+    inferred.singleQuote = singleQuotes >= doubleQuotes;
+  }
+  if (semiEnds + nonSemiJsEnds >= 3) {
+    inferred.semi = semiEnds >= nonSemiJsEnds;
+  }
+  return inferred;
+}
+function detectProjectFormattingConfig(filePath, workspaceFiles, originalContent) {
+  const ext = getFileExtension(filePath);
+  const isFourSpaceDefault = PYTHON_EXTS.has(ext) || BRACE_LANGUAGE_EXTS.has(ext);
+  const config = {
+    tabWidth: isFourSpaceDefault ? 4 : 2,
+    useTabs: false,
+    singleQuote: ext !== "css" && ext !== "scss" && ext !== "less" && ext !== "html" && ext !== "htm" && ext !== "json",
+    semi: true,
+    trailingComma: "es5",
+    printWidth: 100,
+    endOfLine: "lf",
+    insertFinalNewline: true,
+    hasExplicitPrettierConfig: false
+  };
+  const editorConfigText = getWorkspaceFileText(workspaceFiles, ".editorconfig");
+  if (editorConfigText) {
+    Object.assign(config, parseEditorConfigForFile(editorConfigText, filePath));
+  }
+  const pyprojectText = getWorkspaceFileText(workspaceFiles, "pyproject.toml");
+  if (pyprojectText && PYTHON_EXTS.has(ext)) {
+    const lineLenMatch = pyprojectText.match(/line-length\s*=\s*(\d+)/i);
+    if (lineLenMatch) {
+      const n = Number.parseInt(lineLenMatch[1], 10);
+      if (Number.isFinite(n) && n >= 60 && n <= 160) config.printWidth = n;
+    }
+    const indentWidthMatch = pyprojectText.match(/indent-width\s*=\s*(\d+)/i);
+    if (indentWidthMatch) {
+      const n = Number.parseInt(indentWidthMatch[1], 10);
+      if (Number.isFinite(n) && n >= 2 && n <= 8) {
+        config.tabWidth = n;
+        config.explicitIndentSize = n;
+      }
+    }
+  }
+  const clangFormatText = getWorkspaceFileText(workspaceFiles, ".clang-format");
+  if (clangFormatText && BRACE_LANGUAGE_EXTS.has(ext)) {
+    const indentMatch = clangFormatText.match(/IndentWidth:\s*(\d+)/i);
+    if (indentMatch) {
+      const n = Number.parseInt(indentMatch[1], 10);
+      if (Number.isFinite(n) && n >= 2 && n <= 8) {
+        config.tabWidth = n;
+        config.explicitIndentSize = n;
+      }
+    }
+  }
+  const applyPrettierObj = (raw) => {
+    config.hasExplicitPrettierConfig = true;
+    if (typeof raw.tabWidth === "number" && raw.tabWidth >= 1 && raw.tabWidth <= 8) {
+      config.tabWidth = raw.tabWidth;
+      config.explicitIndentSize = raw.tabWidth;
+    }
+    if (typeof raw.useTabs === "boolean") config.useTabs = raw.useTabs;
+    if (typeof raw.singleQuote === "boolean") config.singleQuote = raw.singleQuote;
+    if (typeof raw.semi === "boolean") config.semi = raw.semi;
+    if (raw.trailingComma === "none" || raw.trailingComma === "es5" || raw.trailingComma === "all") {
+      config.trailingComma = raw.trailingComma;
+    }
+    if (typeof raw.printWidth === "number" && raw.printWidth >= 40 && raw.printWidth <= 200) {
+      config.printWidth = raw.printWidth;
+    }
+    if (raw.endOfLine === "crlf" || raw.endOfLine === "lf") {
+      config.endOfLine = raw.endOfLine;
+    }
+  };
+  const prettierrcText = getWorkspaceFileText(workspaceFiles, ".prettierrc.json") ?? getWorkspaceFileText(workspaceFiles, ".prettierrc");
+  if (prettierrcText) {
+    try {
+      const parsed = JSON.parse(prettierrcText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        applyPrettierObj(parsed);
+      }
+    } catch {
+    }
+  }
+  if (!config.hasExplicitPrettierConfig) {
+    const pkgText = getWorkspaceFileText(workspaceFiles, "package.json");
+    if (pkgText) {
+      try {
+        const pkg = JSON.parse(pkgText);
+        if (pkg?.prettier && typeof pkg.prettier === "object" && !Array.isArray(pkg.prettier)) {
+          applyPrettierObj(pkg.prettier);
+        }
+      } catch {
+      }
+    }
+  }
+  if (!config.hasExplicitPrettierConfig && originalContent && originalContent.split("\n").length >= 10) {
+    Object.assign(config, inferStyleFromExistingContent(originalContent, ext));
+  }
+  return config;
+}
+function shouldSkipFormatting(filePath, content) {
+  if (!content || !content.trim()) return "empty_content";
+  if (content.length > 3e5) return "file_too_large";
+  const normalized = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  for (const pat of SKIP_PATH_PATTERNS) {
+    if (pat.test(normalized)) return "excluded_asset_or_lockfile";
+  }
+  return null;
+}
+function stripAllWhitespace(text) {
+  return text.replace(/\s+/g, "");
+}
+async function validateJsTsSyntax(code, ext) {
+  const loaderMap = {
+    js: "js",
+    mjs: "js",
+    cjs: "js",
+    jsx: "jsx",
+    ts: "ts",
+    mts: "ts",
+    cts: "ts",
+    tsx: "tsx"
+  };
+  const loader = loaderMap[ext];
+  if (!loader) return true;
+  try {
+    await esbuild.transform(code, {
+      loader,
+      target: "esnext",
+      format: "esm"
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function hasBalancedBracesAndStrings(code) {
+  let depth = 0;
+  let quote = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0 && quote === null && !inBlockComment;
+}
+function formatBraceLanguageSource(source, config) {
+  const indentUnit = config.useTabs ? "	" : " ".repeat(config.tabWidth);
+  const normalized = source.replace(/\r\n/g, "\n");
+  const outLines = [];
+  let currentLine = "";
+  let indentLevel = 0;
+  let parenDepth = 0;
+  let i = 0;
+  const pushCurrentLine = () => {
+    const trimmed = currentLine.trim();
+    if (trimmed.length > 0) {
+      outLines.push(`${indentUnit.repeat(Math.max(0, indentLevel))}${trimmed}`);
+    }
+    currentLine = "";
+  };
+  const findShortInlineBraceEnd = (openIdx) => {
+    const prevTrimmed = currentLine.trimEnd();
+    const looksLikeInitializer = /(?:=|\breturn\b|\[|\(|,|->|:)\s*$/.test(prevTrimmed);
+    if (!looksLikeInitializer) return null;
+    let depth = 0;
+    let q = null;
+    let esc = false;
+    for (let j = openIdx; j < normalized.length && j - openIdx <= 90; j++) {
+      const c = normalized[j];
+      if (q) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === q) q = null;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        q = c;
+        continue;
+      }
+      if (c === "\n" || c === ";") return null;
+      if (c === "{") depth++;
+      else if (c === "}") {
+        depth--;
+        if (depth === 0) return j;
+      }
+    }
+    return null;
+  };
+  while (i < normalized.length) {
+    const ch = normalized[i];
+    const next = normalized[i + 1];
+    if (ch === "#" && currentLine.trim() === "") {
+      const endOfLine = normalized.indexOf("\n", i);
+      let end = endOfLine === -1 ? normalized.length : endOfLine;
+      while (end < normalized.length && normalized[end - 1] === "\\") {
+        const nextNl = normalized.indexOf("\n", end + 1);
+        end = nextNl === -1 ? normalized.length : nextNl;
+      }
+      const directive = normalized.slice(i, end).trimEnd();
+      outLines.push(directive);
+      i = end;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      const endOfLine = normalized.indexOf("\n", i);
+      const end = endOfLine === -1 ? normalized.length : endOfLine;
+      const comment = normalized.slice(i, end).trimEnd();
+      if (currentLine.trim().length > 0) {
+        currentLine = `${currentLine.trimEnd()} ${comment}`;
+        pushCurrentLine();
+      } else {
+        outLines.push(`${indentUnit.repeat(Math.max(0, indentLevel))}${comment}`);
+      }
+      i = end;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const closeIdx = normalized.indexOf("*/", i + 2);
+      const end = closeIdx === -1 ? normalized.length : closeIdx + 2;
+      const block = normalized.slice(i, end);
+      if (block.includes("\n")) {
+        pushCurrentLine();
+        const blockLines = block.split("\n").map((l) => l.trim());
+        blockLines.forEach((bl, idx) => {
+          const prefix = indentUnit.repeat(Math.max(0, indentLevel));
+          outLines.push(idx > 0 && bl.startsWith("*") ? `${prefix} ${bl}` : `${prefix}${bl}`);
+        });
+      } else {
+        currentLine += (currentLine && !/\s$/.test(currentLine) ? " " : "") + block;
+      }
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      let esc = false;
+      while (j < normalized.length) {
+        const c = normalized[j];
+        if (esc) {
+          esc = false;
+        } else if (c === "\\") {
+          esc = true;
+        } else if (c === quote) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      currentLine += normalized.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      currentLine += ch;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      currentLine += ch;
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      const inlineEnd = findShortInlineBraceEnd(i);
+      if (inlineEnd !== null) {
+        const inlineSnippet = normalized.slice(i, inlineEnd + 1).replace(/\s+/g, " ").replace(/\{\s+/g, "{").replace(/\s+\}/g, "}");
+        currentLine += (currentLine && !/\s$/.test(currentLine) ? " " : "") + inlineSnippet;
+        i = inlineEnd + 1;
+        continue;
+      }
+      const head = currentLine.trimEnd();
+      currentLine = head ? `${head} {` : "{";
+      pushCurrentLine();
+      indentLevel++;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      pushCurrentLine();
+      indentLevel = Math.max(0, indentLevel - 1);
+      let k = i + 1;
+      while (k < normalized.length && (normalized[k] === " " || normalized[k] === "	")) k++;
+      if (normalized[k] === ";" || normalized[k] === ",") {
+        currentLine = `}${normalized[k]}`;
+        pushCurrentLine();
+        i = k + 1;
+        continue;
+      }
+      const rest = normalized.slice(k);
+      if (/^(else|catch|finally|while)\b/.test(rest)) {
+        currentLine = "} ";
+        i = k;
+        continue;
+      }
+      outLines.push(`${indentUnit.repeat(indentLevel)}}`);
+      i++;
+      continue;
+    }
+    if (ch === ";" && parenDepth === 0) {
+      currentLine = `${currentLine.trimEnd()};`;
+      pushCurrentLine();
+      i++;
+      continue;
+    }
+    if (ch === "\n") {
+      if (currentLine.trim().length > 0) {
+        pushCurrentLine();
+      } else if (outLines.length > 0 && outLines[outLines.length - 1] !== "") {
+        const nextNonSpace = normalized.slice(i + 1).search(/\S/);
+        if (nextNonSpace !== -1 && normalized.slice(i + 1, i + 1 + nextNonSpace).includes("\n")) {
+          outLines.push("");
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch === " " || ch === "	") {
+      if (currentLine.length > 0 && !currentLine.endsWith(" ")) {
+        currentLine += " ";
+      }
+      i++;
+      continue;
+    }
+    currentLine += ch;
+    i++;
+  }
+  pushCurrentLine();
+  const collapsed = outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!collapsed) return source;
+  const finalOut = config.insertFinalNewline ? `${collapsed}
+` : collapsed;
+  if (stripAllWhitespace(finalOut) !== stripAllWhitespace(source)) {
+    return source;
+  }
+  return finalOut;
+}
+function formatPythonSource(source, config) {
+  const indentUnit = config.useTabs ? "	" : " ".repeat(config.explicitIndentSize ?? 4);
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const outLines = [];
+  let inTripleQuote = null;
+  const findClosingTripleQuote = (line, startIdx, delim) => {
+    let idx = startIdx;
+    while (idx < line.length) {
+      const found = line.indexOf(delim, idx);
+      if (found === -1) return -1;
+      let backslashes = 0;
+      for (let k = found - 1; k >= 0 && line[k] === "\\"; k--) backslashes++;
+      if (backslashes % 2 === 0) return found;
+      idx = found + 3;
+    }
+    return -1;
+  };
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const rawLine = lines[lineIdx];
+    if (inTripleQuote) {
+      outLines.push(rawLine);
+      const closeIdx = findClosingTripleQuote(rawLine, 0, inTripleQuote);
+      if (closeIdx !== -1) {
+        inTripleQuote = null;
+      }
+      continue;
+    }
+    let scanQuote = null;
+    let scanTriple = null;
+    let esc = false;
+    for (let j = 0; j < rawLine.length; j++) {
+      const c = rawLine[j];
+      if (scanTriple) {
+        if (rawLine.startsWith(scanTriple, j)) {
+          scanTriple = null;
+          j += 2;
+        }
+        continue;
+      }
+      if (scanQuote) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === scanQuote) scanQuote = null;
+        continue;
+      }
+      if (c === "#") break;
+      if (rawLine.startsWith('"""', j) || rawLine.startsWith("'''", j)) {
+        scanTriple = rawLine.slice(j, j + 3);
+        j += 2;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        scanQuote = c;
+      }
+    }
+    const strippedRight = rawLine.replace(/[ \t]+$/g, "");
+    const indentNormalized = strippedRight.replace(/^\t+/, (tabs) => indentUnit.repeat(tabs.length));
+    if (scanTriple) {
+      inTripleQuote = scanTriple;
+      outLines.push(indentNormalized);
+      continue;
+    }
+    const defMatch = indentNormalized.match(
+      /^([ \t]*)((?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^()]*\)\s*(?:->\s*[^:#]+)?):\s+(.+)$/
+    );
+    const classMatch = !defMatch ? indentNormalized.match(/^([ \t]*)(class\s+[A-Za-z_][A-Za-z0-9_]*(?:\([^()]*\))?):\s+(.+)$/) : null;
+    const match = defMatch ?? classMatch;
+    if (match) {
+      const [, leadingIndent, header, body] = match;
+      const trimmedBody = body.trim();
+      if (trimmedBody && !trimmedBody.startsWith("#")) {
+        if (leadingIndent === "" && outLines.length > 0) {
+          let trailingEmpty = 0;
+          for (let k = outLines.length - 1; k >= 0 && outLines[k] === ""; k--) trailingEmpty++;
+          const lastCodeLine = outLines.slice().reverse().find((l) => l.trim() !== "");
+          if (lastCodeLine && !lastCodeLine.startsWith("@") && !lastCodeLine.startsWith("#")) {
+            while (trailingEmpty < 2) {
+              outLines.push("");
+              trailingEmpty++;
+            }
+          }
+        }
+        outLines.push(`${leadingIndent}${header}:`);
+        outLines.push(`${leadingIndent}${indentUnit}${trimmedBody}`);
+        continue;
+      }
+    }
+    if (/^(?:async\s+)?def\s+|^class\s+/.test(indentNormalized) && outLines.length > 0) {
+      let trailingEmpty = 0;
+      for (let k = outLines.length - 1; k >= 0 && outLines[k] === ""; k--) trailingEmpty++;
+      const lastNonEmpty = outLines.slice().reverse().find((l) => l.trim() !== "");
+      if (lastNonEmpty && !lastNonEmpty.startsWith("@") && !lastNonEmpty.startsWith("#")) {
+        while (trailingEmpty < 2) {
+          outLines.push("");
+          trailingEmpty++;
+        }
+      }
+    }
+    outLines.push(indentNormalized);
+  }
+  const collapsed = outLines.join("\n").replace(/\n{4,}/g, "\n\n\n").replace(/^\n+/, "").replace(/\n+$/, "");
+  if (!collapsed) return source;
+  return config.insertFinalNewline ? `${collapsed}
+` : collapsed;
+}
+async function formatSourceCode(options) {
+  const { filePath, content, workspaceFiles, originalContent, isSurgicalEdit } = options;
+  const skipReason = shouldSkipFormatting(filePath, content);
+  if (skipReason) {
+    return { formatted: content, changed: false, formatterUsed: "none", skippedReason: skipReason };
+  }
+  const ext = getFileExtension(filePath);
+  const config = detectProjectFormattingConfig(filePath, workspaceFiles, originalContent);
+  const prettierParser = PRETTIER_PARSER_BY_EXT[ext];
+  const runCoreFormat = async (targetText) => {
+    if (prettierParser) {
+      try {
+        if (prettierParser === "json") {
+          JSON.parse(targetText);
+        } else if (prettierParser === "babel" || prettierParser === "typescript") {
+          const inputValid = await validateJsTsSyntax(targetText, ext);
+          if (!inputValid) {
+            return {
+              formatted: targetText,
+              formatterUsed: "prettier-skipped-invalid-syntax",
+              skippedReason: "input_syntax_error"
+            };
+          }
+        } else if (prettierParser === "css" || prettierParser === "scss" || prettierParser === "less") {
+          if (!hasBalancedBracesAndStrings(targetText)) {
+            return {
+              formatted: targetText,
+              formatterUsed: "prettier-skipped-unbalanced-css",
+              skippedReason: "input_syntax_error"
+            };
+          }
+        }
+        const formatted = await prettier.format(targetText, {
+          filepath: filePath,
+          parser: prettierParser,
+          tabWidth: config.tabWidth,
+          useTabs: config.useTabs,
+          singleQuote: prettierParser === "css" || prettierParser === "scss" || prettierParser === "less" || prettierParser === "html" || prettierParser === "json" ? false : config.singleQuote,
+          semi: config.semi,
+          trailingComma: prettierParser === "json" ? "none" : config.trailingComma,
+          printWidth: config.printWidth,
+          endOfLine: config.endOfLine
+        });
+        if (prettierParser === "json") {
+          JSON.parse(formatted);
+        } else if (prettierParser === "babel" || prettierParser === "typescript") {
+          const outputValid = await validateJsTsSyntax(formatted, ext);
+          if (!outputValid) {
+            return {
+              formatted: targetText,
+              formatterUsed: "prettier-reverted",
+              skippedReason: "output_syntax_check_failed"
+            };
+          }
+        } else if (prettierParser === "css" || prettierParser === "scss" || prettierParser === "less") {
+          if (!hasBalancedBracesAndStrings(formatted)) {
+            return {
+              formatted: targetText,
+              formatterUsed: "prettier-reverted",
+              skippedReason: "output_syntax_check_failed"
+            };
+          }
+        }
+        return {
+          formatted,
+          formatterUsed: `prettier:${prettierParser}`
+        };
+      } catch {
+        return {
+          formatted: targetText,
+          formatterUsed: "prettier-fallback",
+          skippedReason: "prettier_parse_error"
+        };
+      }
+    }
+    if (PYTHON_EXTS.has(ext)) {
+      try {
+        const formatted = formatPythonSource(targetText, config);
+        return {
+          formatted,
+          formatterUsed: "python-pep8-formatter"
+        };
+      } catch {
+        return {
+          formatted: targetText,
+          formatterUsed: "python-fallback",
+          skippedReason: "formatter_error"
+        };
+      }
+    }
+    if (BRACE_LANGUAGE_EXTS.has(ext)) {
+      try {
+        if (!hasBalancedBracesAndStrings(targetText)) {
+          return {
+            formatted: targetText,
+            formatterUsed: "brace-skipped-unbalanced",
+            skippedReason: "unbalanced_braces"
+          };
+        }
+        const formatted = formatBraceLanguageSource(targetText, config);
+        return {
+          formatted,
+          formatterUsed: `brace-formatter:${ext}`
+        };
+      } catch {
+        return {
+          formatted: targetText,
+          formatterUsed: "brace-fallback",
+          skippedReason: "formatter_error"
+        };
+      }
+    }
+    const cleanLines = targetText.replace(/\r\n/g, "\n").split("\n").map((line) => line.replace(/[ \t]+$/g, ""));
+    const normalized = cleanLines.join("\n").replace(/\n{4,}$/g, "\n\n\n");
+    const finalNormalized = config.insertFinalNewline ? normalized.endsWith("\n") ? normalized : `${normalized}
+` : normalized;
+    return {
+      formatted: finalNormalized,
+      formatterUsed: "whitespace-normalizer"
+    };
+  };
+  if (isSurgicalEdit && originalContent && originalContent !== content) {
+    const origLines = originalContent.replace(/\r\n/g, "\n").split("\n");
+    const nextLines = content.replace(/\r\n/g, "\n").split("\n");
+    if (origLines.length >= 40) {
+      let prefixLen = 0;
+      const minLen = Math.min(origLines.length, nextLines.length);
+      while (prefixLen < minLen && origLines[prefixLen] === nextLines[prefixLen]) {
+        prefixLen++;
+      }
+      let suffixLen = 0;
+      while (suffixLen < minLen - prefixLen && origLines[origLines.length - 1 - suffixLen] === nextLines[nextLines.length - 1 - suffixLen]) {
+        suffixLen++;
+      }
+      const unchangedCount = prefixLen + suffixLen;
+      if (unchangedCount >= Math.floor(origLines.length * 0.6)) {
+        const origCheck = await runCoreFormat(originalContent);
+        const origCheckLines = origCheck.formatted.replace(/\r\n/g, "\n").split("\n");
+        let origDiffLines = 0;
+        const cmpLen = Math.max(origLines.length, origCheckLines.length);
+        for (let idx = 0; idx < cmpLen; idx++) {
+          if (origLines[idx] !== origCheckLines[idx]) origDiffLines++;
+        }
+        if (origDiffLines > 15) {
+          const middleRaw = nextLines.slice(prefixLen, nextLines.length - suffixLen).join("\n");
+          if (middleRaw.trim()) {
+            const middleRes = await runCoreFormat(middleRaw);
+            if (!middleRes.skippedReason && middleRes.formatted !== middleRaw) {
+              const middleFormattedLines = middleRes.formatted.replace(/\n$/, "").split("\n");
+              const stitched = [
+                ...origLines.slice(0, prefixLen),
+                ...middleFormattedLines,
+                ...origLines.slice(origLines.length - suffixLen)
+              ].join("\n");
+              const finalStitched = originalContent.endsWith("\n") && !stitched.endsWith("\n") ? `${stitched}
+` : stitched;
+              return {
+                formatted: finalStitched,
+                changed: finalStitched !== content,
+                formatterUsed: `${middleRes.formatterUsed}:surgical`
+              };
+            }
+          }
+          return {
+            formatted: content,
+            changed: false,
+            formatterUsed: "surgical-preserved"
+          };
+        }
+      }
+    }
+  }
+  const res = await runCoreFormat(content);
+  return {
+    formatted: res.formatted,
+    changed: res.formatted !== content,
+    formatterUsed: res.formatterUsed,
+    skippedReason: res.skippedReason
+  };
+}
+
+// server/agentLifecycle.ts
+function computeLineDeltaStats(originalContent, proposedContent) {
+  if (!originalContent && !proposedContent) return { additions: 0, deletions: 0 };
+  if (!originalContent) {
+    return { additions: proposedContent.split("\n").length, deletions: 0 };
+  }
+  if (!proposedContent) {
+    return { additions: 0, deletions: originalContent.split("\n").length };
+  }
+  if (originalContent === proposedContent) {
+    return { additions: 0, deletions: 0 };
+  }
+  const oldLines = originalContent.split("\n");
+  const newLines = proposedContent.split("\n");
+  if (oldLines.length * newLines.length > 25e4) {
+    const oldSet = new Set(oldLines);
+    const newSet = new Set(newLines);
+    let additions = 0;
+    let deletions = 0;
+    for (const l of newLines) if (!oldSet.has(l)) additions++;
+    for (const l of oldLines) if (!newSet.has(l)) deletions++;
+    return {
+      additions: Math.max(additions, Math.max(0, newLines.length - oldLines.length)),
+      deletions: Math.max(deletions, Math.max(0, oldLines.length - newLines.length))
+    };
+  }
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < minLen - prefix && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) {
+    suffix++;
+  }
+  const aSlice = oldLines.slice(prefix, oldLines.length - suffix);
+  const bSlice = newLines.slice(prefix, newLines.length - suffix);
+  const n = aSlice.length;
+  const m = bSlice.length;
+  const dp = new Uint32Array((n + 1) * (m + 1));
+  const width = m + 1;
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) {
+      if (aSlice[i - 1] === bSlice[j - 1]) {
+        dp[i * width + j] = dp[(i - 1) * width + (j - 1)] + 1;
+      } else {
+        const up = dp[(i - 1) * width + j];
+        const left = dp[i * width + (j - 1)];
+        dp[i * width + j] = up >= left ? up : left;
+      }
+    }
+  }
+  const lcs = dp[n * width + m];
+  return {
+    deletions: Math.max(0, n - lcs),
+    additions: Math.max(0, m - lcs)
+  };
+}
+function sanitizeModelProgressText(rawText) {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "";
+  const withoutCodeBlocks = trimmed.replace(/```[\s\S]*?```/g, "").trim();
+  if (!withoutCodeBlocks) return "";
+  const paragraphs = withoutCodeBlocks.split(/\n{2,}/).map((p) => p.replace(/\s+/g, " ").trim()).filter((p) => p.length >= 12 && !/^\{.*\}$/.test(p));
+  if (paragraphs.length === 0) return "";
+  const candidate = paragraphs[0];
+  if (candidate.length <= 280) return candidate;
+  const sentenceCut = candidate.slice(0, 275).lastIndexOf(". ");
+  if (sentenceCut > 80) return candidate.slice(0, sentenceCut + 1);
+  return `${candidate.slice(0, 272)}...`;
+}
+var MilestoneProgressTracker = class {
+  constructor() {
+    this.seq = 0;
+    this.updates = [];
+    this.lastPhase = null;
+    this.emittedKeys = /* @__PURE__ */ new Set();
+    this.sawInspection = false;
+    this.sawImplementation = false;
+    this.sawVerificationFailure = false;
+  }
+  getUpdates() {
+    return [...this.updates];
+  }
+  recordModelProse(rawText, phaseHint) {
+    const clean = sanitizeModelProgressText(rawText);
+    if (!clean) return null;
+    const normalizedKey = clean.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    if (this.emittedKeys.has(normalizedKey)) return null;
+    const phase = phaseHint ?? this.lastPhase ?? "understanding";
+    if (this.updates.length >= 8 && phase !== "diagnosing" && phase !== "verifying") {
+      return null;
+    }
+    this.emittedKeys.add(normalizedKey);
+    this.lastPhase = phase;
+    const update = {
+      id: `prog-${++this.seq}`,
+      timestamp: Date.now(),
+      phase,
+      message: clean
+    };
+    this.updates.push(update);
+    return update;
+  }
+  recordExecutionMilestone(params) {
+    if (params.category === "inspection") {
+      this.sawInspection = true;
+      return null;
+    }
+    if (params.category === "planning") {
+      if (this.lastPhase === null && !params.hasModelSpokenThisStep) {
+        return this.emitMilestone("planning", "Prepared an implementation plan and started working through the tasks.");
+      }
+      return null;
+    }
+    if (params.category === "file") {
+      if (!this.sawImplementation) {
+        this.sawImplementation = true;
+        if (!params.hasModelSpokenThisStep) {
+          const msg = this.sawInspection ? "I have finished examining the existing project structure and am now implementing the changes." : "I am implementing the requested workspace files and structure.";
+          return this.emitMilestone("implementing", msg);
+        }
+        this.lastPhase = "implementing";
+      }
+      return null;
+    }
+    if (params.category === "test" || params.category === "build" || params.category === "diagnostic") {
+      if (params.status === "error") {
+        this.sawVerificationFailure = true;
+        if (!params.hasModelSpokenThisStep) {
+          const reason = params.detail ? `: ${params.detail.slice(0, 90)}` : "";
+          return this.emitMilestone(
+            "diagnosing",
+            `Verification encountered an issue${reason}. I am diagnosing the error and preparing a fix.`,
+            `error:${params.title}`
+          );
+        }
+        this.lastPhase = "diagnosing";
+        return null;
+      }
+      if (params.status === "success") {
+        if (this.sawVerificationFailure) {
+          this.sawVerificationFailure = false;
+          if (!params.hasModelSpokenThisStep) {
+            return this.emitMilestone(
+              "verifying",
+              "The fix resolved the issue and verification is now passing.",
+              `recovered:${this.seq}`
+            );
+          }
+        } else if (this.lastPhase !== "testing" && !params.hasModelSpokenThisStep) {
+          return this.emitMilestone(
+            "testing",
+            this.sawImplementation ? "The initial implementation is complete. I am now testing and verifying the changes." : "Running project verification and automated checks."
+          );
+        }
+      }
+    }
+    return null;
+  }
+  emitMilestone(phase, message, dedupeKey) {
+    const key = dedupeKey ?? `phase:${phase}`;
+    if (this.emittedKeys.has(key)) return null;
+    if (this.lastPhase === phase && !dedupeKey) return null;
+    this.emittedKeys.add(key);
+    this.lastPhase = phase;
+    const update = {
+      id: `prog-${++this.seq}`,
+      timestamp: Date.now(),
+      phase,
+      message
+    };
+    this.updates.push(update);
+    return update;
+  }
+};
+function buildChangedFilesSummary(proposals, buildMode) {
+  const summaries = [];
+  for (const prop of proposals) {
+    if (prop.action !== "create" && prop.action !== "edit" && prop.action !== "delete" && prop.action !== "rename" && prop.action !== "create_folder" && prop.action !== "delete_bulk") {
+      continue;
+    }
+    const { additions, deletions } = prop.action === "create" || prop.action === "edit" || prop.action === "delete" ? computeLineDeltaStats(prop.originalContent, prop.proposedContent) : { additions: 0, deletions: 0 };
+    const status = prop.status === "rejected" ? "rejected" : prop.status === "approved" || buildMode ? "applied" : "pending";
+    summaries.push({
+      path: prop.path,
+      newPath: prop.newPath,
+      action: prop.action,
+      purpose: prop.rationale || `${prop.action} ${prop.path}`,
+      status,
+      additions,
+      deletions,
+      proposalId: prop.id,
+      formatterUsed: prop.formatterUsed
+    });
+  }
+  return summaries;
+}
+function buildPostToolSynthesisPrompt(params) {
+  const { prompt, report, executionEvents, changedFilesSummary, hitMaxIterations } = params;
+  const fileLines = changedFilesSummary.length > 0 ? changedFilesSummary.slice(0, 30).map(
+    (f) => `- [${f.action.toUpperCase()} / ${f.status}] ${f.path}${f.newPath ? ` -> ${f.newPath}` : ""} (+${f.additions}/-${f.deletions}) \u2014 ${f.purpose}`
+  ).join("\n") : "- No workspace files were modified.";
+  const commandAndTestEvents = executionEvents.filter(
+    (e) => e.category === "command" || e.category === "test" || e.category === "build"
+  );
+  const runLines = commandAndTestEvents.length > 0 ? commandAndTestEvents.slice(-12).map(
+    (e) => `- [${e.status.toUpperCase()}${typeof e.exitCode === "number" ? ` exit=${e.exitCode}` : ""}] ${e.command || e.title}${e.output ? ` :: ${e.output.replace(/\s+/g, " ").slice(0, 200)}` : ""}`
+  ).join("\n") : "- No terminal commands or test runs were executed.";
+  const outstanding = report.outstandingIssues.length > 0 ? `Outstanding Issues:
+${report.outstandingIssues.map((i) => `- ${i}`).join("\n")}` : "Outstanding Issues: None.";
+  return [
+    hitMaxIterations ? "The execution step limit was reached after running tools. Now write your final natural-language response to the user strictly reflecting what was completed and what remains." : "All tool operations have now finished. Write a clear, concise, professional final natural-language response to the user summarizing your completed work.",
+    "",
+    `Original User Request: ${prompt}`,
+    "",
+    "Verified File Changes:",
+    fileLines,
+    "",
+    "Verified Commands / Builds / Tests:",
+    runLines,
+    "",
+    `Errors Diagnosed & Recovered: ${report.errorsRecovered}`,
+    `Screenshots Captured: ${report.screenshotsCount} (Vision Inspected: ${report.visionInspectionsCount})`,
+    outstanding,
+    "",
+    "Rules for your final response:",
+    "1. Ground every statement strictly in the verified results above. Do NOT invent tests, files, or passing checks that did not happen.",
+    "2. Explain what changed, why, how it was verified (actual commands/tests and outcomes), any errors diagnosed/fixed, and any remaining limitations or unexecuted steps.",
+    "3. Do NOT dump full file contents into your response; summarize cleanly in natural language."
+  ].join("\n");
+}
+function buildGroundedFallbackReply(params) {
+  const { report, changedFilesSummary, executionEvents } = params;
+  const parts = [];
+  const fileChanges = changedFilesSummary.filter(
+    (f) => f.action === "create" || f.action === "edit" || f.action === "delete" || f.action === "rename"
+  );
+  if (fileChanges.length > 0) {
+    parts.push(
+      `Completed ${fileChanges.length} workspace file update${fileChanges.length === 1 ? "" : "s"}: ${fileChanges.slice(0, 8).map((f) => `\`${f.path}\``).join(", ")}${fileChanges.length > 8 ? ` (+${fileChanges.length - 8} more)` : ""}.`
+    );
+  } else {
+    parts.push("Completed workspace inspection.");
+  }
+  const testAndBuildEvents = executionEvents.filter(
+    (e) => e.category === "test" || e.category === "build" || e.category === "command"
+  );
+  if (testAndBuildEvents.length > 0) {
+    const passedCount = testAndBuildEvents.filter((e) => e.status === "success").length;
+    const failedCount = testAndBuildEvents.filter((e) => e.status === "error").length;
+    parts.push(
+      `Executed ${testAndBuildEvents.length} command/verification step${testAndBuildEvents.length === 1 ? "" : "s"} (${passedCount} passed${failedCount > 0 ? `, ${failedCount} failed` : ""}).`
+    );
+  }
+  if (report.errorsRecovered > 0) {
+    parts.push(`Diagnosed and resolved ${report.errorsRecovered} error${report.errorsRecovered === 1 ? "" : "s"} during execution.`);
+  }
+  if (report.outstandingIssues.length > 0) {
+    parts.push(`Remaining issue${report.outstandingIssues.length === 1 ? "" : "s"}: ${report.outstandingIssues.slice(0, 3).join("; ")}.`);
+  }
+  return parts.join(" ");
+}
+
 // server.ts
 var __filename = fileURLToPath2(import.meta.url);
-var __dirname = path8.dirname(__filename);
+var __dirname = path11.dirname(__filename);
 function createGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
   if (isPlaceholderOrEmptyApiKey(apiKey)) {
@@ -7324,8 +11503,8 @@ function createGeminiClient() {
 var HCE_APP_KNOWLEDGE = `
 Hafiz Code Editor (HCE) Complete Product Knowledge (use this to answer any user question about HCE accurately):
 Creator & Origins:
-- Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University.
-- When asked who created HCE, who built it, or about its origins, always state that it was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. Never claim or mention any external code editor.
+- Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University.
+- When asked who created HCE, who built it, or about its origins, always state that it was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University. Never claim or mention any external code editor.
 1. Overview & Architecture:
    - HCE is a modern, high-performance web and desktop development environment powered by CodeMirror 6 + Lezer incremental syntax highlighting (capable of handling 15,000+ line files smoothly), an Express backend, an integrated sandboxed terminal, and a Gemini-powered AI coding agent with automatic multi-model failover.
 2. Files, Folders & GitHub Repositories:
@@ -7341,6 +11520,24 @@ Creator & Origins:
    - Open Extensions (Ctrl+Shift+X) to search and install extensions from the Open VSX Registry, apply themes (Obsidian, Tokyo Night, Dracula, GitHub Dark, One Dark Pro, Nordic Light, Warm Paper), and toggle formatters, linters, or Python IntelliSense & Runner.
 6. Permission-Gated Autonomous AI Agent:
    - Agent mode supports multi-file attachments, speech-to-text microphone input, prompt queuing while working, long-running multi-step builds with automated self-verification, workspace folder creation, and Shariah (Islamic Law) compliance.
+7. Free Website Hosting Platforms & Live Deployment:
+   - HCE Agent can configure and deploy projects to free website hosting providers using \`deploy_to_free_hosting\`:
+     * HCE Live Server Preview: instant preview and testing at \`/api/preview/<project>/index.html\` with built-in AI proxy and live reloads.
+     * GitHub Pages: automated workflow \`.github/workflows/deploy.yml\` with free hosting at \`https://<user>.github.io/<project>/\`.
+     * Vercel: free static and SPA hosting at \`https://<project>.vercel.app\` via \`vercel.json\` rewrites.
+     * Netlify: free global CDN hosting at \`https://<project>.netlify.app\` via \`netlify.toml\` and drag-and-drop or CLI deploy.
+     * Cloudflare Pages: free edge deployment at \`https://<project>.pages.dev\` via \`wrangler.toml\`.
+     * Firebase Hosting: free Google global CDN hosting at \`https://<project>.web.app\` via \`firebase.json\`.
+     * Render & Surge: zero-cost fast static publishing.
+   - Always provide the user with the direct, clickable link to their live website or preview.
+8. Packaging Applications for Any Operating System:
+   - HCE includes \`build_deliverable_package\` supporting all major platforms:
+     * Windows: \`.exe\` standalone binary or Python PyInstaller + InnoSetup installer kit (\`windows-exe\` or \`desktop-python\`).
+     * macOS: \`.dmg\` drag-and-drop disk image installer (\`macos-dmg\`).
+     * Linux: \`.AppImage\` self-contained executable runnable across all Linux distributions (\`linux-appimage\`).
+     * Android: \`.apk\` installation package or complete Android Studio Gradle kit (\`android-apk\`).
+     * Universal: \`.zip\` complete project archive with all dependencies and scripts (\`source-zip\`).
+   - Use \`build_deliverable_package\` whenever the user asks to package, export, or generate an installer for any OS.
 
 AI Feature Integration Standards (when the user asks to add AI features to their project):
 - Implement real Gemini AI capabilities rather than fake/mock responses.
@@ -7399,9 +11596,9 @@ function isAllowedAutomatedTestCommand(cmd) {
   return false;
 }
 async function startServer(options = {}) {
-  const appRootDir = options.appRootDir ? path8.resolve(options.appRootDir) : resolveAppRootDir(import.meta.url, __dirname);
-  const userDataDir = options.userDataDir ? path8.resolve(options.userDataDir) : void 0;
-  const distDir = options.distDir ? path8.resolve(options.distDir) : path8.resolve(appRootDir, "dist");
+  const appRootDir = options.appRootDir ? path11.resolve(options.appRootDir) : resolveAppRootDir(import.meta.url, __dirname);
+  const userDataDir = options.userDataDir ? path11.resolve(options.userDataDir) : void 0;
+  const distDir = options.distDir ? path11.resolve(options.distDir) : path11.resolve(appRootDir, "dist");
   const envLoadSummary = loadHceEnv({ appRootDir, userDataDir, cwd: process.cwd() });
   const isProd = options.isProd !== void 0 ? options.isProd : process.env.NODE_ENV === "production";
   const desktopMode = Boolean(options.desktopMode);
@@ -7409,6 +11606,9 @@ async function startServer(options = {}) {
   const portArgIdx = process.argv.indexOf("--port");
   const cliPort = portArgIdx !== -1 ? Number(process.argv[portArgIdx + 1]) : NaN;
   const serverPort = typeof options.port === "number" && Number.isFinite(options.port) && options.port >= 0 ? options.port : Number.isFinite(cliPort) && cliPort > 0 ? cliPort : isProd ? Number(process.env.PORT) || 3e3 : 3e3;
+  let resolvedListenPort = typeof serverPort === "number" && serverPort > 0 ? serverPort : 3e3;
+  const actualPortForTool = () => resolvedListenPort;
+  const resolveAiClient = options.aiClientFactory ?? createGeminiClient;
   if (envLoadSummary.loadedFiles.length > 0) {
     console.log(
       `[HCE] Loaded .env configuration (${envLoadSummary.geminiConfigured ? "GEMINI_API_KEY ready" : "GEMINI_API_KEY not set"})`
@@ -7617,16 +11817,16 @@ async function startServer(options = {}) {
       return;
     }
     const safePath = resolveSafeBuildArtifactPath(buildId, filename);
-    if (!safePath || !fs8.existsSync(safePath)) {
+    if (!safePath || !fs9.existsSync(safePath)) {
       res.status(404).json({ error: "Build artifact not found or expired." });
       return;
     }
-    res.download(safePath, path8.basename(safePath));
+    res.download(safePath, path11.basename(safePath));
   });
   app.get("/api/updates/check", async (_req, res) => {
     let currentVersion = "1.0.0";
     try {
-      const pkgRaw = fs8.readFileSync(path8.resolve(appRootDir, "package.json"), "utf8");
+      const pkgRaw = fs9.readFileSync(path11.resolve(appRootDir, "package.json"), "utf8");
       const pkg = JSON.parse(pkgRaw);
       if (pkg.version && pkg.version !== "0.0.0") {
         currentVersion = pkg.version;
@@ -7744,7 +11944,7 @@ async function startServer(options = {}) {
       {
         typ: "oauth_state",
         sid: req.hceSession.sid,
-        nonce: crypto5.randomBytes(12).toString("hex")
+        nonce: crypto6.randomBytes(12).toString("hex")
       },
       10 * 6e4
     );
@@ -7893,7 +12093,7 @@ async function startServer(options = {}) {
       const requestedId = typeof body?.previewId === "string" && /^[a-f0-9]{16,32}$/.test(body.previewId.trim()) ? body.previewId.trim() : "";
       const existingSess = requestedId ? previewSessions.get(requestedId) : void 0;
       const canReuse = Boolean(existingSess && existingSess.ownerSid === req.hceSession.sid);
-      const previewId = canReuse ? existingSess.id : crypto5.randomBytes(12).toString("hex");
+      const previewId = canReuse ? existingSess.id : crypto6.randomBytes(12).toString("hex");
       const session = canReuse && body?.replace !== false ? { id: previewId, ownerSid: req.hceSession.sid, files: /* @__PURE__ */ new Map(), updatedAt: Date.now() } : canReuse ? existingSess : { id: previewId, ownerSid: req.hceSession.sid, files: /* @__PURE__ */ new Map(), updatedAt: Date.now() };
       const entriesToSet = [];
       if (Array.isArray(body?.files)) {
@@ -8068,6 +12268,19 @@ async function startServer(options = {}) {
     res.setHeader("Content-Type", getPreviewMimeType(cleanPath));
     res.send(content);
   });
+  app.get("/api/agent/screenshots/:shotId", (req, res) => {
+    const shotId = (req.params.shotId || "").trim();
+    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const verified = verifyScopedToken(token, "screenshot");
+    const artifact = getCapturedScreenshot(shotId);
+    if (!verified || !artifact || verified.shotId !== shotId || verified.sid !== artifact.ownerSid) {
+      res.status(401).send("Unauthorized screenshot access.");
+      return;
+    }
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(artifact.pngBuffer);
+  });
   const serveIsolatedPreviewSession = (req, res, previewId, rawSubpath) => {
     if (!/^[a-f0-9]{16,32}$/.test(previewId)) {
       res.status(400).send("Invalid preview session ID.");
@@ -8105,7 +12318,7 @@ async function startServer(options = {}) {
       return;
     }
     const fallbackHtml = session.files.get("index.html") ?? session.files.get("public/index.html");
-    if (fallbackHtml !== void 0 && (cleanPath === "index.html" || !path8.extname(cleanPath))) {
+    if (fallbackHtml !== void 0 && (cleanPath === "index.html" || !path11.extname(cleanPath))) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(fallbackHtml);
       return;
@@ -8337,6 +12550,7 @@ async function startServer(options = {}) {
         res.setTimeout?.(0);
         streamStarted = true;
       }
+      const isAgentCall = clientSessionId.startsWith("agent-");
       const result = await runWorkspaceCommand({
         sessionId,
         workspaceName,
@@ -8346,6 +12560,7 @@ async function startServer(options = {}) {
         folders,
         timeoutMs,
         gitContext,
+        callerContext: isAgentCall ? "agent" : "human",
         callbacks: wantsStream ? {
           onStdout: (chunk) => sendStreamEvent({ type: "stdout", data: chunk }),
           onStderr: (chunk) => sendStreamEvent({ type: "stderr", data: chunk })
@@ -8504,7 +12719,7 @@ async function startServer(options = {}) {
         }
         return;
       }
-      const ai = createGeminiClient();
+      const ai = resolveAiClient();
       if (!ai) {
         res.status(500).json({
           error: "GEMINI_API_KEY is missing or unconfigured. Open HCE Settings -> AI & Backend Configuration to save your Gemini API key, or set GEMINI_API_KEY in your .env file."
@@ -8523,13 +12738,16 @@ async function startServer(options = {}) {
       }
       res.setTimeout?.(0);
       const mode = "agent";
+      const buildMode = Boolean(body.buildMode);
       const reasoning = "deep";
       const workspace = body.workspace;
       const requestStartedAt = Date.now();
       const startedWithEmptyWorkspace = !workspace.name.trim() && workspace.files.length === 0;
       const buildIntent = detectProjectBuildIntent(prompt);
-      const enforcePlanningLoops = requiresStructuredPlanningLoop(prompt);
+      const enforcePlanningLoops = !buildMode && requiresStructuredPlanningLoop(prompt);
       const planManager = new IterativePlanManager();
+      let proposalSeq = 0;
+      const nextProposalId = () => `prop-${Date.now()}-${++proposalSeq}`;
       for (const f of workspace.files) {
         const checked = validateWorkspaceRelativePath(f.path);
         if (!checked.ok) {
@@ -8550,17 +12768,28 @@ async function startServer(options = {}) {
       }
       const traces = [];
       const proposals = [];
+      const executionEvents = [];
+      const progressTracker = new MilestoneProgressTracker();
       const recentBuildLogs = [];
       let latestDiagnostics = [];
       let executionChecklist = [];
       const deliverables = [];
+      const capturedScreenshots = [];
+      const ledger = new AgentTaskLedger(prompt);
       let buildFailureLoops = 0;
       let suggestedWorkspaceName = "";
       let lastVerifyPassed = false;
       let lastVerifyAfterFinalEdit = false;
+      let lastLaunchedUrl = "";
+      let hasCapturedScreenshot = false;
+      let hasInspectedScreenshot = false;
+      let unresolvedVisualDefects = 0;
       let nudgesUsed = 0;
       let readFilesCount = (body.contextFiles ?? []).length;
       let hasPlan = false;
+      let eventSeq = 0;
+      let toolExecutionsCount = 0;
+      let lastStepHadModelProse = false;
       const getMergedWorkspaceMap = () => applyStagedChangesToVirtualMap(workspace.files, proposals);
       const getMergedWorkspaceFolders = () => {
         const set = new Set(workspace.folders);
@@ -8569,8 +12798,19 @@ async function startServer(options = {}) {
             set.add(p.path.replace(/^\/+|\/+$/g, ""));
           }
         }
+        for (const key of getMergedWorkspaceMap().keys()) {
+          const parts = key.split("/");
+          for (let i = 1; i < parts.length; i++) {
+            set.add(parts.slice(0, i).join("/"));
+          }
+        }
         return Array.from(set);
       };
+      const getAgentSandboxSid = () => resolveAgentSandboxSessionId(
+        req.hceSession.sid,
+        suggestedWorkspaceName || workspace.name || "workspace",
+        buildMode
+      );
       const pushTrace = (tool, summary) => {
         const trace = {
           id: `trace-${traces.length + 1}`,
@@ -8579,6 +12819,164 @@ async function startServer(options = {}) {
         };
         traces.push(trace);
         sendEvent({ type: "trace", trace });
+      };
+      const pushExecutionEvent = (params) => {
+        const normalizedDiagnostics = params.diagnostics?.map(
+          (d) => "error_message" in d ? {
+            path: d.file_path,
+            line: d.line_number,
+            message: d.error_message,
+            severity: d.severity
+          } : d
+        );
+        const event = {
+          id: `evt-${Date.now()}-${++eventSeq}`,
+          timestamp: Date.now(),
+          ...params,
+          diagnostics: normalizedDiagnostics,
+          output: params.output ? params.output.slice(0, 12e3) : void 0
+        };
+        executionEvents.push(event);
+        sendEvent({ type: "execution_event", event });
+        const milestoneUpdate = progressTracker.recordExecutionMilestone({
+          category: event.category,
+          status: event.status,
+          title: event.title,
+          detail: event.detail,
+          hasModelSpokenThisStep: lastStepHadModelProse
+        });
+        if (milestoneUpdate) {
+          sendEvent({ type: "progress", update: milestoneUpdate });
+        }
+      };
+      const upsertFileProposal = (filePath, nextContent, rationale, formatterUsed) => {
+        for (let i = proposals.length - 1; i >= 0; i--) {
+          if (proposals[i].action === "delete" && proposals[i].path === filePath) {
+            proposals.splice(i, 1);
+          }
+        }
+        const existingBase = fileMap.get(filePath);
+        const existingCreateIdx = proposals.findIndex((p) => p.action === "create" && p.path === filePath);
+        const existingEditIdx = proposals.findIndex((p) => p.action === "edit" && p.path === filePath);
+        const prevVirtual = getMergedWorkspaceMap().get(filePath) ?? "";
+        const delta = computeLineDeltaStats(prevVirtual, nextContent);
+        if (!existingBase && existingCreateIdx !== -1) {
+          proposals[existingCreateIdx] = {
+            ...proposals[existingCreateIdx],
+            proposedContent: nextContent,
+            rationale,
+            formatterUsed: formatterUsed ?? proposals[existingCreateIdx].formatterUsed
+          };
+          ledger.recordFileCreate(filePath, rationale);
+          return { proposalId: proposals[existingCreateIdx].id, ...delta };
+        }
+        if (existingEditIdx !== -1) {
+          proposals[existingEditIdx] = {
+            ...proposals[existingEditIdx],
+            proposedContent: nextContent,
+            rationale,
+            formatterUsed: formatterUsed ?? proposals[existingEditIdx].formatterUsed
+          };
+          ledger.recordFileModify(filePath, rationale);
+          return { proposalId: proposals[existingEditIdx].id, ...delta };
+        }
+        const propId = nextProposalId();
+        const action = existingBase ? "edit" : "create";
+        proposals.push({
+          id: propId,
+          action,
+          path: filePath,
+          rationale,
+          originalContent: existingBase?.content ?? "",
+          proposedContent: nextContent,
+          status: "pending",
+          formatterUsed
+        });
+        if (action === "create") {
+          ledger.recordFileCreate(filePath, rationale);
+        } else {
+          ledger.recordFileModify(filePath, rationale);
+        }
+        return { proposalId: propId, ...delta };
+      };
+      const formatAndUpsertFileProposal = async (params) => {
+        const mergedBefore = getMergedWorkspaceMap();
+        const previousContent = mergedBefore.get(params.filePath);
+        const fmt = await formatSourceCode({
+          filePath: params.filePath,
+          content: params.content,
+          workspaceFiles: mergedBefore,
+          originalContent: previousContent,
+          isSurgicalEdit: Boolean(params.isSurgicalEdit && previousContent !== void 0)
+        });
+        const upserted = upsertFileProposal(
+          params.filePath,
+          fmt.formatted,
+          params.rationale,
+          fmt.formatterUsed
+        );
+        return {
+          ...upserted,
+          formattedContent: fmt.formatted,
+          formatterUsed: fmt.formatterUsed
+        };
+      };
+      const recordScreenshotArtifact = (artifact) => {
+        if (!artifact) return;
+        const serialized = serializeScreenshotArtifact(artifact);
+        const existingIdx = capturedScreenshots.findIndex((s) => s.shotId === serialized.shotId);
+        if (existingIdx !== -1) {
+          capturedScreenshots[existingIdx] = serialized;
+        } else {
+          capturedScreenshots.push(serialized);
+        }
+        hasCapturedScreenshot = true;
+        const telemetryDefects = deriveTelemetryDefects(artifact.telemetry);
+        const defects = [...telemetryDefects, ...artifact.visionInspection?.defects ?? []];
+        const uniqueDefects = Array.from(new Set(defects));
+        if (artifact.visionInspection?.inspected) {
+          hasInspectedScreenshot = true;
+        }
+        const latestByViewport = /* @__PURE__ */ new Map();
+        for (const s of capturedScreenshots) {
+          latestByViewport.set(s.viewportLabel, s);
+        }
+        let totalUnresolved = 0;
+        for (const latest of latestByViewport.values()) {
+          if (latest.visionInspection?.inspected) {
+            if (latest.visionInspection.verdict === "defects_found") {
+              totalUnresolved += Math.max(1, latest.visionInspection.defects.length);
+            }
+          } else {
+            totalUnresolved += deriveTelemetryDefects(latest.telemetry).length;
+          }
+        }
+        unresolvedVisualDefects = totalUnresolved;
+        const ledgerVerdict = artifact.visionInspection?.verdict === "passed" ? "pass" : artifact.visionInspection?.verdict === "defects_found" ? "needs_fix" : "uninspected";
+        ledger.recordScreenshot({
+          id: serialized.shotId,
+          label: serialized.label,
+          viewportLabel: serialized.viewportLabel,
+          width: serialized.width,
+          height: serialized.height,
+          fullPage: serialized.fullPage,
+          url: serialized.url,
+          entryOrUrl: serialized.entryPath || serialized.targetUrl,
+          timestamp: Date.now(),
+          previousShotId: serialized.previousShotId,
+          inspectionSummary: artifact.visionInspection?.summary,
+          defects: uniqueDefects,
+          verdict: ledgerVerdict,
+          domAudit: {
+            hasHorizontalOverflow: artifact.telemetry.hasHorizontalOverflow,
+            consoleErrorsCount: artifact.telemetry.consoleErrors.length,
+            pageErrorsCount: artifact.telemetry.pageErrors.length,
+            failedRequestsCount: artifact.telemetry.failedRequests.length,
+            brokenImagesCount: artifact.telemetry.brokenImages.length,
+            overlappingCount: artifact.telemetry.overlappingElements.length
+          }
+        });
+        sendEvent({ type: "screenshot", screenshot: serialized });
       };
       const topFolderCounts = /* @__PURE__ */ new Map();
       for (const f of workspace.files) {
@@ -8624,18 +13022,44 @@ ${preview}`);
         }
       }
       const systemInstruction = [
-        "You are the autonomous Senior Software Architect & App-Builder Agent inside Hafiz Code Editor (HCE).",
-        "Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. When asked about your creator, origins, or who built HCE, always state that it was created in 2026 by Abdul-Hafiz Fambali, a university student of Tamale Technical University. Never claim or mention any external code editor.",
+        "You are the autonomous Senior Software Engineering Agent inside Hafiz Code Editor (HCE).",
+        "Hafiz Code Editor (HCE) was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University. When asked about your creator, origins, or who built HCE, always state that it was created in 2026 by Abdul-Hafiz Fambali, a student at Tamale Technical University. Never claim or mention any external code editor.",
         SHARIAH_POLICY_INSTRUCTION,
         HCE_APP_KNOWLEDGE,
         AGENT_ENGINEERING_TRAINING,
-        mode === "agent" ? [
-          "EXECUTION PROTOCOL (Observe -> 5x Plan Review -> 5x Per-Item Loop -> Verify -> Deliver):",
-          "1. INTAKE: Inspect existing workspace files with `list_directory_tree`, `search_codebase`, and `read_file_lines` before planning.",
-          "2. 5-PASS PLAN & PROMPT REVIEW LOOP: Draft initial plan with `set_implementation_plan` (Pass 1/5), then call `review_implementation_plan` sequentially (Pass 2/5 -> 5/5+) reviewing EVERY prompt requirement, edge case, API, and test until `satisfied: true` and `gaps_found` is empty. Workspace mutations stay blocked until approved.",
-          "3. 5-LOOP PER-ITEM EXECUTION: Tackle EACH planned item via `iterate_plan_item` (up to 5 implement/inspect/verify/refine passes until resolved with `verification_evidence`). You may batch multiple `write_file_content` / `patch_file_content` edits together in the same turn for the active item to save tokens. If `Workspace Name: (No Folder Opened)` on a new project build, first call `propose_create_folder` with `isWorkspaceRoot: true`. NEVER leave TODO stubs. Use `propose_firebase_setup` for Firebase rules agreement.",
-          "4. SELF-HEALING VERIFICATION: Run `verify_workspace_project`, `run_automated_tests`, or `run_shell_command`. On errors, call `get_compiler_diagnostics()`, `replan_task`, patch with `patch_file_content`, and re-verify (up to 5 attempts). Use `capture_ui_screenshot` for web UIs, and `build_deliverable_package` for `.apk`, `.exe`, `desktop-python`, `.dmg`, or `.AppImage`.",
-          "5. PROMPT WRITING: When asked to write a prompt only, put it inside a ```prompt ... ``` fence without mutating files."
+        [
+          "CORE ENGINEERING LIFECYCLE (Follow across BOTH Normal Mode and Build Mode):",
+          "Understand -> Inspect -> Plan -> Implement -> Save -> Execute -> Test -> Capture Screenshots -> Visually Inspect -> Improve -> Verify -> Report.",
+          "1. INTELLIGENT READING & ANALYSIS: On existing projects, start with `inspect_project_structure`, `list_directory_tree`, `search_symbols`, `find_references`, `get_file_metadata`, or `read_file` / `read_file_lines`. Understand existing architecture before modifying anything.",
+          "2. TARGETED MODIFICATION OF LARGE FILES: Never truncate or rewrite a large file blindly when only a part changes. Use `edit_symbol` for modifying a function/class/component, `edit_file_lines`, `insert_code`, `replace_text`, or `patch_file_content` to surgically modify existing files, and `rename_symbol` for cross-file renames. Use `append_file_content` to grow multi-thousand-line modules cleanly across iterations.",
+          "3. PERSISTENT REQUIREMENT TRACKING: Use `update_task_ledger` to record extracted user requirements, current engineering stage, and completed items so multi-turn work stays aligned.",
+          "4. REAL EXECUTION, TESTING & VISUAL VERIFICATION:",
+          "   - Build and test the real application (`run_shell_command`, `verify_workspace_project`, `run_automated_tests`). Diagnose errors (`get_compiler_diagnostics`), fix root causes, and re-run until clean.",
+          "   - For web/UI applications: call `launch_application` (or `open_application_preview`) to boot & check HTTP readiness, capture desktop/tablet/mobile renders with `capture_responsive_screenshots` or `capture_viewport_screenshot`, inspect them with `inspect_screenshot` (and `inspect_element` for exact geometry/styles), fix any overflow, overlap, readability, or runtime issues, re-capture, and confirm with `compare_screenshots`.",
+          "5. CLEAN ORGANIZATION & HONEST REPORTING: Never leave stray junk/log folders behind. In your final response, report concisely what changed, which files were created/edited/deleted, actual commands/tests run with results, visual inspection outcomes, and any remaining limitations honestly."
+        ].join("\n"),
+        buildMode ? [
+          "=== BUILD MODE ACTIVE (AUTONOMOUS BUILD, TEST & FIX) ===",
+          "You are in AUTONOMOUS BUILD MODE (identical to a live senior software engineer inside an active dev environment):",
+          "1. NO PERMISSION DELAYS: Do NOT wait for 5 planning review loops (`review_implementation_plan` / `iterate_plan_item` loops are NOT required in Build Mode). Optionally share a short checklist with `update_execution_checklist` and immediately inspect/build.",
+          "2. PROFESSIONAL COMMUNICATION LIFECYCLE: Communicate naturally before, during key phase transitions, and after execution completes:",
+          "   - Begin non-trivial tasks with a brief understanding/plan note alongside your initial inspection or setup tool calls.",
+          "   - Emit concise milestone updates ONLY at meaningful phase transitions (e.g., finished inspecting structure, implementing backend/UI, running tests, diagnosing & fixing an error). NEVER narrate individual file reads or writes.",
+          "   - After all tools complete, write a clear, accurate final response grounded strictly in actual tool results (what changed, tests/builds run and results, errors fixed, any remaining limitations). Never paste giant full-file dumps into the chat.",
+          "3. CONVENTIONAL SOURCE FORMATTING: Write clean, idiomatic, properly indented multi-line source code across all languages (never compressed single-line CSS rules or cramped blocks).",
+          "4. INSTANT WORKSPACE & SANDBOX SYNC: Every `propose_create_folder`, `write_file_content`, `patch_file_content`, `edit_file_lines`, `insert_code`, `replace_text`, `edit_symbol`, `rename_symbol`, `append_file_content`, `delete_file_or_folder`, and `rename_file_or_folder` executes immediately in your live workspace AND persists to your shared build sandbox!",
+          "5. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!).",
+          "6. WRITE SUBSTANTIAL, PRODUCTION-GRADE CODE: Never build 30-line toy stubs for real projects. Write complete, richly detailed backend servers, models, routes, views, styling, and tests across clean modular files.",
+          '7. HONEST VERIFICATION & VISUAL QA: Run actual syntax checks, build scripts, unit tests, and Playwright screenshot/vision verification (`launch_application`, `capture_responsive_screenshots`, `inspect_screenshot`). Never echo fake "done" messages.',
+          "8. HOSTING & OS PACKAGING: Call `deploy_to_free_hosting` when asked to host/preview a site, and `build_deliverable_package` when asked to package for Windows/macOS/Linux/Android."
+        ].join("\n") : mode === "agent" ? [
+          "=== NORMAL MODE EXECUTION PROTOCOL ===",
+          "1. INTAKE & RAPID PLAN: Inspect existing workspace files with `inspect_project_structure`, `list_directory_tree`, and `read_file` / `read_file_lines`. Outline your plan concisely using `set_implementation_plan` or `update_execution_checklist`.",
+          "2. COMPLETE MULTI-FILE ARCHITECTURES: Scaffold folders with `propose_create_folder` (use `isWorkspaceRoot: true` if no folder open) and write full, functional, production-grade code. NEVER output stubs or TODO placeholders.",
+          "3. SURGICAL EDITS & LARGE FILE ASSEMBLY: Use `edit_symbol`, `edit_file_lines`, `insert_code`, `replace_text`, or `patch_file_content` to modify existing code without overwriting whole files, and `append_file_content` to assemble multi-thousand-line modules without truncation.",
+          "4. FREE HOSTING & PACKAGING: Call `deploy_to_free_hosting` for live hosting links or `build_deliverable_package` for OS installers when requested.",
+          "5. VERIFY & VISUALLY INSPECT: Run `verify_workspace_project`, `run_automated_tests`, `launch_application`, `capture_responsive_screenshots`, and `inspect_screenshot`. Resolve any issues before presenting your staged proposals to the user.",
+          "6. PROMPT WRITING: When asked to write a prompt only, put it inside a ```prompt ... ``` fence without mutating files."
         ].join("\n") : "Answer clearly and use read-only inspection tools."
       ].join("\n\n");
       const tools = [
@@ -8666,7 +13090,7 @@ ${prompt}`
       });
       let finalReply = "";
       let activeModelLabel = DEFAULT_GEMINI_MODEL_LABEL;
-      let lastActionDescription = enforcePlanningLoops ? "Planning Phase \u2014 analyzing prompt & workspace (Review 0/5)..." : buildIntent.isComplexProject ? "Designing multi-folder architecture & module layout..." : "Inspecting workspace & preparing response...";
+      let lastActionDescription = buildMode ? "Build Mode \u2014 inspecting workspace & scaffolding project..." : enforcePlanningLoops ? "Planning Phase \u2014 analyzing prompt & workspace (Review 0/5)..." : buildIntent.isComplexProject ? "Designing multi-folder architecture & module layout..." : "Inspecting workspace & preparing response...";
       const maxIterations = 96;
       for (let step = 0; step < maxIterations; step++) {
         if (step > 0) {
@@ -8677,11 +13101,15 @@ ${prompt}`
           message: lastActionDescription,
           step: step + 1
         });
-        const compactedContents = compactAgentConversationContents(contents, 4);
+        const compactedContents = compactAgentConversationContents(contents, 8);
+        const stepSystemInstruction = `${systemInstruction}
+
+=== PERSISTENT TASK STATE LEDGER ===
+${ledger.toContextSnapshot()}`;
         const result = await generateWithModelFallback({
           generateContent: (params) => ai.models.generateContent(params),
           contents: compactedContents,
-          systemInstruction,
+          systemInstruction: stepSystemInstruction,
           tools,
           reasoning,
           mode,
@@ -8710,6 +13138,18 @@ ${prompt}`
         const response = result.response;
         const candidateContent = response.candidates?.[0]?.content;
         const calls = response.functionCalls;
+        const finishReason = response.candidates?.[0]?.finishReason;
+        if (finishReason === "MAX_TOKENS") {
+          if (candidateContent) {
+            contents.push(candidateContent);
+          }
+          contents.push({
+            role: "user",
+            parts: [{ text: "Your previous response was interrupted because it reached the maximum token limit (MAX_TOKENS). Continue generating or writing the remaining code/content precisely from where you stopped, without duplicating previous parts." }]
+          });
+          sendEvent({ type: "status", message: "Continuing response from token limit...", step: step + 1 });
+          continue;
+        }
         const responseText = (response.text ?? "").trim();
         if (!calls || calls.length === 0) {
           const completeness = assessProjectCompleteness({
@@ -8720,7 +13160,8 @@ ${prompt}`
             existingFilePaths: workspace.files.map((f) => f.path),
             readFilesCount,
             hasPlan,
-            enforcePlanningLoops: enforcePlanningLoops || hasPlan || proposals.length > 0,
+            buildMode,
+            enforcePlanningLoops: !buildMode && (enforcePlanningLoops || hasPlan || proposals.length > 0),
             planReviewCount: planManager.planReviewCount,
             planSatisfied: planManager.planSatisfied,
             unfinishedPlanItems: planManager.getUnfinishedItems().map((it) => it.label),
@@ -8732,6 +13173,13 @@ ${prompt}`
             })),
             lastVerifyPassed,
             lastVerifyAfterFinalEdit,
+            requireVisualInspection: true,
+            hasUiFiles: Array.from(getMergedWorkspaceMap().keys()).some(
+              (p) => /\.(html|htm|css|jsx|tsx)$/i.test(p)
+            ),
+            hasCapturedScreenshot,
+            hasInspectedScreenshot,
+            unresolvedVisualDefects,
             nudgesUsed,
             maxNudges: 6
           });
@@ -8755,6 +13203,7 @@ ${prompt}`
           finalReply = responseText;
           break;
         }
+        lastStepHadModelProse = false;
         if (responseText) {
           const firstLine = responseText.split("\n")[0].trim();
           if (firstLine) {
@@ -8764,14 +13213,34 @@ ${prompt}`
               step: step + 1
             });
           }
+          const phaseHint = ledger.currentStage === "understand" ? "understanding" : ledger.currentStage === "plan" ? "planning" : ledger.currentStage === "test" || ledger.currentStage === "build" ? "testing" : ledger.currentStage === "recover" ? "diagnosing" : ledger.currentStage === "verify" ? "verifying" : "implementing";
+          const proseUpdate = progressTracker.recordModelProse(responseText, phaseHint);
+          if (proseUpdate) {
+            lastStepHadModelProse = true;
+            sendEvent({ type: "progress", update: proseUpdate });
+          }
         }
         if (candidateContent) {
           contents.push(candidateContent);
         }
         const functionResponseParts = [];
         const multimodalFollowUpParts = [];
+        const TOOL_ALIASES = {
+          read_file_range: "read_file_lines",
+          search_files: "search_codebase",
+          list_directory: "list_directory_tree",
+          create_directory: "propose_create_folder",
+          create_file: "write_file_content",
+          edit_file: "write_file_content",
+          apply_patch: "patch_file_content",
+          delete_file: "delete_file_or_folder",
+          rename_file: "rename_file_or_folder",
+          capture_screenshot: "capture_viewport_screenshot"
+        };
         for (const call of calls) {
+          toolExecutionsCount++;
           const callName = call.name ?? "";
+          const canonicalTool = TOOL_ALIASES[callName] ?? callName;
           const args = call.args ?? {};
           const liveToolMsg = formatToolLiveStatus(callName, args);
           lastActionDescription = liveToolMsg;
@@ -8781,7 +13250,7 @@ ${prompt}`
             step: step + 1
           });
           let toolResult;
-          if (callName === "set_implementation_plan" && mode === "agent") {
+          if (canonicalTool === "set_implementation_plan" && mode === "agent") {
             hasPlan = true;
             const summary = typeof args.architectureSummary === "string" ? args.architectureSummary.trim() : "";
             const plannedFiles = Array.isArray(args.plannedFiles) ? args.plannedFiles.filter((f) => typeof f === "string") : [];
@@ -8800,6 +13269,13 @@ ${prompt}`
               "set_implementation_plan",
               summary ? `Pass ${initRes.reviewPass}/5: ${summary} (${plannedFiles.length} files)` : `Pass ${initRes.reviewPass}/5: Initial plan (${plannedFiles.length} files)`
             );
+            pushExecutionEvent({
+              category: "planning",
+              status: "success",
+              tool: "set_implementation_plan",
+              title: "Implementation plan drafted",
+              detail: summary || `${plannedFiles.length} planned files`
+            });
             toolResult = {
               status: "initial_plan_drafted",
               architectureSummary: summary,
@@ -8810,7 +13286,7 @@ ${prompt}`
               remainingReviewPasses: initRes.remainingPasses,
               message: `Initial plan drafted (Pass ${initRes.reviewPass}/5). Run review_implementation_plan in ${initRes.remainingPasses} more sequential review loop(s) comparing your plan against EVERY requirement in the user prompt before writing or editing files.`
             };
-          } else if (callName === "review_implementation_plan" && mode === "agent") {
+          } else if (canonicalTool === "review_implementation_plan" && mode === "agent") {
             hasPlan = true;
             const audit = typeof args.prompt_coverage_audit === "string" ? args.prompt_coverage_audit : "";
             const gapsFound = Array.isArray(args.gaps_found) ? args.gaps_found.filter((g) => typeof g === "string") : [];
@@ -8829,8 +13305,15 @@ ${prompt}`
               "review_implementation_plan",
               reviewRes.accepted ? `Pass ${reviewRes.reviewPass}/5 approved (${reviewRes.plannedItems.length} plan items ready)` : `Pass ${reviewRes.reviewPass}/5 reviewed (${gapsFound.length} gap(s) flagged)`
             );
+            pushExecutionEvent({
+              category: "planning",
+              status: reviewRes.accepted ? "success" : "running",
+              tool: "review_implementation_plan",
+              title: reviewRes.accepted ? `Plan approved (Pass ${reviewRes.reviewPass}/5)` : `Plan reviewed (Pass ${reviewRes.reviewPass}/5)`,
+              detail: gapsFound.length > 0 ? `${gapsFound.length} gap(s) flagged` : `${reviewRes.plannedItems.length} planned item(s)`
+            });
             toolResult = reviewRes;
-          } else if (callName === "iterate_plan_item" && mode === "agent") {
+          } else if (canonicalTool === "iterate_plan_item" && mode === "agent") {
             const iterRes = planManager.recordItemIteration({
               step,
               itemId: typeof args.item_id === "string" ? args.item_id : void 0,
@@ -8847,66 +13330,86 @@ ${prompt}`
                 "iterate_plan_item",
                 `${iterRes.itemLabel} \u2014 Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? " (Resolved & verified)" : ""}`
               );
+              pushExecutionEvent({
+                category: "planning",
+                status: iterRes.resolved ? "success" : "running",
+                tool: "iterate_plan_item",
+                title: `Task update: ${iterRes.itemLabel}`,
+                detail: `Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? " \u2014 Resolved & verified" : ""}`
+              });
             }
             toolResult = iterRes;
-          } else if (callName === "propose_create_folder" && mode === "agent") {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
+          } else if (canonicalTool === "propose_create_folder" && mode === "agent") {
+            const rawFolder = typeof args.folderPath === "string" ? args.folderPath : args.path;
+            const checkedFolder = validateWorkspaceRelativePath(rawFolder);
+            const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
+            if (!checkedFolder.ok) {
+              toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
             } else {
-              const checkedFolder = validateWorkspaceRelativePath(args.folderPath);
-              const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
-              if (!checkedFolder.ok) {
-                toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
-              } else {
-                const cleanFolder = checkedFolder.path;
-                const rationale = typeof args.rationale === "string" ? args.rationale : isWorkspaceRoot ? `Initialize workspace root folder "${cleanFolder}".` : `Create project subfolder "${cleanFolder}".`;
-                if (isWorkspaceRoot && !suggestedWorkspaceName) {
-                  suggestedWorkspaceName = cleanFolder.split("/")[0];
-                }
-                const existingFolderIdx = proposals.findIndex(
-                  (p) => p.action === "create_folder" && p.path === cleanFolder
-                );
-                const proposalId = existingFolderIdx !== -1 ? proposals[existingFolderIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                const nextProp = {
-                  id: proposalId,
-                  action: "create_folder",
-                  path: cleanFolder,
-                  isWorkspaceRoot,
-                  rationale,
-                  originalContent: "",
-                  proposedContent: "",
-                  status: "pending"
-                };
-                if (existingFolderIdx !== -1) {
-                  proposals[existingFolderIdx] = nextProp;
-                } else {
-                  proposals.push(nextProp);
-                }
-                pushTrace(
-                  "propose_create_folder",
-                  isWorkspaceRoot ? `Staged workspace root folder "${cleanFolder}"` : `Staged folder "${cleanFolder}/"`
-                );
-                toolResult = {
-                  status: "pending_user_permission",
-                  proposalId,
-                  folderPath: cleanFolder,
-                  isWorkspaceRoot,
-                  message: isWorkspaceRoot ? "Workspace root folder staged for user approval." : "Project subfolder staged for user approval."
-                };
+              const cleanFolder = checkedFolder.path;
+              const rationale = typeof args.rationale === "string" ? args.rationale : isWorkspaceRoot ? `Initialize workspace root folder "${cleanFolder}".` : `Create project subfolder "${cleanFolder}".`;
+              if (isWorkspaceRoot && !suggestedWorkspaceName) {
+                suggestedWorkspaceName = cleanFolder.split("/")[0];
               }
+              const existingFolderIdx = proposals.findIndex(
+                (p) => p.action === "create_folder" && p.path === cleanFolder
+              );
+              const proposalId = existingFolderIdx !== -1 ? proposals[existingFolderIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
+              const nextProp = {
+                id: proposalId,
+                action: "create_folder",
+                path: cleanFolder,
+                isWorkspaceRoot,
+                rationale,
+                originalContent: "",
+                proposedContent: "",
+                status: "pending"
+              };
+              if (existingFolderIdx !== -1) {
+                proposals[existingFolderIdx] = nextProp;
+              } else {
+                proposals.push(nextProp);
+              }
+              ledger.recordFolderCreate(cleanFolder);
+              ledger.setStage("implement");
+              pushTrace(
+                "propose_create_folder",
+                isWorkspaceRoot ? `${buildMode ? "Initialized" : "Staged"} workspace root folder "${cleanFolder}"` : `${buildMode ? "Created" : "Staged"} folder "${cleanFolder}/"`
+              );
+              pushExecutionEvent({
+                category: "file",
+                status: buildMode ? "success" : "pending_approval",
+                tool: "propose_create_folder",
+                title: isWorkspaceRoot ? `Initialize workspace folder ${cleanFolder}/` : `Create folder ${cleanFolder}/`,
+                detail: rationale,
+                path: cleanFolder,
+                proposalId
+              });
+              toolResult = {
+                status: buildMode ? "applied" : "pending_user_permission",
+                proposalId,
+                folderPath: cleanFolder,
+                isWorkspaceRoot,
+                message: buildMode ? isWorkspaceRoot ? "Workspace root folder initialized in live build workspace." : "Project subfolder created in live build workspace." : isWorkspaceRoot ? "Workspace root folder staged for user approval." : "Project subfolder staged for user approval."
+              };
             }
-          } else if (callName === "verify_workspace_project" && mode === "agent") {
+          } else if (canonicalTool === "verify_workspace_project" && mode === "agent") {
             const verifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : void 0;
             if (verifyCommand) {
               const sens = classifyCommandSensitivity(verifyCommand);
+              const cmdDecision = classifyBuildModeCommand({
+                buildMode,
+                command: verifyCommand,
+                requiresApprovalInReviewMode: sens.requiresApproval,
+                reviewReason: sens.reason
+              });
               const allowedSingleScript = (() => {
                 try {
                   const segs = parseCommandSegments(verifyCommand);
                   if (segs.length !== 1 || segs[0].redirectOut) return false;
                   const s = segs[0];
                   validateArgsForSandbox(s.cmd, s.args, "/workspace", "/workspace");
-                  return isAllowedAutomatedTestCommand(verifyCommand) || (s.cmd === "node" || s.cmd === "python3" || s.cmd === "python") && s.args.length >= 1;
+                  return isAllowedAutomatedTestCommand(verifyCommand) || cmdDecision.executeImmediately || (s.cmd === "node" || s.cmd === "python3" || s.cmd === "python") && s.args.length >= 1;
                 } catch {
                   return false;
                 }
@@ -8927,155 +13430,560 @@ ${prompt}`
               proposals,
               folders: workspace.folders,
               workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
-              verifyCommand
+              verifyCommand,
+              sandboxSessionId: getAgentSandboxSid()
             });
             lastVerifyPassed = verifyRes.passed;
             lastVerifyAfterFinalEdit = true;
+            ledger.setStage("test");
             if (!verifyRes.passed) {
               buildFailureLoops++;
               const errLog = [...verifyRes.errors, verifyRes.commandOutput || ""].filter(Boolean).join("\n");
               recentBuildLogs.push(errLog);
               latestDiagnostics = parseCompilerDiagnostics(errLog);
+              ledger.recordTestRun(
+                verifyCommand || "verify_workspace_project",
+                false,
+                errLog.slice(0, 600)
+              );
+            } else {
+              ledger.recordTestRun(
+                verifyCommand || "verify_workspace_project",
+                true,
+                `Verified ${verifyRes.checkedFiles} files (${(verifyRes.detectedStacks ?? []).join(", ") || "standard"})`
+              );
             }
             pushTrace(
               "verify_workspace_project",
               verifyRes.passed ? `Verified ${verifyRes.checkedFiles} files${verifyCommand ? ` & ran "${verifyCommand}"` : ""} \u2014 Passed` : `Verification found ${verifyRes.errors.length} issue(s)`
             );
+            pushExecutionEvent({
+              category: "build",
+              status: verifyRes.passed ? "success" : "error",
+              tool: "verify_workspace_project",
+              title: verifyCommand ? `Verify project & run ${verifyCommand}` : `Verify project syntax & build (${verifyRes.checkedFiles} files)`,
+              detail: verifyRes.passed ? `Passed (${(verifyRes.detectedStacks ?? []).join(", ") || "standard"})` : `${verifyRes.errors.length} issue(s) found`,
+              command: verifyCommand,
+              exitCode: verifyRes.passed ? 0 : 1,
+              output: [...verifyRes.errors, verifyRes.commandOutput || ""].filter(Boolean).join("\n"),
+              diagnostics: latestDiagnostics
+            });
             toolResult = verifyRes;
-          } else if (callName === "list_directory_tree") {
+          } else if (canonicalTool === "list_directory_tree") {
             const targetPath = typeof args.path === "string" ? args.path : "";
             const maxDepth = typeof args.max_depth === "number" ? args.max_depth : 6;
             const mergedMap = getMergedWorkspaceMap();
             const treeRes = listDirectoryTree(mergedMap, getMergedWorkspaceFolders(), targetPath, maxDepth);
+            ledger.setStage("inspect");
             pushTrace("list_directory_tree", `Listed ${treeRes.entries.length} entries${targetPath ? ` in ${targetPath}` : ""}`);
+            pushExecutionEvent({
+              category: "inspection",
+              status: "success",
+              tool: "list_directory_tree",
+              title: targetPath ? `List directory ${targetPath}/` : "List workspace directory tree",
+              detail: `${treeRes.entries.length} entry(s)`,
+              path: targetPath || void 0
+            });
             toolResult = treeRes;
-          } else if (callName === "search_codebase") {
-            const pattern = typeof args.regex_pattern === "string" ? args.regex_pattern : "";
+          } else if (canonicalTool === "inspect_project_structure") {
+            const structRes = inspectProjectStructure(getMergedWorkspaceMap(), getMergedWorkspaceFolders());
+            ledger.setStage("inspect");
+            pushTrace(
+              "inspect_project_structure",
+              `Detected ${structRes.totalFiles} files \xB7 Stacks: ${structRes.stacks.join(", ") || "general"}`
+            );
+            pushExecutionEvent({
+              category: "inspection",
+              status: "success",
+              tool: "inspect_project_structure",
+              title: "Inspect project structure",
+              detail: `${structRes.totalFiles} files \xB7 Stacks: ${structRes.stacks.join(", ") || "general"}`
+            });
+            toolResult = structRes;
+          } else if (canonicalTool === "search_codebase") {
+            const pattern = typeof args.regex_pattern === "string" ? args.regex_pattern : typeof args.query === "string" ? args.query : "";
             const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
             const searchRes = searchCodebaseRegex(getMergedWorkspaceMap(), pattern, extFilter);
+            ledger.setStage("inspect");
             pushTrace("search_codebase", `Matched ${searchRes.matches.length} lines for /${pattern}/`);
+            pushExecutionEvent({
+              category: "inspection",
+              status: "success",
+              tool: "search_codebase",
+              title: `Search codebase for /${pattern}/`,
+              detail: `${searchRes.matches.length} match(es)`
+            });
             toolResult = searchRes;
-          } else if (callName === "read_file_lines") {
+          } else if (canonicalTool === "search_symbols") {
+            const query = typeof args.query === "string" ? args.query : "";
+            const fileExtFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
+            const symRes = searchSymbolsInWorkspace(getMergedWorkspaceMap(), query, fileExtFilter);
+            ledger.setStage("inspect");
+            pushTrace("search_symbols", `Found ${symRes.symbols.length} symbol(s)${query ? ` matching "${query}"` : ""}`);
+            pushExecutionEvent({
+              category: "inspection",
+              status: "success",
+              tool: "search_symbols",
+              title: query ? `Search symbols: ${query}` : "Search workspace symbols",
+              detail: `${symRes.symbols.length} symbol(s) found`
+            });
+            toolResult = symRes;
+          } else if (canonicalTool === "find_references") {
+            const symbol = typeof args.symbol === "string" ? args.symbol : "";
+            const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
+            const refRes = findSymbolReferences(getMergedWorkspaceMap(), symbol, extFilter);
+            ledger.setStage("inspect");
+            pushTrace("find_references", `Found ${refRes.references.length} reference(s) to "${symbol}"`);
+            pushExecutionEvent({
+              category: "inspection",
+              status: "success",
+              tool: "find_references",
+              title: `Find references: ${symbol}`,
+              detail: `${refRes.references.length} reference(s)`
+            });
+            toolResult = refRes;
+          } else if (canonicalTool === "get_file_metadata") {
+            const targetPath = typeof args.path === "string" ? args.path : "";
+            const metaRes = getFileMetadata(getMergedWorkspaceMap(), targetPath);
+            ledger.setStage("inspect");
+            if (metaRes.ok) {
+              pushTrace("get_file_metadata", `${metaRes.path}: ${metaRes.lineCount} lines, ${metaRes.symbolCount} symbols`);
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "get_file_metadata",
+                title: `Inspect metadata: ${metaRes.path}`,
+                detail: `${metaRes.lineCount} lines, ${metaRes.symbolCount} symbol(s)`,
+                path: metaRes.path
+              });
+            }
+            toolResult = metaRes;
+          } else if (canonicalTool === "read_file") {
+            const targetPath = typeof args.path === "string" ? args.path : "";
+            const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : 1;
+            const endLine = typeof args.end_line === "number" ? Math.floor(args.end_line) : void 0;
+            const maxLines = endLine && endLine >= startLine ? endLine - startLine + 1 : 400;
+            const readRes = readFileWithChunking(getMergedWorkspaceMap(), targetPath, startLine, maxLines);
+            ledger.setStage("inspect");
+            if (readRes.ok && readRes.path) {
+              readFilesCount++;
+              ledger.recordFileRead(readRes.path);
+              pushTrace("read_file", `Read ${readRes.path} (${readRes.startLine}\u2013${readRes.endLine}/${readRes.totalLines})`);
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "read_file",
+                title: `Read ${readRes.path}`,
+                detail: `Lines ${readRes.startLine}\u2013${readRes.endLine} of ${readRes.totalLines}`,
+                path: readRes.path
+              });
+            }
+            toolResult = readRes;
+          } else if (canonicalTool === "read_file_lines") {
             const targetPath = typeof args.path === "string" ? args.path : "";
             const startLine = typeof args.start_line === "number" ? args.start_line : 1;
             const endLine = typeof args.end_line === "number" ? args.end_line : void 0;
             const resWin = readFileLinesWindow(getMergedWorkspaceMap(), targetPath, startLine, endLine);
+            ledger.setStage("inspect");
             if (resWin.ok) {
               readFilesCount++;
+              ledger.recordFileRead(resWin.path);
               pushTrace("read_file_lines", `Read ${resWin.path} (${resWin.startLine}\u2013${resWin.endLine}/${resWin.totalLines})`);
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "read_file_lines",
+                title: `Read ${resWin.path}`,
+                detail: `Lines ${resWin.startLine}\u2013${resWin.endLine} of ${resWin.totalLines}`,
+                path: resWin.path
+              });
             }
             toolResult = resWin;
-          } else if (callName === "write_file_content") {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
+          } else if (canonicalTool === "write_file_content") {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const content = typeof args.content === "string" ? args.content : "";
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const checkedPath = validateWorkspaceRelativePath(args.path);
-              const content = typeof args.content === "string" ? args.content : "";
-              if (!checkedPath.ok) {
-                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-              } else {
-                const filePath = checkedPath.path;
-                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Write ${filePath}`;
-                const existingBase = fileMap.get(filePath);
-                const existingCreateIdx = proposals.findIndex((p) => p.action === "create" && p.path === filePath);
-                const existingEditIdx = proposals.findIndex((p) => p.action === "edit" && p.path === filePath);
-                if (existingBase) {
-                  const propId = existingEditIdx !== -1 ? proposals[existingEditIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                  const nextProp = {
-                    id: propId,
-                    action: "edit",
-                    path: filePath,
-                    rationale,
-                    originalContent: existingBase.content,
-                    proposedContent: content,
-                    status: "pending"
-                  };
-                  if (existingEditIdx !== -1) proposals[existingEditIdx] = nextProp;
-                  else proposals.push(nextProp);
-                  pushTrace("write_file_content", `Staged update to ${filePath}`);
-                } else {
-                  const propId = existingCreateIdx !== -1 ? proposals[existingCreateIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                  const nextProp = {
-                    id: propId,
-                    action: "create",
-                    path: filePath,
-                    rationale,
-                    originalContent: "",
-                    proposedContent: content,
-                    status: "pending"
-                  };
-                  if (existingCreateIdx !== -1) proposals[existingCreateIdx] = nextProp;
-                  else proposals.push(nextProp);
-                  pushTrace("write_file_content", `Staged new file ${filePath}`);
-                }
-                lastVerifyAfterFinalEdit = false;
-                toolResult = {
-                  status: "pending_user_permission",
-                  path: filePath,
-                  message: "File staged for user approval and active in virtual workspace."
-                };
-              }
+              const filePath = checkedPath.path;
+              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Write ${filePath}`;
+              const existedBefore = getMergedWorkspaceMap().has(filePath);
+              const written = await formatAndUpsertFileProposal({
+                filePath,
+                content,
+                rationale,
+                isSurgicalEdit: false
+              });
+              ledger.setStage("implement");
+              pushTrace(
+                "write_file_content",
+                `${buildMode ? existedBefore ? "Updated" : "Created" : existedBefore ? "Staged update to" : "Staged new file"} ${filePath}`
+              );
+              pushExecutionEvent({
+                category: "file",
+                status: buildMode ? "success" : "pending_approval",
+                tool: "write_file_content",
+                title: `${existedBefore ? "Modify" : "Create"} ${filePath}`,
+                detail: rationale,
+                path: filePath,
+                proposalId: written.proposalId,
+                additions: written.additions,
+                deletions: written.deletions,
+                formatterUsed: written.formatterUsed
+              });
+              lastVerifyAfterFinalEdit = false;
+              toolResult = {
+                status: buildMode ? "applied" : "pending_user_permission",
+                path: filePath,
+                lineCount: written.formattedContent.split("\n").length,
+                formatterUsed: written.formatterUsed,
+                message: buildMode ? "File written to live build workspace and synced for commands." : "File staged for user approval and active in virtual workspace."
+              };
             }
-          } else if (callName === "patch_file_content") {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
+          } else if (canonicalTool === "patch_file_content") {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const targetBlock = typeof args.target_block === "string" ? args.target_block : "";
+            const replacementBlock = typeof args.replacement_block === "string" ? args.replacement_block : "";
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const checkedPath = validateWorkspaceRelativePath(args.path);
-              const targetBlock = typeof args.target_block === "string" ? args.target_block : "";
-              const replacementBlock = typeof args.replacement_block === "string" ? args.replacement_block : "";
-              if (!checkedPath.ok) {
-                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              const filePath = checkedPath.path;
+              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Patch ${filePath}`;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === void 0) {
+                toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
               } else {
-                const filePath = checkedPath.path;
-                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Patch ${filePath}`;
-                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-                if (currentVirtualContent === void 0) {
-                  toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
+                const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
+                if (!patched.ok) {
+                  toolResult = { error: patched.error };
                 } else {
-                  const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
-                  if (!patched.ok) {
-                    toolResult = { error: patched.error };
-                  } else {
-                    const existingBase = fileMap.get(filePath);
-                    const existingCreateIdx = proposals.findIndex((p) => p.action === "create" && p.path === filePath);
-                    const existingEditIdx = proposals.findIndex((p) => p.action === "edit" && p.path === filePath);
-                    if (!existingBase && existingCreateIdx !== -1) {
-                      proposals[existingCreateIdx] = {
-                        ...proposals[existingCreateIdx],
-                        proposedContent: patched.updatedContent,
-                        rationale
-                      };
-                    } else if (existingEditIdx !== -1) {
-                      proposals[existingEditIdx] = {
-                        ...proposals[existingEditIdx],
-                        proposedContent: patched.updatedContent,
-                        rationale
-                      };
-                    } else {
-                      proposals.push({
-                        id: `prop-${Date.now()}-${proposals.length + 1}`,
-                        action: "edit",
-                        path: filePath,
-                        rationale,
-                        originalContent: existingBase?.content ?? currentVirtualContent,
-                        proposedContent: patched.updatedContent,
-                        status: "pending"
-                      });
-                    }
-                    lastVerifyAfterFinalEdit = false;
-                    pushTrace("patch_file_content", `Patched ${filePath}`);
-                    toolResult = {
-                      status: "pending_user_permission",
-                      path: filePath,
-                      message: "Patch staged for user approval and applied in virtual workspace."
-                    };
-                  }
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: patched.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true
+                  });
+                  ledger.setStage("implement");
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace("patch_file_content", `Patched ${filePath}`);
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "patch_file_content",
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed
+                  });
+                  toolResult = {
+                    status: buildMode ? "applied" : "pending_user_permission",
+                    path: filePath,
+                    formatterUsed: written.formatterUsed,
+                    message: buildMode ? "Patch applied to live build workspace and synced for commands." : "Patch staged for user approval and applied in virtual workspace."
+                  };
                 }
               }
             }
-          } else if (callName === "delete_file_or_folder") {
+          } else if (canonicalTool === "insert_code") {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const codeToInsert = typeof args.code_to_insert === "string" ? args.code_to_insert : "";
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === void 0) {
+                toolResult = { error: `Cannot insert into non-existent file: ${filePath}` };
+              } else {
+                const ins = insertCodeAtLocation(currentVirtualContent, codeToInsert, {
+                  lineNumber: typeof args.line_number === "number" ? args.line_number : void 0,
+                  anchorText: typeof args.anchor_text === "string" ? args.anchor_text : void 0,
+                  position: args.position === "before" || args.position === "after" ? args.position : void 0
+                });
+                if (!ins.ok) {
+                  toolResult = { error: ins.error };
+                } else {
+                  const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Insert code at line ${ins.insertedAtLine} in ${filePath}`;
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: ins.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true
+                  });
+                  ledger.setStage("implement");
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace("insert_code", `Inserted code at line ${ins.insertedAtLine} in ${filePath}`);
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "insert_code",
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed
+                  });
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? "applied" : "pending_user_permission",
+                    path: filePath,
+                    insertedAtLine: ins.insertedAtLine,
+                    formatterUsed: written.formatterUsed
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === "replace_text") {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const oldText = typeof args.old_text === "string" ? args.old_text : "";
+            const newText = typeof args.new_text === "string" ? args.new_text : "";
+            const replaceAll = Boolean(args.replace_all);
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === void 0) {
+                toolResult = { error: `Cannot replace text in non-existent file: ${filePath}` };
+              } else {
+                const rep = replaceTextScoped(currentVirtualContent, oldText, newText, replaceAll);
+                if (!rep.ok) {
+                  toolResult = { error: rep.error };
+                } else {
+                  const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Replace ${rep.replacements} occurrence(s) in ${filePath}`;
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: rep.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true
+                  });
+                  ledger.setStage("implement");
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace("replace_text", `Replaced ${rep.replacements} match(es) in ${filePath}`);
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "replace_text",
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed
+                  });
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? "applied" : "pending_user_permission",
+                    path: filePath,
+                    replacementsCount: rep.replacements,
+                    formatterUsed: written.formatterUsed
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === "edit_symbol") {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const symbolName = typeof args.symbol_name === "string" ? args.symbol_name.trim() : "";
+            const replacementCode = typeof args.replacement_code === "string" ? args.replacement_code : "";
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === void 0) {
+                toolResult = { error: `File does not exist: ${filePath}` };
+              } else {
+                const symEdit = editSymbolBlock(currentVirtualContent, filePath, symbolName, replacementCode);
+                if (!symEdit.ok) {
+                  toolResult = { error: symEdit.error };
+                } else {
+                  const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Update symbol "${symbolName}" in ${filePath}`;
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: symEdit.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true
+                  });
+                  ledger.setStage("implement");
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace(
+                    "edit_symbol",
+                    `Edited "${symbolName}" in ${filePath} (lines ${symEdit.startLine}\u2013${symEdit.endLine})`
+                  );
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "edit_symbol",
+                    title: `Modify ${filePath} (${symbolName})`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed
+                  });
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? "applied" : "pending_user_permission",
+                    path: filePath,
+                    symbolName,
+                    startLine: symEdit.startLine,
+                    endLine: symEdit.endLine,
+                    formatterUsed: written.formatterUsed
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === "rename_symbol") {
+            const oldName = typeof args.old_name === "string" ? args.old_name.trim() : "";
+            const newName = typeof args.new_name === "string" ? args.new_name.trim() : "";
+            const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : "";
+            const extSet = extFilter ? new Set(
+              extFilter.split(",").map((s) => s.trim().toLowerCase().replace(/^\*/, "").replace(/^\./, "")).filter(Boolean)
+            ) : null;
+            const mergedNow = getMergedWorkspaceMap();
+            const targetPathsArr = extSet ? Array.from(mergedNow.keys()).filter((p) => {
+              const ext = p.includes(".") ? p.split(".").pop()?.toLowerCase() ?? "" : "";
+              return extSet.has(ext);
+            }) : void 0;
+            const ren = renameSymbolAcrossWorkspace(mergedNow, oldName, newName, targetPathsArr);
+            if (!ren.ok) {
+              toolResult = { error: ren.error || `Failed to rename symbol "${oldName}".` };
+            } else {
+              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Rename symbol "${oldName}" to "${newName}" across ${ren.updates.length} file(s)`;
+              for (const ed of ren.updates) {
+                const written = await formatAndUpsertFileProposal({
+                  filePath: ed.path,
+                  content: ed.updatedContent,
+                  rationale,
+                  isSurgicalEdit: true
+                });
+                pushExecutionEvent({
+                  category: "file",
+                  status: buildMode ? "success" : "pending_approval",
+                  tool: "rename_symbol",
+                  title: `Modify ${ed.path}`,
+                  detail: rationale,
+                  path: ed.path,
+                  proposalId: written.proposalId,
+                  additions: written.additions,
+                  deletions: written.deletions,
+                  formatterUsed: written.formatterUsed
+                });
+              }
+              ledger.setStage("implement");
+              lastVerifyAfterFinalEdit = false;
+              pushTrace("rename_symbol", `Renamed "${oldName}" \u2192 "${newName}" in ${ren.updates.length} file(s) (${ren.totalReplacements} usages)`);
+              toolResult = {
+                ok: true,
+                status: buildMode ? "applied" : "pending_user_permission",
+                oldName,
+                newName,
+                filesChanged: ren.updates.map((e) => e.path),
+                totalReplacements: ren.totalReplacements
+              };
+            }
+          } else if (canonicalTool === "edit_file_lines") {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : 1;
+            const endLine = typeof args.end_line === "number" ? Math.max(startLine, Math.floor(args.end_line)) : startLine;
+            const replacementLines = typeof args.replacement_content === "string" ? args.replacement_content : typeof args.replacement_lines === "string" ? args.replacement_lines : "";
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Edit lines ${startLine}\u2013${endLine} in ${filePath}`;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              if (currentVirtualContent === void 0) {
+                toolResult = { error: `Cannot edit non-existent file: ${filePath}. Create it first with write_file_content.` };
+              } else {
+                const editRes = editFileLines(currentVirtualContent, startLine, endLine, replacementLines);
+                if (!editRes.ok) {
+                  toolResult = { error: editRes.error };
+                } else {
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: editRes.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true
+                  });
+                  ledger.setStage("implement");
+                  lastVerifyAfterFinalEdit = false;
+                  pushTrace("edit_file_lines", `Edited ${filePath} (lines ${startLine}\u2013${endLine})`);
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "edit_file_lines",
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed
+                  });
+                  toolResult = {
+                    ok: true,
+                    status: buildMode ? "applied" : "pending_user_permission",
+                    path: filePath,
+                    linesReplaced: editRes.linesReplaced,
+                    formatterUsed: written.formatterUsed,
+                    message: buildMode ? `Lines ${startLine}\u2013${endLine} updated in live build workspace.` : `Lines ${startLine}\u2013${endLine} updated in virtual workspace and staged for user approval.`
+                  };
+                }
+              }
+            }
+          } else if (canonicalTool === "append_file_content") {
+            const checkedPath = validateWorkspaceRelativePath(args.path);
+            const contentToAppend = typeof args.content === "string" ? args.content : "";
+            if (!checkedPath.ok) {
+              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+            } else {
+              const filePath = checkedPath.path;
+              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Append content to ${filePath}`;
+              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+              const appendRes = appendFileContent(currentVirtualContent, contentToAppend);
+              const written = await formatAndUpsertFileProposal({
+                filePath,
+                content: appendRes.updatedContent,
+                rationale,
+                isSurgicalEdit: false
+              });
+              ledger.setStage("implement");
+              pushTrace(
+                "append_file_content",
+                currentVirtualContent === void 0 ? `Created & appended initial content to ${filePath}` : `Appended ${appendRes.appendedLines} line(s) to ${filePath}`
+              );
+              pushExecutionEvent({
+                category: "file",
+                status: buildMode ? "success" : "pending_approval",
+                tool: "append_file_content",
+                title: currentVirtualContent === void 0 ? `Create ${filePath}` : `Append ${filePath}`,
+                detail: rationale,
+                path: filePath,
+                proposalId: written.proposalId,
+                additions: written.additions,
+                deletions: written.deletions,
+                formatterUsed: written.formatterUsed
+              });
+              lastVerifyAfterFinalEdit = false;
+              toolResult = {
+                ok: true,
+                status: buildMode ? "applied" : "pending_user_permission",
+                path: filePath,
+                appendedLines: appendRes.appendedLines,
+                totalLines: written.formattedContent.split("\n").length,
+                formatterUsed: written.formatterUsed,
+                message: `Appended ${appendRes.appendedLines} line(s) to ${filePath} (${written.formattedContent.split("\n").length} lines total).`
+              };
+            }
+          } else if (canonicalTool === "delete_file_or_folder") {
             const checkedPath = validateWorkspaceRelativePath(args.path);
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid path: ${checkedPath.error}` };
@@ -9083,8 +13991,14 @@ ${prompt}`
               const rawPath = checkedPath.path;
               const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Delete ${rawPath}`;
               const existing = fileMap.get(rawPath);
+              const mergedMapNow = getMergedWorkspaceMap();
               if (existing) {
-                const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                for (let i = proposals.length - 1; i >= 0; i--) {
+                  if ((proposals[i].action === "edit" || proposals[i].action === "delete") && proposals[i].path === rawPath) {
+                    proposals.splice(i, 1);
+                  }
+                }
+                const proposalId = nextProposalId();
                 proposals.push({
                   id: proposalId,
                   action: "delete",
@@ -9094,18 +14008,46 @@ ${prompt}`
                   proposedContent: "",
                   status: "pending"
                 });
+                ledger.recordFileDelete(rawPath, rationale);
                 lastVerifyAfterFinalEdit = false;
-                pushTrace("delete_file_or_folder", `Staged file deletion ${rawPath} (awaiting approval)`);
-                toolResult = { status: "pending_user_permission", proposalId, path: rawPath };
+                pushTrace("delete_file_or_folder", `${buildMode ? "Deleted" : "Staged deletion"} ${rawPath}`);
+                pushExecutionEvent({
+                  category: "file",
+                  status: buildMode ? "success" : "pending_approval",
+                  tool: "delete_file_or_folder",
+                  title: `Delete ${rawPath}`,
+                  detail: rationale,
+                  path: rawPath,
+                  proposalId,
+                  deletions: existing.content.split("\n").length
+                });
+                toolResult = { status: buildMode ? "applied" : "pending_user_permission", proposalId, path: rawPath };
+              } else if (mergedMapNow.has(rawPath)) {
+                const filtered = proposals.filter((p) => !(p.action === "create" && p.path === rawPath));
+                proposals.splice(0, proposals.length, ...filtered);
+                ledger.recordFileDelete(rawPath, rationale);
+                lastVerifyAfterFinalEdit = false;
+                pushTrace("delete_file_or_folder", `Removed ${rawPath} from build workspace`);
+                pushExecutionEvent({
+                  category: "file",
+                  status: "success",
+                  tool: "delete_file_or_folder",
+                  title: `Delete ${rawPath}`,
+                  detail: rationale,
+                  path: rawPath
+                });
+                toolResult = { status: buildMode ? "applied" : "removed_staged_file", path: rawPath };
               } else {
-                const folderFiles = workspace.files.filter((f) => f.path === rawPath || f.path.startsWith(`${rawPath}/`)).map((f) => f.path);
-                const folderMatch = workspace.folders.some(
+                const folderFiles = Array.from(mergedMapNow.keys()).filter(
+                  (p) => p === rawPath || p.startsWith(`${rawPath}/`)
+                );
+                const folderMatch = getMergedWorkspaceFolders().some(
                   (fld) => fld === rawPath || fld.startsWith(`${rawPath}/`)
                 );
                 if (folderFiles.length === 0 && !folderMatch) {
                   toolResult = { error: `No file or folder found matching "${rawPath}".` };
                 } else {
-                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                  const proposalId = nextProposalId();
                   proposals.push({
                     id: proposalId,
                     action: "delete_bulk",
@@ -9117,10 +14059,22 @@ ${prompt}`
                     proposedContent: "",
                     status: "pending"
                   });
+                  for (const df of folderFiles) {
+                    ledger.recordFileDelete(df, rationale);
+                  }
                   lastVerifyAfterFinalEdit = false;
-                  pushTrace("delete_file_or_folder", `Staged folder deletion ${rawPath}/ (${folderFiles.length} files)`);
+                  pushTrace("delete_file_or_folder", `${buildMode ? "Deleted" : "Staged deletion"} ${rawPath}/ (${folderFiles.length} files)`);
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "delete_file_or_folder",
+                    title: `Delete folder ${rawPath}/ (${folderFiles.length} files)`,
+                    detail: rationale,
+                    path: rawPath,
+                    proposalId
+                  });
                   toolResult = {
-                    status: "pending_user_permission",
+                    status: buildMode ? "applied" : "pending_user_permission",
                     proposalId,
                     path: rawPath,
                     affectedFiles: folderFiles.length
@@ -9128,7 +14082,7 @@ ${prompt}`
                 }
               }
             }
-          } else if (callName === "rename_file_or_folder") {
+          } else if (canonicalTool === "rename_file_or_folder") {
             const checkedOld = validateWorkspaceRelativePath(args.path);
             const checkedNew = validateWorkspaceRelativePath(args.new_name);
             if (!checkedOld.ok) {
@@ -9150,7 +14104,7 @@ ${prompt}`
                 if (!checkedTargetNew.ok) {
                   toolResult = { error: `Invalid target path: ${checkedTargetNew.error}` };
                 } else {
-                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                  const proposalId = nextProposalId();
                   proposals.push({
                     id: proposalId,
                     action: "rename",
@@ -9161,10 +14115,21 @@ ${prompt}`
                     proposedContent: checkedTargetNew.path,
                     status: "pending"
                   });
+                  ledger.recordFileModify(checkedTargetNew.path, `Renamed from ${oldPath}`);
                   lastVerifyAfterFinalEdit = false;
-                  pushTrace("rename_file_or_folder", `Staged rename ${oldPath} \u2192 ${checkedTargetNew.path}`);
+                  pushTrace("rename_file_or_folder", `${buildMode ? "Renamed" : "Staged rename"} ${oldPath} \u2192 ${checkedTargetNew.path}`);
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "rename_file_or_folder",
+                    title: `Rename ${oldPath} -> ${checkedTargetNew.path}`,
+                    detail: rationale,
+                    path: oldPath,
+                    newPath: checkedTargetNew.path,
+                    proposalId
+                  });
                   toolResult = {
-                    status: "pending_user_permission",
+                    status: buildMode ? "applied" : "pending_user_permission",
                     proposalId,
                     oldPath,
                     newPath: checkedTargetNew.path
@@ -9172,7 +14137,7 @@ ${prompt}`
                 }
               }
             }
-          } else if (callName === "run_shell_command") {
+          } else if (canonicalTool === "run_shell_command") {
             const command = typeof args.command === "string" ? args.command.trim() : "";
             const rawCwd = typeof args.working_directory === "string" ? args.working_directory.trim() : "";
             const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : "";
@@ -9191,34 +14156,50 @@ ${prompt}`
                   validateArgsForSandbox(seg.cmd, seg.args, "/workspace", cwdAbs);
                 }
                 const sensitivity = classifyCommandSensitivity(command);
-                if (sensitivity.requiresApproval) {
-                  const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                const cmdDecision = classifyBuildModeCommand({
+                  buildMode,
+                  command,
+                  requiresApprovalInReviewMode: sensitivity.requiresApproval,
+                  reviewReason: sensitivity.reason
+                });
+                if (!cmdDecision.executeImmediately) {
+                  const proposalId = nextProposalId();
                   proposals.push({
                     id: proposalId,
                     action: "command",
                     path: safeCwd || workspace.name || ".",
                     command,
                     cwd: safeCwd,
-                    rationale: rationale || sensitivity.reason,
+                    rationale: rationale || cmdDecision.reason,
                     originalContent: "",
                     proposedContent: command,
                     status: "pending"
                   });
                   pushTrace("run_shell_command", `Staged command "${command}" for explicit user approval`);
+                  pushExecutionEvent({
+                    category: "command",
+                    status: "pending_approval",
+                    tool: "run_shell_command",
+                    title: `Command pending approval: ${command}`,
+                    detail: rationale || cmdDecision.reason,
+                    command,
+                    cwd: safeCwd || ".",
+                    proposalId
+                  });
                   toolResult = {
                     status: "pending_user_permission",
                     proposalId,
                     command,
                     cwd: safeCwd || ".",
                     requiresApproval: true,
-                    reason: sensitivity.reason,
+                    reason: cmdDecision.reason,
                     message: "Command staged for explicit user approval before execution."
                   };
                 } else {
                   const mergedMap = getMergedWorkspaceMap();
                   const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
                   const execRes = await runWorkspaceCommand({
-                    sessionId: `${req.hceSession.sid}:agent-${Date.now()}`,
+                    sessionId: getAgentSandboxSid(),
                     workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
                     command,
                     cwd: safeCwd,
@@ -9229,16 +14210,79 @@ ${prompt}`
                   const combinedLog = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
                   if (combinedLog) recentBuildLogs.push(combinedLog);
                   latestDiagnostics = parseCompilerDiagnostics(combinedLog);
-                  if (execRes.exitCode !== 0) buildFailureLoops++;
+                  const syncedProposals = syncSandboxCommandChangesToProposals({
+                    proposals,
+                    baseFilesMap: fileMap,
+                    updatedFiles: execRes.updatedFiles,
+                    deletedPaths: execRes.deletedPaths,
+                    createdFolders: execRes.createdFolders,
+                    buildMode: false,
+                    createProposalId: () => nextProposalId()
+                  });
+                  proposals.splice(0, proposals.length, ...syncedProposals);
+                  ledger.setStage("build");
+                  ledger.recordCommandRun(
+                    command,
+                    safeCwd || ".",
+                    execRes.exitCode,
+                    combinedLog ? combinedLog.slice(0, 200) : `Exit code ${execRes.exitCode}`
+                  );
+                  const isTestCmd = /\b(test|vitest|jest|unittest|pytest|node\s+--test)\b/i.test(command);
+                  const isBuildCmd = /\b(build|tsc|eslint|lint|node\s+-c|py_compile|vite|javac|gcc|g\+\+)\b/i.test(
+                    command
+                  );
+                  if (execRes.exitCode !== 0) {
+                    buildFailureLoops++;
+                    lastVerifyPassed = false;
+                  } else {
+                    if (sensitivity.requiresApproval && (isTestCmd || isBuildCmd)) {
+                      lastVerifyPassed = true;
+                      lastVerifyAfterFinalEdit = true;
+                    }
+                  }
+                  let cmdProposalId;
+                  if (sensitivity.requiresApproval) {
+                    cmdProposalId = nextProposalId();
+                    proposals.push({
+                      id: cmdProposalId,
+                      action: "command",
+                      path: safeCwd || workspace.name || ".",
+                      command,
+                      cwd: safeCwd,
+                      rationale: rationale || cmdDecision.reason,
+                      originalContent: "",
+                      proposedContent: command,
+                      commandOutput: combinedLog || `(exit code ${execRes.exitCode})`,
+                      commandExitCode: execRes.exitCode,
+                      status: "approved"
+                    });
+                  }
                   pushTrace(
                     "run_shell_command",
-                    `Ran read-only "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? "" : " \u2014 failed"}`
+                    `Ran "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? "" : " \u2014 failed"}`
                   );
+                  const errDiag = execRes.exitCode !== 0 ? classifyExecutionError(combinedLog, command) : null;
+                  pushExecutionEvent({
+                    category: isTestCmd ? "test" : isBuildCmd ? "build" : "command",
+                    status: execRes.exitCode === 0 ? "success" : "error",
+                    tool: "run_shell_command",
+                    title: command,
+                    detail: execRes.exitCode === 0 ? `Exited cleanly (0)` : errDiag?.recoveryHint || `Failed with exit code ${execRes.exitCode}`,
+                    command,
+                    cwd: safeCwd || ".",
+                    exitCode: execRes.exitCode,
+                    output: combinedLog || `(exit code ${execRes.exitCode})`,
+                    diagnostics: latestDiagnostics,
+                    proposalId: cmdProposalId
+                  });
                   toolResult = {
                     exitCode: execRes.exitCode,
                     stdout: execRes.stdout,
                     stderr: execRes.stderr,
+                    updatedFilesCount: execRes.updatedFiles.length,
+                    createdFoldersCount: execRes.createdFolders.length,
                     diagnosticsCount: latestDiagnostics.length,
+                    errorDiagnosis: errDiag,
                     retryAttemptsRemaining: Math.max(0, 5 - buildFailureLoops)
                   };
                 }
@@ -9247,25 +14291,60 @@ ${prompt}`
                 recentBuildLogs.push(msg);
                 latestDiagnostics = parseCompilerDiagnostics(msg);
                 buildFailureLoops++;
-                toolResult = { exitCode: 1, stdout: "", stderr: msg, error: msg };
+                ledger.recordCommandRun(command, safeCwd || ".", 1, msg);
+                pushExecutionEvent({
+                  category: "command",
+                  status: "error",
+                  tool: "run_shell_command",
+                  title: command,
+                  detail: msg,
+                  command,
+                  cwd: safeCwd || ".",
+                  exitCode: 1,
+                  output: msg,
+                  diagnostics: latestDiagnostics
+                });
+                toolResult = {
+                  exitCode: 1,
+                  stdout: "",
+                  stderr: msg,
+                  error: msg,
+                  errorDiagnosis: classifyExecutionError(msg, command)
+                };
               }
             }
-          } else if (callName === "get_compiler_diagnostics") {
+          } else if (canonicalTool === "get_compiler_diagnostics") {
             const joinedLogs = recentBuildLogs.slice(-5).join("\n");
             latestDiagnostics = parseCompilerDiagnostics(joinedLogs);
             pushTrace("get_compiler_diagnostics", `Parsed ${latestDiagnostics.length} compiler diagnostic(s)`);
+            pushExecutionEvent({
+              category: "diagnostic",
+              status: latestDiagnostics.length > 0 ? "error" : "success",
+              tool: "get_compiler_diagnostics",
+              title: `Compiler & build diagnostics (${latestDiagnostics.length})`,
+              detail: latestDiagnostics.length > 0 ? latestDiagnostics[0].error_message : "No compiler errors found in recent logs",
+              output: joinedLogs.slice(-2500),
+              diagnostics: latestDiagnostics
+            });
             toolResult = {
               diagnostics: latestDiagnostics,
               recentLogTail: joinedLogs.slice(-2500),
               retryAttemptsUsed: buildFailureLoops,
               maxRetries: 5
             };
-          } else if (callName === "run_automated_tests") {
+          } else if (canonicalTool === "run_automated_tests") {
             const mergedMap = getMergedWorkspaceMap();
             const explicitCmd = typeof args.test_command === "string" ? args.test_command.trim() : "";
             const hasPyTests = Array.from(mergedMap.keys()).some((k) => /test.*\.py$/i.test(k));
             const inferredCmd = explicitCmd || (hasPyTests ? "python3 -m unittest" : "node --test");
-            if (explicitCmd && !isAllowedAutomatedTestCommand(explicitCmd)) {
+            const cmdSens = explicitCmd ? classifyCommandSensitivity(explicitCmd) : { requiresApproval: false, reason: "" };
+            const buildTestAllowed = !explicitCmd || isAllowedAutomatedTestCommand(explicitCmd) || buildMode && classifyBuildModeCommand({
+              buildMode,
+              command: explicitCmd,
+              requiresApprovalInReviewMode: cmdSens.requiresApproval,
+              reviewReason: cmdSens.reason
+            }).executeImmediately;
+            if (!buildTestAllowed) {
               toolResult = {
                 passed: false,
                 command: explicitCmd,
@@ -9276,7 +14355,7 @@ ${prompt}`
               const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
               try {
                 const execRes = await runWorkspaceCommand({
-                  sessionId: `${req.hceSession.sid}:agent-tests-${Date.now()}`,
+                  sessionId: getAgentSandboxSid(),
                   workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
                   command: inferredCmd,
                   cwd: "",
@@ -9287,11 +14366,35 @@ ${prompt}`
                 const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
                 if (combined) recentBuildLogs.push(combined);
                 latestDiagnostics = parseCompilerDiagnostics(combined);
-                if (execRes.exitCode !== 0) buildFailureLoops++;
+                ledger.setStage("test");
+                ledger.recordTestRun(
+                  inferredCmd,
+                  execRes.exitCode === 0,
+                  combined.slice(0, 240) || `Exit code ${execRes.exitCode}`
+                );
+                if (execRes.exitCode !== 0) {
+                  buildFailureLoops++;
+                  lastVerifyPassed = false;
+                } else {
+                  lastVerifyPassed = true;
+                  lastVerifyAfterFinalEdit = true;
+                }
                 pushTrace(
                   "run_automated_tests",
                   `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? "passed" : `failed (exit ${execRes.exitCode})`}`
                 );
+                pushExecutionEvent({
+                  category: "test",
+                  status: execRes.exitCode === 0 ? "success" : "error",
+                  tool: "run_automated_tests",
+                  title: `Run tests: ${inferredCmd}`,
+                  detail: execRes.exitCode === 0 ? "All tests passed" : `Tests failed (exit ${execRes.exitCode})`,
+                  command: inferredCmd,
+                  cwd: ".",
+                  exitCode: execRes.exitCode,
+                  output: combined || `(exit code ${execRes.exitCode})`,
+                  diagnostics: latestDiagnostics
+                });
                 toolResult = {
                   passed: execRes.exitCode === 0,
                   command: inferredCmd,
@@ -9302,47 +14405,386 @@ ${prompt}`
               } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 buildFailureLoops++;
+                lastVerifyPassed = false;
+                ledger.recordTestRun(inferredCmd, false, msg);
+                pushExecutionEvent({
+                  category: "test",
+                  status: "error",
+                  tool: "run_automated_tests",
+                  title: `Run tests: ${inferredCmd}`,
+                  detail: msg,
+                  command: inferredCmd,
+                  cwd: ".",
+                  exitCode: 1,
+                  output: msg
+                });
                 toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
               }
             }
-          } else if (callName === "capture_ui_screenshot") {
+          } else if (canonicalTool === "launch_application") {
+            const startCommand = typeof args.start_command === "string" ? args.start_command : void 0;
+            const entryHtmlPath = typeof args.entry_html_path === "string" ? args.entry_html_path : void 0;
+            const healthPath = typeof args.health_path === "string" ? args.health_path : void 0;
+            const launchRes = await launchWorkspaceApplication({
+              ownerSid: req.hceSession.sid,
+              sandboxSessionId: getAgentSandboxSid(),
+              workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
+              filesMap: getMergedWorkspaceMap(),
+              folders: getMergedWorkspaceFolders(),
+              startCommand,
+              entryHtmlPath,
+              healthPath
+            });
+            ledger.setStage("visual_inspect");
+            if (launchRes.ok && launchRes.url) {
+              lastLaunchedUrl = launchRes.url;
+              ledger.markCompletionFlag("launched");
+              ledger.recordCommandRun(
+                `launch_application (${launchRes.commandLabel})`,
+                ".",
+                0,
+                `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`
+              );
+              pushTrace("launch_application", `App running at ${launchRes.url} (${launchRes.commandLabel})`);
+              pushExecutionEvent({
+                category: "build",
+                status: "success",
+                tool: "launch_application",
+                title: `Launch application (${launchRes.commandLabel})`,
+                detail: `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`,
+                command: launchRes.commandLabel
+              });
+            } else {
+              ledger.recordError("runtime_error", launchRes.error || "App launch failed");
+              pushTrace("launch_application", `App launch failed: ${launchRes.error}`);
+              pushExecutionEvent({
+                category: "build",
+                status: "error",
+                tool: "launch_application",
+                title: "Launch application failed",
+                detail: launchRes.error || "App launch failed",
+                output: launchRes.error
+              });
+            }
+            toolResult = launchRes;
+          } else if (canonicalTool === "open_application_preview") {
+            const merged = getMergedWorkspaceMap();
+            const requestedEntry = typeof args.entry_path === "string" ? args.entry_path.replace(/^\/+/, "") : "";
+            const entryPath = (requestedEntry && merged.has(requestedEntry) ? requestedEntry : "") || ["dist/index.html", "index.html", "public/index.html", "web/index.html"].find((p) => merged.has(p)) || Array.from(merged.keys()).find((p) => p.toLowerCase().endsWith(".html")) || "";
+            if (!entryPath) {
+              toolResult = { ok: false, error: "No HTML entry file found in workspace to open preview." };
+            } else {
+              prunePreviewSessions();
+              const previewId = crypto6.randomBytes(12).toString("hex");
+              previewSessions.set(previewId, {
+                id: previewId,
+                ownerSid: req.hceSession.sid,
+                files: new Map(merged),
+                updatedAt: Date.now()
+              });
+              const pt = issueScopedToken({
+                typ: "preview",
+                sid: req.hceSession.sid,
+                previewId
+              });
+              const previewUrl = `/api/preview/s/${previewId}/${entryPath.split("/").map(encodeURIComponent).join("/")}?pt=${encodeURIComponent(pt)}`;
+              const fullLocalUrl = `http://127.0.0.1:${actualPortForTool()}${previewUrl}`;
+              lastLaunchedUrl = fullLocalUrl;
+              ledger.setStage("visual_inspect");
+              pushTrace("open_application_preview", `Synced ${merged.size} files to live preview (${entryPath})`);
+              pushExecutionEvent({
+                category: "build",
+                status: "success",
+                tool: "open_application_preview",
+                title: `Open live preview (${entryPath})`,
+                detail: `Synced ${merged.size} workspace files`,
+                path: entryPath
+              });
+              toolResult = {
+                ok: true,
+                previewId,
+                entryPath,
+                previewUrl,
+                localUrl: fullLocalUrl,
+                fileCount: merged.size
+              };
+            }
+          } else if (canonicalTool === "capture_viewport_screenshot" || canonicalTool === "capture_full_page_screenshot" || canonicalTool === "capture_ui_screenshot") {
+            const fullPage = canonicalTool === "capture_full_page_screenshot";
+            const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
+            const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
+            const vw = typeof args.viewport_width === "number" ? args.viewport_width : fullPage ? 1440 : 1280;
+            const vh = typeof args.viewport_height === "number" ? args.viewport_height : fullPage ? 900 : 800;
+            const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : `${fullPage ? "Full page" : "Viewport"} (${vw}x${vh})`;
+            const waitForSelector = typeof args.wait_for_selector === "string" ? args.wait_for_selector.trim() : void 0;
+            const cap = await captureApplicationScreenshot({
+              ownerSid: req.hceSession.sid,
+              targetUrl,
+              filesMap: getMergedWorkspaceMap(),
+              entryPath,
+              serverPort: actualPortForTool(),
+              viewportWidth: vw,
+              viewportHeight: vh,
+              fullPage,
+              label,
+              waitForSelector
+            });
+            ledger.setStage("visual_inspect");
+            if (cap.captured && cap.artifact && cap.pngBuffer) {
+              recordScreenshotArtifact(cap.artifact);
+              multimodalFollowUpParts.push({
+                inlineData: { mimeType: "image/png", data: cap.pngBuffer.toString("base64") }
+              });
+              multimodalFollowUpParts.push({
+                text: `Captured screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}, ${cap.entryPath}). Call inspect_screenshot(shot_id="${cap.artifact.shotId}") to verify visual quality and resolve any defects.`
+              });
+            }
+            const telemetryDefects = deriveTelemetryDefects(cap.telemetry);
+            pushTrace(
+              canonicalTool,
+              cap.captured && cap.artifact ? `Captured ${cap.width}x${cap.height} (${cap.artifact.shotId})${telemetryDefects.length > 0 ? ` \u2014 ${telemetryDefects.length} DOM defect(s)` : ""}` : `Capture failed (${cap.error || "browser unavailable"})`
+            );
+            pushExecutionEvent({
+              category: "screenshot",
+              status: cap.captured ? "success" : "error",
+              tool: canonicalTool,
+              title: cap.captured ? `Screenshot ${label}` : `Screenshot capture failed`,
+              detail: cap.captured ? `${cap.width}x${cap.height} \xB7 ${telemetryDefects.length} DOM issue(s)` : cap.error || "Browser unavailable"
+            });
+            toolResult = {
+              captured: cap.captured,
+              shotId: cap.artifact?.shotId,
+              screenshotUrl: cap.artifact?.url,
+              entryPath: cap.entryPath,
+              width: cap.width,
+              height: cap.height,
+              fullPage,
+              telemetry: cap.telemetry,
+              telemetryDefects,
+              layoutAudit: cap.layoutAudit,
+              error: cap.error
+            };
+          } else if (canonicalTool === "capture_responsive_screenshots") {
+            const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
+            const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
+            const fullPage = args.full_page !== false;
+            const labelPrefix = typeof args.label_prefix === "string" ? args.label_prefix.trim() : void 0;
+            const suite = await captureResponsiveSuite({
+              ownerSid: req.hceSession.sid,
+              targetUrl,
+              filesMap: getMergedWorkspaceMap(),
+              entryPath,
+              serverPort: actualPortForTool(),
+              fullPage,
+              labelPrefix
+            });
+            ledger.setStage("visual_inspect");
+            const shotSummaries = [];
+            for (const cap of suite.captures) {
+              if (cap.captured && cap.artifact && cap.pngBuffer) {
+                recordScreenshotArtifact(cap.artifact);
+                multimodalFollowUpParts.push({
+                  inlineData: { mimeType: "image/png", data: cap.pngBuffer.toString("base64") }
+                });
+                multimodalFollowUpParts.push({
+                  text: `Responsive ${cap.artifact.viewportLabel} screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}).`
+                });
+                shotSummaries.push({
+                  shotId: cap.artifact.shotId,
+                  viewport: cap.artifact.viewportLabel,
+                  width: cap.width,
+                  height: cap.height,
+                  url: cap.artifact.url,
+                  defects: deriveTelemetryDefects(cap.telemetry)
+                });
+              }
+            }
+            pushTrace(
+              "capture_responsive_screenshots",
+              suite.ok ? `Captured ${shotSummaries.length} responsive screenshots (desktop, tablet, mobile)` : `Responsive capture failed: ${suite.error || "browser unavailable"}`
+            );
+            pushExecutionEvent({
+              category: "screenshot",
+              status: suite.ok ? "success" : "error",
+              tool: "capture_responsive_screenshots",
+              title: `Responsive screenshots (${shotSummaries.length})`,
+              detail: suite.ok ? "Desktop, tablet, and mobile captured" : suite.error || "Capture failed"
+            });
+            toolResult = {
+              ok: suite.ok,
+              shots: shotSummaries,
+              error: suite.error
+            };
+          } else if (canonicalTool === "inspect_screenshot") {
+            const shotId = typeof args.shot_id === "string" ? args.shot_id.trim() : "";
+            const question = typeof args.question === "string" ? args.question.trim() : void 0;
+            const visRes = await inspectScreenshotWithVision({
+              shotId,
+              ownerSid: req.hceSession.sid,
+              question,
+              aiClient: ai
+            });
+            ledger.setStage("visual_inspect");
+            if (visRes.artifact) {
+              const latestArt = getCapturedScreenshot(shotId);
+              if (latestArt) recordScreenshotArtifact(latestArt);
+            }
+            if (visRes.pngBuffer) {
+              multimodalFollowUpParts.push({
+                inlineData: { mimeType: "image/png", data: visRes.pngBuffer.toString("base64") }
+              });
+              multimodalFollowUpParts.push({
+                text: `Visual inspection of ${shotId}: verdict=${visRes.inspection.verdict}. ${visRes.inspection.summary}`
+              });
+            }
+            if (visRes.inspection.verdict !== "inspection_unavailable") {
+              ledger.recordVisionInspection(
+                shotId,
+                visRes.inspection.summary,
+                visRes.inspection.defects,
+                visRes.inspection.verdict === "passed" ? "pass" : "needs_fix"
+              );
+            } else if (visRes.inspection.defects.length > 0) {
+              ledger.recordError("visual_defect", `${shotId}: ${visRes.inspection.defects.join("; ")}`);
+            }
+            pushTrace(
+              "inspect_screenshot",
+              `Inspected ${shotId}: ${visRes.inspection.verdict} (${visRes.inspection.defects.length} defect(s))`
+            );
+            pushExecutionEvent({
+              category: "screenshot",
+              status: visRes.inspection.verdict === "defects_found" ? "error" : "success",
+              tool: "inspect_screenshot",
+              title: `Vision QA: ${visRes.inspection.verdict}`,
+              detail: visRes.inspection.summary
+            });
+            toolResult = {
+              ok: visRes.ok,
+              shotId,
+              inspection: visRes.inspection,
+              artifact: visRes.artifact
+            };
+          } else if (canonicalTool === "compare_screenshots") {
+            const beforeShotId = typeof args.before_shot_id === "string" ? args.before_shot_id.trim() : "";
+            const afterShotId = typeof args.after_shot_id === "string" ? args.after_shot_id.trim() : "";
+            const goal = typeof args.goal === "string" ? args.goal.trim() : void 0;
+            const cmpRes = await compareScreenshotsWithVision({
+              beforeShotId,
+              afterShotId,
+              ownerSid: req.hceSession.sid,
+              goal,
+              aiClient: ai
+            });
+            ledger.setStage("visual_inspect");
+            const afterArt = getCapturedScreenshot(afterShotId);
+            if (afterArt) {
+              recordScreenshotArtifact(afterArt);
+            }
+            if (cmpRes.improved && cmpRes.remainingDefects.length === 0) {
+              hasInspectedScreenshot = true;
+              unresolvedVisualDefects = 0;
+              ledger.recordVisionInspection(afterShotId, cmpRes.summary, [], "pass");
+            }
+            pushTrace(
+              "compare_screenshots",
+              `Compared ${beforeShotId} \u2192 ${afterShotId}: ${cmpRes.improved ? "Improved" : "Needs refinement"} (${cmpRes.remainingDefects.length} remaining)`
+            );
+            pushExecutionEvent({
+              category: "screenshot",
+              status: cmpRes.remainingDefects.length > 0 ? "error" : "success",
+              tool: "compare_screenshots",
+              title: `Compare screenshots (${beforeShotId} \u2192 ${afterShotId})`,
+              detail: cmpRes.summary
+            });
+            toolResult = cmpRes;
+          } else if (canonicalTool === "inspect_element") {
+            const selector = typeof args.selector === "string" ? args.selector.trim() : "";
+            const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
             const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
             const vw = typeof args.viewport_width === "number" ? args.viewport_width : 1280;
             const vh = typeof args.viewport_height === "number" ? args.viewport_height : 800;
-            const snap = await captureUiScreenshot({
+            const elemRes = await inspectPageElement({
+              selector,
+              targetUrl,
               filesMap: getMergedWorkspaceMap(),
               entryPath,
+              serverPort: actualPortForTool(),
               viewportWidth: vw,
-              viewportHeight: vh,
-              serverPort
+              viewportHeight: vh
             });
-            if (snap.captured && snap.pngBase64) {
-              multimodalFollowUpParts.push({
-                inlineData: { mimeType: "image/png", data: snap.pngBase64 }
-              });
-              multimodalFollowUpParts.push({
-                text: `UI screenshot captured for ${snap.entryPath} at ${snap.width}x${snap.height}. Inspect spacing, typography, contrast, and alignment above.`
-              });
-            }
             pushTrace(
-              "capture_ui_screenshot",
-              snap.captured ? `Captured ${snap.width}x${snap.height} screenshot of ${snap.entryPath}` : `UI audit for ${snap.entryPath} (${snap.error || "no browser screenshot"})`
+              "inspect_element",
+              elemRes.ok ? `Inspected "${selector}": ${elemRes.info?.foundCount ?? 0} match(es)` : `Element inspection failed (${elemRes.error})`
             );
-            toolResult = {
-              captured: snap.captured,
-              entryPath: snap.entryPath,
-              width: snap.width,
-              height: snap.height,
-              layoutAudit: snap.layoutAudit,
-              error: snap.error
+            pushExecutionEvent({
+              category: "screenshot",
+              status: elemRes.ok ? "success" : "error",
+              tool: "inspect_element",
+              title: `Inspect DOM element "${selector}"`,
+              detail: elemRes.ok ? `${elemRes.info?.foundCount ?? 0} match(es)` : elemRes.error || "Inspection failed"
+            });
+            toolResult = elemRes;
+          } else if (canonicalTool === "update_task_ledger") {
+            const reqs = Array.isArray(args.requirements) ? args.requirements.filter((r) => typeof r === "string" && r.trim().length > 0) : [];
+            if (reqs.length > 0) {
+              ledger.upsertRequirements(
+                reqs.map((label, idx) => ({
+                  id: `req-${idx + 1}`,
+                  label: label.trim(),
+                  status: "pending"
+                }))
+              );
+            }
+            const completedReq = typeof args.completed_requirement === "string" ? args.completed_requirement.trim() : "";
+            if (completedReq) {
+              ledger.upsertRequirements([
+                {
+                  id: `req-${completedReq.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24)}`,
+                  label: completedReq,
+                  status: "completed",
+                  evidence: typeof args.summary === "string" ? args.summary : void 0
+                }
+              ]);
+            }
+            const stageRaw = typeof args.stage === "string" ? args.stage.trim().toLowerCase() : "";
+            const stageAliases = {
+              intake: "understand",
+              understand: "understand",
+              inspecting: "inspect",
+              inspect: "inspect",
+              planning: "plan",
+              plan: "plan",
+              implementing: "implement",
+              implement: "implement",
+              building: "build",
+              build: "build",
+              testing: "test",
+              test: "test",
+              visual_qa: "visual_inspect",
+              visual_inspect: "visual_inspect",
+              recover: "recover",
+              verified: "verify",
+              verify: "verify",
+              reporting: "report",
+              report: "report"
             };
-          } else if (callName === "search_package_registry") {
+            const mappedStage = stageAliases[stageRaw];
+            if (mappedStage) {
+              ledger.setStage(mappedStage);
+            }
+            pushTrace("update_task_ledger", `Updated task ledger (stage: ${ledger.currentStage})`);
+            toolResult = {
+              ok: true,
+              stage: ledger.currentStage,
+              snapshot: ledger.toContextSnapshot()
+            };
+          } else if (canonicalTool === "search_package_registry") {
             const ecosystem = typeof args.ecosystem === "string" ? args.ecosystem : "npm";
             const query = typeof args.query === "string" ? args.query : "";
             const pkgRes = await searchPackageRegistry(ecosystem, query);
             pushTrace("search_package_registry", `Found ${pkgRes.packages.length} ${pkgRes.ecosystem} package(s) for "${pkgRes.query}"`);
             toolResult = pkgRes;
-          } else if (callName === "update_execution_checklist") {
+          } else if (canonicalTool === "update_execution_checklist") {
             const rawItems = Array.isArray(args.items) ? args.items : [];
             const normalized = rawItems.filter((x) => Boolean(x && typeof x === "object")).slice(0, 8).map((item, idx) => {
               const rawStatus = String(item.status || "pending").toLowerCase();
@@ -9359,7 +14801,7 @@ ${prompt}`
               pushTrace("update_execution_checklist", `Updated ${executionChecklist.length}-step progress checklist`);
             }
             toolResult = { ok: true, count: executionChecklist.length };
-          } else if (callName === "build_deliverable_package") {
+          } else if (canonicalTool === "build_deliverable_package") {
             const rawTarget = typeof args.target === "string" ? args.target.trim() : "";
             const validTargets = [
               "android-apk",
@@ -9390,15 +14832,32 @@ ${prompt}`
                 lastVerifyPassed = true;
                 lastVerifyAfterFinalEdit = true;
                 pushTrace("build_deliverable_package", `Packaged ${buildRes.deliverable.filename}`);
+                pushExecutionEvent({
+                  category: "build",
+                  status: "success",
+                  tool: "build_deliverable_package",
+                  title: `Package deliverable: ${buildRes.deliverable.filename}`,
+                  detail: buildRes.deliverable.summary,
+                  output: buildRes.commandOutput
+                });
               } else {
                 buildFailureLoops++;
                 if (buildRes.commandOutput) recentBuildLogs.push(buildRes.commandOutput);
                 latestDiagnostics = buildRes.diagnostics;
                 pushTrace("build_deliverable_package", `Packaging failed (${buildRes.errors.length} error(s))`);
+                pushExecutionEvent({
+                  category: "build",
+                  status: "error",
+                  tool: "build_deliverable_package",
+                  title: `Package deliverable (${target}) failed`,
+                  detail: buildRes.errors[0] || `${buildRes.errors.length} error(s)`,
+                  output: [buildRes.errors.join("\n"), buildRes.commandOutput || ""].filter(Boolean).join("\n"),
+                  diagnostics: latestDiagnostics
+                });
               }
               toolResult = buildRes;
             }
-          } else if (callName === "replan_task") {
+          } else if (canonicalTool === "replan_task") {
             hasPlan = true;
             const goal = typeof args.goal === "string" ? args.goal.trim() : "";
             const rootCause = typeof args.root_cause === "string" ? args.root_cause.trim() : "";
@@ -9439,6 +14898,13 @@ ${prompt}`
               "replan_task",
               `${rootCause ? `Root cause: ${rootCause} \xB7 ` : ""}Next: ${nextPart || goal || "Updated divide-and-conquer plan"} (${parts.length} sub-parts)`
             );
+            pushExecutionEvent({
+              category: "planning",
+              status: "running",
+              tool: "replan_task",
+              title: "Replanned task breakdown",
+              detail: rootCause ? `Root cause: ${rootCause}` : nextPart || goal || `${parts.length} sub-part(s)`
+            });
             toolResult = {
               ok: true,
               goal,
@@ -9446,110 +14912,162 @@ ${prompt}`
               subPartsCount: parts.length,
               nextPartToExecute: nextPart
             };
-          } else if (callName === "propose_firebase_setup" && mode === "agent") {
-            const mutGate = planManager.canMutateWorkspace(enforcePlanningLoops);
-            if (!mutGate.allowed) {
-              toolResult = { error: mutGate.reason };
-            } else {
-              const rawProjectId = typeof args.project_id === "string" ? args.project_id.trim().toLowerCase() : "";
-              const projectId = rawProjectId.replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "hce-firebase-app";
-              const projectName = typeof args.project_name === "string" && args.project_name.trim() ? args.project_name.trim() : projectId;
-              const rawPlatform = typeof args.platform === "string" ? args.platform.trim().toLowerCase() : "web";
-              const platform = rawPlatform === "android" || rawPlatform === "python" || rawPlatform === "fullstack" ? rawPlatform : "web";
-              const databaseId = typeof args.database_id === "string" && args.database_id.trim() ? args.database_id.trim() : "(default)";
-              const firestoreRules = typeof args.firestore_rules === "string" ? args.firestore_rules.trim() : "";
-              const blueprintJson = typeof args.blueprint_json === "string" ? args.blueprint_json.trim() : void 0;
-              const firebaseJson = typeof args.firebase_json === "string" && args.firebase_json.trim() ? args.firebase_json.trim() : JSON.stringify(
-                {
-                  firestore: {
-                    rules: "firestore.rules",
-                    indexes: "firestore.indexes.json"
-                  }
-                },
-                null,
-                2
-              );
-              const firebasercJson = JSON.stringify({ projects: { default: projectId } }, null, 2);
-              let sdkInitPath;
-              if (typeof args.sdk_init_path === "string" && args.sdk_init_path.trim()) {
-                const checkedSdk = validateWorkspaceRelativePath(args.sdk_init_path);
-                if (!checkedSdk.ok) {
-                  toolResult = { error: `Invalid sdk_init_path: ${checkedSdk.error}` };
-                  functionResponseParts.push({
-                    functionResponse: { id: call.id, name: callName, response: toolResult }
-                  });
-                  continue;
+          } else if (canonicalTool === "propose_firebase_setup" && mode === "agent") {
+            const rawProjectId = typeof args.project_id === "string" ? args.project_id.trim().toLowerCase() : "";
+            const projectId = rawProjectId.replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "hce-firebase-app";
+            const projectName = typeof args.project_name === "string" && args.project_name.trim() ? args.project_name.trim() : projectId;
+            const rawPlatform = typeof args.platform === "string" ? args.platform.trim().toLowerCase() : "web";
+            const platform = rawPlatform === "android" || rawPlatform === "python" || rawPlatform === "fullstack" ? rawPlatform : "web";
+            const databaseId = typeof args.database_id === "string" && args.database_id.trim() ? args.database_id.trim() : "(default)";
+            const firestoreRules = typeof args.firestore_rules === "string" ? args.firestore_rules.trim() : "";
+            const blueprintJson = typeof args.blueprint_json === "string" ? args.blueprint_json.trim() : void 0;
+            const firebaseJson = typeof args.firebase_json === "string" && args.firebase_json.trim() ? args.firebase_json.trim() : JSON.stringify(
+              {
+                firestore: {
+                  rules: "firestore.rules",
+                  indexes: "firestore.indexes.json"
                 }
-                sdkInitPath = checkedSdk.path;
-              }
-              const sdkInitContent = typeof args.sdk_init_content === "string" ? args.sdk_init_content : void 0;
-              const rawCfgPath = typeof args.config_file_path === "string" && args.config_file_path.trim() ? args.config_file_path : "firebase-applet-config.json";
-              const checkedCfg = validateWorkspaceRelativePath(rawCfgPath);
-              if (!checkedCfg.ok) {
-                toolResult = { error: `Invalid config_file_path: ${checkedCfg.error}` };
+              },
+              null,
+              2
+            );
+            const firebasercJson = JSON.stringify({ projects: { default: projectId } }, null, 2);
+            let sdkInitPath;
+            if (typeof args.sdk_init_path === "string" && args.sdk_init_path.trim()) {
+              const checkedSdk = validateWorkspaceRelativePath(args.sdk_init_path);
+              if (!checkedSdk.ok) {
+                toolResult = { error: `Invalid sdk_init_path: ${checkedSdk.error}` };
                 functionResponseParts.push({
                   functionResponse: { id: call.id, name: callName, response: toolResult }
                 });
                 continue;
               }
-              const configFilePath = checkedCfg.path;
-              const configFileContent = typeof args.config_file_content === "string" && args.config_file_content.trim() ? args.config_file_content.trim() : JSON.stringify(
-                {
+              sdkInitPath = checkedSdk.path;
+            }
+            const sdkInitContent = typeof args.sdk_init_content === "string" ? args.sdk_init_content : void 0;
+            const rawCfgPath = typeof args.config_file_path === "string" && args.config_file_path.trim() ? args.config_file_path : "firebase-applet-config.json";
+            const checkedCfg = validateWorkspaceRelativePath(rawCfgPath);
+            if (!checkedCfg.ok) {
+              toolResult = { error: `Invalid config_file_path: ${checkedCfg.error}` };
+              functionResponseParts.push({
+                functionResponse: { id: call.id, name: callName, response: toolResult }
+              });
+              continue;
+            }
+            const configFilePath = checkedCfg.path;
+            const configFileContent = typeof args.config_file_content === "string" && args.config_file_content.trim() ? args.config_file_content.trim() : JSON.stringify(
+              {
+                projectId,
+                appId: `1:000000000000:${platform}:${projectId}`,
+                apiKey: "",
+                authDomain: `${projectId}.firebaseapp.com`,
+                firestoreDatabaseId: databaseId,
+                storageBucket: `${projectId}.firebasestorage.app`
+              },
+              null,
+              2
+            );
+            const cliCommands = Array.isArray(args.cli_commands) ? args.cli_commands.filter((c) => typeof c === "string" && c.trim().length > 0) : [
+              "npx firebase-tools login",
+              `npx firebase-tools projects:create ${projectId} --display-name "${projectName}"`,
+              `npx firebase-tools use ${projectId}`,
+              "npx firebase-tools deploy --only firestore:rules"
+            ];
+            const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Configure Firebase project "${projectId}" and deploy Firestore Security Rules with explicit user agreement.`;
+            if (!firestoreRules) {
+              toolResult = { error: "firestore_rules is required so the user can review and agree to the security rules before connecting." };
+            } else {
+              const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+              proposals.push({
+                id: proposalId,
+                action: "firebase_setup",
+                path: projectId,
+                firebaseConfig: {
                   projectId,
-                  appId: `1:000000000000:${platform}:${projectId}`,
-                  apiKey: "",
-                  authDomain: `${projectId}.firebaseapp.com`,
-                  firestoreDatabaseId: databaseId,
-                  storageBucket: `${projectId}.firebasestorage.app`
+                  projectName,
+                  platform,
+                  databaseId,
+                  firestoreRules,
+                  blueprintJson,
+                  firebaseJson,
+                  firebasercJson,
+                  sdkInitPath,
+                  sdkInitContent,
+                  configFilePath,
+                  configFileContent,
+                  cliCommands
                 },
-                null,
-                2
-              );
-              const cliCommands = Array.isArray(args.cli_commands) ? args.cli_commands.filter((c) => typeof c === "string" && c.trim().length > 0) : [
-                "npx firebase-tools login",
-                `npx firebase-tools projects:create ${projectId} --display-name "${projectName}"`,
-                `npx firebase-tools use ${projectId}`,
-                "npx firebase-tools deploy --only firestore:rules"
-              ];
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Configure Firebase project "${projectId}" and deploy Firestore Security Rules with explicit user agreement.`;
-              if (!firestoreRules) {
-                toolResult = { error: "firestore_rules is required so the user can review and agree to the security rules before connecting." };
-              } else {
-                const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-                proposals.push({
-                  id: proposalId,
-                  action: "firebase_setup",
-                  path: projectId,
-                  firebaseConfig: {
-                    projectId,
-                    projectName,
-                    platform,
-                    databaseId,
-                    firestoreRules,
-                    blueprintJson,
-                    firebaseJson,
-                    firebasercJson,
-                    sdkInitPath,
-                    sdkInitContent,
-                    configFilePath,
-                    configFileContent,
-                    cliCommands
-                  },
-                  rationale,
-                  originalContent: "",
-                  proposedContent: firestoreRules,
-                  status: "pending"
+                rationale,
+                originalContent: "",
+                proposedContent: firestoreRules,
+                status: "pending"
+              });
+              lastVerifyAfterFinalEdit = false;
+              pushTrace("propose_firebase_setup", `Staged Firebase project "${projectId}" & Firestore Rules for user agreement`);
+              pushExecutionEvent({
+                category: "planning",
+                status: "pending_approval",
+                tool: "propose_firebase_setup",
+                title: `Stage Firebase setup (${projectId})`,
+                detail: "Awaiting explicit user agreement for Firestore security rules",
+                proposalId
+              });
+              toolResult = {
+                status: "pending_user_permission",
+                proposalId,
+                projectId,
+                message: "Firebase project configuration and firestore.rules staged for explicit user agreement before creating/writing config files."
+              };
+            }
+          } else if (canonicalTool === "deploy_to_free_hosting") {
+            const provider = typeof args.provider === "string" ? args.provider.trim().toLowerCase() : "hce-live-preview";
+            const projectName = typeof args.project_name === "string" && args.project_name.trim() ? args.project_name.trim() : suggestedWorkspaceName || workspace.name || "my-project";
+            const repoUrl = typeof args.repo_url === "string" ? args.repo_url.trim() : void 0;
+            const entryHtmlPath = typeof args.entry_html_path === "string" ? args.entry_html_path.trim() : void 0;
+            const buildOutputDir = typeof args.build_output_dir === "string" ? args.build_output_dir.trim() : void 0;
+            const deployRes = stageFreeHostingDeployment({
+              provider,
+              projectName,
+              repoUrl,
+              entryHtmlPath,
+              buildOutputDir
+            });
+            for (const fileToStage of deployRes.filesToCreate) {
+              const checked = validateWorkspaceRelativePath(fileToStage.path);
+              if (checked.ok) {
+                const filePath = checked.path;
+                const written = await formatAndUpsertFileProposal({
+                  filePath,
+                  content: fileToStage.content,
+                  rationale: fileToStage.rationale,
+                  isSurgicalEdit: false
                 });
-                lastVerifyAfterFinalEdit = false;
-                pushTrace("propose_firebase_setup", `Staged Firebase project "${projectId}" & Firestore Rules for user agreement`);
-                toolResult = {
-                  status: "pending_user_permission",
-                  proposalId,
-                  projectId,
-                  message: "Firebase project configuration and firestore.rules staged for explicit user agreement before creating/writing config files."
-                };
+                pushExecutionEvent({
+                  category: "file",
+                  status: buildMode ? "success" : "pending_approval",
+                  tool: "deploy_to_free_hosting",
+                  title: `Configure ${filePath}`,
+                  detail: fileToStage.rationale,
+                  path: filePath,
+                  proposalId: written.proposalId,
+                  additions: written.additions,
+                  deletions: written.deletions,
+                  formatterUsed: written.formatterUsed
+                });
               }
             }
+            lastVerifyAfterFinalEdit = false;
+            pushTrace("deploy_to_free_hosting", `Configured ${provider} free hosting (${deployRes.liveUrl})`);
+            toolResult = {
+              ok: true,
+              status: buildMode ? "applied" : "pending_user_permission",
+              provider: deployRes.provider,
+              liveUrl: deployRes.liveUrl,
+              previewUrl: deployRes.previewUrl,
+              filesStaged: deployRes.filesToCreate.map((f) => f.path),
+              instructions: deployRes.instructions,
+              message: deployRes.message
+            };
           } else {
             toolResult = { error: `Tool "${callName}" is unavailable or unsupported.` };
           }
@@ -9566,23 +15084,82 @@ ${prompt}`
           parts: [...functionResponseParts, ...multimodalFollowUpParts]
         });
       }
+      ledger.setStage("report");
+      const executionReport = ledger.buildVerifiedChangeReport();
+      const changedFilesSummary = buildChangedFilesSummary(proposals, buildMode);
+      if (toolExecutionsCount > 0 && (!finalReply || finalReply.trim().length < 20 || executionReport.outstandingIssues.length > 0 && finalReply.trim().length < 80)) {
+        sendEvent({
+          type: "status",
+          message: "Summarizing verified execution results and preparing final response...",
+          step: maxIterations
+        });
+        try {
+          const synthPrompt = buildPostToolSynthesisPrompt({
+            prompt,
+            report: executionReport,
+            executionEvents,
+            changedFilesSummary,
+            hitMaxIterations: !finalReply
+          });
+          const synthContents = compactAgentConversationContents(
+            [
+              ...contents,
+              {
+                role: "user",
+                parts: [{ text: synthPrompt }]
+              }
+            ],
+            8
+          );
+          const synthRes = await generateWithModelFallback({
+            generateContent: (params) => ai.models.generateContent(params),
+            contents: synthContents,
+            systemInstruction: `${systemInstruction}
+
+=== FINAL RESPONSE SYNTHESIS ===
+All tool calls have completed. Write a grounded final natural-language response based strictly on verified execution results.`,
+            tools: void 0,
+            reasoning: "deep",
+            mode
+          });
+          const synthText = (synthRes.response.text ?? "").trim();
+          if (synthText) {
+            finalReply = synthText;
+            activeModelLabel = synthRes.model.label;
+          }
+        } catch (synthErr) {
+          console.warn("[HCE Agent Final Synthesis Fallback]", synthErr);
+        }
+      }
       if (!finalReply) {
-        finalReply = proposals.length > 0 ? `I have finished building and verifying ${proposals.length} change${proposals.length > 1 ? "s" : ""}. Review and approve the file changes below.` : "Completed workspace inspection.";
+        finalReply = buildGroundedFallbackReply({
+          report: executionReport,
+          changedFilesSummary,
+          executionEvents
+        });
       }
       const resolvedSuggestedWorkspaceName = suggestedWorkspaceName || (!workspace.name.trim() && proposals.some((p) => p.action === "create") ? "hce-project" : "");
       const durationMs = Math.max(0, Date.now() - requestStartedAt);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      const progressUpdates = progressTracker.getUpdates();
       if (wantsStream) {
+        sendEvent({ type: "report", report: executionReport });
         sendEvent({
           type: "done",
           reply: finalReply,
           modelUsed: activeModelLabel,
           durationMs,
+          buildMode,
           suggestedWorkspaceName: resolvedSuggestedWorkspaceName || void 0,
           traces,
           proposals,
           checklist: executionChecklist,
-          deliverables
+          deliverables,
+          screenshots: capturedScreenshots,
+          executionReport,
+          progressUpdates,
+          executionEvents,
+          changedFilesSummary
         });
         res.end();
       } else {
@@ -9590,11 +15167,17 @@ ${prompt}`
           reply: finalReply,
           modelUsed: activeModelLabel,
           durationMs,
+          buildMode,
           suggestedWorkspaceName: resolvedSuggestedWorkspaceName || void 0,
           traces,
           proposals,
           checklist: executionChecklist,
-          deliverables
+          deliverables,
+          screenshots: capturedScreenshots,
+          executionReport,
+          progressUpdates,
+          executionEvents,
+          changedFilesSummary
         });
       }
     } catch (err) {
@@ -9624,7 +15207,7 @@ ${prompt}`
     next(err);
   });
   const sockets = /* @__PURE__ */ new Set();
-  const httpServer = http.createServer(app);
+  const httpServer = http2.createServer(app);
   httpServer.on("connection", (socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
@@ -9712,8 +15295,8 @@ export class ErrorOverlay {}
   } else {
     app.use(express.static(distDir));
     app.get("/{*splat}", (_req, res) => {
-      const indexFile = path8.join(distDir, "index.html");
-      if (fs8.existsSync(indexFile)) {
+      const indexFile = path11.join(distDir, "index.html");
+      if (fs9.existsSync(indexFile)) {
         res.sendFile(indexFile);
       } else {
         res.status(404).send("Build output not found. Run npm run build first.");
@@ -9728,18 +15311,26 @@ export class ErrorOverlay {}
     httpServer.once("error", onError);
     httpServer.listen(serverPort, listenHost, () => {
       httpServer.off("error", onError);
+      const boundAddr = httpServer.address();
+      if (typeof boundAddr === "object" && boundAddr && boundAddr.port > 0) {
+        resolvedListenPort = boundAddr.port;
+      }
       resolve();
     });
   });
   const addr = httpServer.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : serverPort;
+  resolvedListenPort = actualPort;
   const displayHost = listenHost === "0.0.0.0" ? "localhost" : listenHost;
   console.log(`Hafiz Code Editor (HCE) server running at http://${displayHost}:${actualPort}`);
   let closed = false;
   const shutdown = async () => {
     if (closed) return;
     closed = true;
-    await killAllWorkspaceProcesses().catch(() => void 0);
+    await Promise.all([
+      killAllWorkspaceProcesses().catch(() => void 0),
+      shutdownAllLaunchedApps().catch(() => void 0)
+    ]);
     if (viteMiddlewareServer) {
       await viteMiddlewareServer.close().catch(() => void 0);
     }
@@ -9765,8 +15356,8 @@ function isDirectCliEntry() {
   const invokedPath = process.argv[1];
   if (!invokedPath) return false;
   try {
-    const resolvedInvoked = fs8.existsSync(invokedPath) ? fs8.realpathSync(invokedPath) : path8.resolve(invokedPath);
-    const resolvedSelf = fs8.existsSync(__filename) ? fs8.realpathSync(__filename) : path8.resolve(__filename);
+    const resolvedInvoked = fs9.existsSync(invokedPath) ? fs9.realpathSync(invokedPath) : path11.resolve(invokedPath);
+    const resolvedSelf = fs9.existsSync(__filename) ? fs9.realpathSync(__filename) : path11.resolve(__filename);
     if (process.platform === "win32") {
       return resolvedInvoked.toLowerCase() === resolvedSelf.toLowerCase();
     }

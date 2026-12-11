@@ -303,6 +303,72 @@ export interface AgentExecutionReport {
   outstandingIssues: string[];
 }
 
+export type ExecutionEventCategory =
+  | 'planning'
+  | 'inspection'
+  | 'file'
+  | 'command'
+  | 'test'
+  | 'build'
+  | 'screenshot'
+  | 'diagnostic';
+
+export type ExecutionEventStatus =
+  | 'running'
+  | 'success'
+  | 'error'
+  | 'pending_approval'
+  | 'skipped';
+
+export interface AgentExecutionEvent {
+  id: string;
+  timestamp: number;
+  category: ExecutionEventCategory;
+  status: ExecutionEventStatus;
+  tool: string;
+  title: string;
+  detail?: string;
+  path?: string;
+  newPath?: string;
+  command?: string;
+  cwd?: string;
+  exitCode?: number;
+  output?: string;
+  diagnostics?: Array<{ path?: string; line?: number; message: string; severity?: string }>;
+  proposalId?: string;
+  additions?: number;
+  deletions?: number;
+  formatterUsed?: string;
+}
+
+export type AgentProgressPhase =
+  | 'understanding'
+  | 'planning'
+  | 'implementing'
+  | 'testing'
+  | 'diagnosing'
+  | 'verifying'
+  | 'summary';
+
+export interface AgentProgressUpdate {
+  id: string;
+  timestamp: number;
+  phase: AgentProgressPhase;
+  message: string;
+}
+
+export interface AgentChangedFileSummary {
+  path: string;
+  newPath?: string;
+  action: 'create' | 'edit' | 'delete' | 'rename' | 'create_folder' | 'delete_bulk';
+  purpose: string;
+  status: 'applied' | 'pending' | 'failed' | 'rejected';
+  additions: number;
+  deletions: number;
+  proposalId?: string;
+  formatterUsed?: string;
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
@@ -318,6 +384,9 @@ export interface AgentMessage {
   deliverables?: BuildDeliverable[];
   screenshots?: AgentScreenshotArtifact[];
   executionReport?: AgentExecutionReport;
+  progressUpdates?: AgentProgressUpdate[];
+  executionEvents?: AgentExecutionEvent[];
+  changedFilesSummary?: AgentChangedFileSummary[];
   contextFiles?: string[];
   attachments?: Array<{
     id: string;

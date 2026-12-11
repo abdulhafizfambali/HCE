@@ -36,8 +36,10 @@ import {
 import type {
   AgentAttachment,
   AgentChecklistItem,
+  AgentExecutionEvent,
   AgentExecutionReport,
   AgentMessage,
+  AgentProgressUpdate,
   AgentProposal,
   AgentScreenshotArtifact,
   AttachmentCategory,
@@ -48,12 +50,21 @@ import type {
 import { hceFetch } from '../utils/apiClient';
 import { computeLineDiff, getCompactDiffHunks } from '../utils/diffEngine';
 import { formatElapsedDuration, formatPromptQueueLabel } from '../utils/agentAndTerminalHelpers';
+import {
+  deriveChangedFilesSummary,
+  getBuildModeActionableProposals,
+} from '../utils/buildModePresentation';
 import { RichMessageContent } from './RichMessageContent';
 import {
   ExecutionReportDisclosure,
   ScreenshotCaptureStrip,
   ScreenshotLightboxModal,
 } from './AgentVerificationViews';
+import {
+  BuildProgressTimeline,
+  ChangedFilesSummaryCard,
+  ExecutionDetailsPanel,
+} from './BuildModeViews';
 import {
   extractOfficeDocumentText,
   inferAttachmentDescriptor,
@@ -137,6 +148,8 @@ interface AIAgentPanelProps {
   liveDeliverables?: BuildDeliverable[];
   liveScreenshots?: AgentScreenshotArtifact[];
   liveReport?: AgentExecutionReport | null;
+  liveProgressUpdates?: AgentProgressUpdate[];
+  liveExecutionEvents?: AgentExecutionEvent[];
   activeRequestStartedAt?: number | null;
   lastRunDurationMs?: number | null;
   promptQueue: QueuedAgentPrompt[];
@@ -774,6 +787,8 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
   liveDeliverables = [],
   liveScreenshots = [],
   liveReport = null,
+  liveProgressUpdates = [],
+  liveExecutionEvents = [],
   activeRequestStartedAt,
   lastRunDurationMs,
   promptQueue,
@@ -1184,9 +1199,15 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
           </div>
         ) : (
           messages.map((msg) => {
-            const pendingCount =
-              msg.proposals?.filter((p) => p.status === 'pending' && p.action !== 'firebase_setup')
-                .length ?? 0;
+            const isBuildRun = Boolean(msg.buildMode);
+            const renderedProposals = isBuildRun
+              ? getBuildModeActionableProposals(msg.proposals, Boolean(hasLocalFolder))
+              : msg.proposals ?? [];
+            const pendingCount = renderedProposals.filter(
+              (p) => p.status === 'pending' && p.action !== 'firebase_setup'
+            ).length;
+            const changedSummary = isBuildRun ? deriveChangedFilesSummary(msg) : [];
+            const executionEvents = msg.executionEvents ?? [];
 
             return (
               <div key={msg.id} className="space-y-2">
@@ -1220,7 +1241,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                     <span className="font-mono-code text-[10px]">
                       {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
-                    {msg.role === 'assistant' && msg.buildMode && canRevertMessageId?.(msg.id) && onRevertBuildMessage && (
+                    {msg.role === 'assistant' && isBuildRun && canRevertMessageId?.(msg.id) && onRevertBuildMessage && (
                       <button
                         type="button"
                         onClick={() => onRevertBuildMessage(msg.id)}
@@ -1248,7 +1269,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                   </div>
                 </div>
 
-                {msg.traces && msg.traces.length > 0 && (
+                {!isBuildRun && msg.traces && msg.traces.length > 0 && (
                   <details
                     className="rounded border px-2.5 py-1.5 text-[11px]"
                     style={{
@@ -1289,6 +1310,10 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                   </div>
                 )}
 
+                {isBuildRun && msg.progressUpdates && msg.progressUpdates.length > 0 && (
+                  <BuildProgressTimeline updates={msg.progressUpdates} />
+                )}
+
                 <div
                   dir="auto"
                   className="text-xs leading-relaxed break-words rounded-md p-2.5 border space-y-2.5"
@@ -1315,7 +1340,15 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                   <ExecutionChecklistCard items={msg.checklist} />
                 )}
 
-                {msg.screenshots && msg.screenshots.length > 0 && (
+                {isBuildRun && changedSummary.length > 0 && (
+                  <ChangedFilesSummaryCard
+                    items={changedSummary}
+                    proposals={msg.proposals}
+                    onInspectProposalDiff={onInspectProposalDiff}
+                  />
+                )}
+
+                {!isBuildRun && msg.screenshots && msg.screenshots.length > 0 && (
                   <ScreenshotCaptureStrip
                     screenshots={msg.screenshots}
                     onSelectShot={(shot) =>
@@ -1324,7 +1357,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                   />
                 )}
 
-                {msg.executionReport && (
+                {!isBuildRun && msg.executionReport && (
                   <ExecutionReportDisclosure report={msg.executionReport} />
                 )}
 
@@ -1332,9 +1365,25 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                   <DeliverableCardsList items={msg.deliverables} />
                 )}
 
-                {msg.proposals && msg.proposals.length > 0 && (
+                {isBuildRun &&
+                  (executionEvents.length > 0 ||
+                    (msg.screenshots && msg.screenshots.length > 0) ||
+                    Boolean(msg.executionReport)) && (
+                    <ExecutionDetailsPanel
+                      events={executionEvents}
+                      proposals={msg.proposals}
+                      screenshots={msg.screenshots}
+                      executionReport={msg.executionReport}
+                      onInspectProposalDiff={onInspectProposalDiff}
+                      onSelectScreenshot={(shot) =>
+                        setPreviewShotState({ shot, list: msg.screenshots ?? [shot] })
+                      }
+                    />
+                  )}
+
+                {renderedProposals.length > 0 && (
                   <div className="space-y-2 pt-1">
-                    {(pendingCount > 1 || (Boolean(msg.buildMode) && hasLocalFolder && pendingCount > 0)) && (
+                    {(pendingCount > 1 || (isBuildRun && hasLocalFolder && pendingCount > 0)) && (
                       <div
                         className="flex items-center justify-between px-2.5 py-1.5 rounded border text-[11px]"
                         style={{
@@ -1343,7 +1392,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                         }}
                       >
                         <span>
-                          {msg.buildMode && hasLocalFolder
+                          {isBuildRun && hasLocalFolder
                             ? `${pendingCount} built file${pendingCount === 1 ? '' : 's'} ready in memory — save to local folder?`
                             : `${pendingCount} pending file permissions`}
                         </span>
@@ -1354,7 +1403,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                             className="px-2 py-0.5 rounded border hover:bg-[var(--hce-surface-hover)]"
                             style={{ borderColor: 'var(--hce-border)' }}
                           >
-                            {msg.buildMode && hasLocalFolder ? 'Discard' : 'Reject All'}
+                            {isBuildRun && hasLocalFolder ? 'Discard' : 'Reject All'}
                           </button>
                           <button
                             type="button"
@@ -1363,13 +1412,13 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                             style={{ backgroundColor: 'var(--hce-accent)' }}
                           >
                             <CheckCheck className="w-3 h-3" />
-                            <span>{msg.buildMode && hasLocalFolder ? 'Save All to Folder' : 'Approve All'}</span>
+                            <span>{isBuildRun && hasLocalFolder ? 'Save All to Folder' : 'Approve All'}</span>
                           </button>
                         </div>
                       </div>
                     )}
 
-                    {msg.proposals.map((prop) => (
+                    {renderedProposals.map((prop) => (
                       <ProposalDiffCard
                         key={prop.id}
                         proposal={prop}
@@ -1416,11 +1465,15 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
               </span>
             </div>
 
+            {buildMode && liveProgressUpdates.length > 0 && (
+              <BuildProgressTimeline updates={liveProgressUpdates} title="Live Progress" />
+            )}
+
             {liveChecklist.length > 0 && (
               <ExecutionChecklistCard items={liveChecklist} title="Live Progress Checklist" />
             )}
 
-            {liveScreenshots.length > 0 && (
+            {!buildMode && liveScreenshots.length > 0 && (
               <ScreenshotCaptureStrip
                 screenshots={liveScreenshots}
                 onSelectShot={(shot) =>
@@ -1429,20 +1482,36 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
               />
             )}
 
-            {liveReport && <ExecutionReportDisclosure report={liveReport} />}
+            {!buildMode && liveReport && <ExecutionReportDisclosure report={liveReport} />}
 
             {liveDeliverables.length > 0 && (
               <DeliverableCardsList items={liveDeliverables} />
             )}
 
-            {liveSteps.length > 1 && (
-              <ul className="space-y-0.5 pl-5 border-l text-[11px]" style={{ borderColor: 'var(--hce-border)' }}>
-                {liveSteps.slice(-4, -1).map((stepText, idx) => (
-                  <li key={`${idx}-${stepText}`} className="truncate opacity-80">
-                    {stepText}
-                  </li>
-                ))}
-              </ul>
+            {buildMode ? (
+              (liveExecutionEvents.length > 0 ||
+                liveScreenshots.length > 0 ||
+                Boolean(liveReport)) && (
+                <ExecutionDetailsPanel
+                  events={liveExecutionEvents}
+                  screenshots={liveScreenshots}
+                  executionReport={liveReport}
+                  onInspectProposalDiff={onInspectProposalDiff}
+                  onSelectScreenshot={(shot) =>
+                    setPreviewShotState({ shot, list: liveScreenshots })
+                  }
+                />
+              )
+            ) : (
+              liveSteps.length > 1 && (
+                <ul className="space-y-0.5 pl-5 border-l text-[11px]" style={{ borderColor: 'var(--hce-border)' }}>
+                  {liveSteps.slice(-4, -1).map((stepText, idx) => (
+                    <li key={`${idx}-${stepText}`} className="truncate opacity-80">
+                      {stepText}
+                    </li>
+                  ))}
+                </ul>
+              )
             )}
           </div>
         )}

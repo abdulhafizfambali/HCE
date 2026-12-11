@@ -111,6 +111,19 @@ import {
 import { AGENT_ENGINEERING_TRAINING } from './server/agentTrainingKnowledge.ts';
 import { compactAgentConversationContents } from './server/contextCompactor.ts';
 import { ACTIVE_HCE_TOOL_DECLARATIONS } from './server/toolRegistry.ts';
+import { formatSourceCode } from './server/codeFormatter.ts';
+import {
+  buildChangedFilesSummary,
+  buildGroundedFallbackReply,
+  buildPostToolSynthesisPrompt,
+  computeLineDeltaStats,
+  MilestoneProgressTracker,
+} from './server/agentLifecycle.ts';
+import type {
+  AgentExecutionEvent,
+  ExecutionEventCategory,
+  ExecutionEventStatus,
+} from './src/types/ide.ts';
 import {
   createRateLimiter,
   enforceSameOriginMutation,
@@ -206,6 +219,7 @@ interface StagedProposal {
   originalContent: string;
   proposedContent: string;
   status: 'pending' | 'approved' | 'rejected';
+  formatterUsed?: string;
 }
 
 interface TraceStep {
@@ -345,6 +359,7 @@ export interface StartServerOptions {
   appRootDir?: string;
   userDataDir?: string;
   desktopMode?: boolean;
+  aiClientFactory?: () => GoogleGenAI | null;
 }
 
 export interface StartedHceServer {
@@ -385,6 +400,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
   let resolvedListenPort = typeof serverPort === 'number' && serverPort > 0 ? serverPort : 3000;
   const actualPortForTool = () => resolvedListenPort;
+  const resolveAiClient = options.aiClientFactory ?? createGeminiClient;
 
   if (envLoadSummary.loadedFiles.length > 0) {
     console.log(
@@ -1774,7 +1790,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         return;
       }
 
-      const ai = createGeminiClient();
+      const ai = resolveAiClient();
       if (!ai) {
         res.status(500).json({
           error:
@@ -1831,6 +1847,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
       const traces: TraceStep[] = [];
       const proposals: StagedProposal[] = [];
+      const executionEvents: AgentExecutionEvent[] = [];
+      const progressTracker = new MilestoneProgressTracker();
       const recentBuildLogs: string[] = [];
       let latestDiagnostics: CompilerDiagnosticItem[] = [];
       let executionChecklist: Array<{
@@ -1852,6 +1870,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       let nudgesUsed = 0;
       let readFilesCount = (body.contextFiles ?? []).length;
       let hasPlan = false;
+      let eventSeq = 0;
+      let toolExecutionsCount = 0;
+      let lastStepHadModelProse = false;
 
       const getMergedWorkspaceMap = () =>
         applyStagedChangesToVirtualMap(workspace.files, proposals);
@@ -1889,7 +1910,65 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         sendEvent({ type: 'trace', trace });
       };
 
-      const upsertFileProposal = (filePath: string, nextContent: string, rationale: string) => {
+      const pushExecutionEvent = (params: {
+        category: ExecutionEventCategory;
+        status: ExecutionEventStatus;
+        tool: string;
+        title: string;
+        detail?: string;
+        path?: string;
+        newPath?: string;
+        command?: string;
+        cwd?: string;
+        exitCode?: number;
+        output?: string;
+        diagnostics?: Array<
+          | { path?: string; line?: number; message: string; severity?: string }
+          | CompilerDiagnosticItem
+        >;
+        proposalId?: string;
+        additions?: number;
+        deletions?: number;
+        formatterUsed?: string;
+      }) => {
+        const normalizedDiagnostics = params.diagnostics?.map((d) =>
+          'error_message' in d
+            ? {
+                path: d.file_path,
+                line: d.line_number,
+                message: d.error_message,
+                severity: d.severity,
+              }
+            : d
+        );
+        const event: AgentExecutionEvent = {
+          id: `evt-${Date.now()}-${++eventSeq}`,
+          timestamp: Date.now(),
+          ...params,
+          diagnostics: normalizedDiagnostics,
+          output: params.output ? params.output.slice(0, 12_000) : undefined,
+        };
+        executionEvents.push(event);
+        sendEvent({ type: 'execution_event', event });
+
+        const milestoneUpdate = progressTracker.recordExecutionMilestone({
+          category: event.category,
+          status: event.status,
+          title: event.title,
+          detail: event.detail,
+          hasModelSpokenThisStep: lastStepHadModelProse,
+        });
+        if (milestoneUpdate) {
+          sendEvent({ type: 'progress', update: milestoneUpdate });
+        }
+      };
+
+      const upsertFileProposal = (
+        filePath: string,
+        nextContent: string,
+        rationale: string,
+        formatterUsed?: string
+      ): { proposalId: string; additions: number; deletions: number } => {
         // Remove any prior pending deletion on the same path so the proposal list remains unambiguous.
         for (let i = proposals.length - 1; i >= 0; i--) {
           if (proposals[i].action === 'delete' && proposals[i].path === filePath) {
@@ -1899,23 +1978,28 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         const existingBase = fileMap.get(filePath);
         const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
         const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
+        const prevVirtual = getMergedWorkspaceMap().get(filePath) ?? '';
+        const delta = computeLineDeltaStats(prevVirtual, nextContent);
+
         if (!existingBase && existingCreateIdx !== -1) {
           proposals[existingCreateIdx] = {
             ...proposals[existingCreateIdx],
             proposedContent: nextContent,
             rationale,
+            formatterUsed: formatterUsed ?? proposals[existingCreateIdx].formatterUsed,
           };
           ledger.recordFileCreate(filePath, rationale);
-          return proposals[existingCreateIdx].id;
+          return { proposalId: proposals[existingCreateIdx].id, ...delta };
         }
         if (existingEditIdx !== -1) {
           proposals[existingEditIdx] = {
             ...proposals[existingEditIdx],
             proposedContent: nextContent,
             rationale,
+            formatterUsed: formatterUsed ?? proposals[existingEditIdx].formatterUsed,
           };
           ledger.recordFileModify(filePath, rationale);
-          return proposals[existingEditIdx].id;
+          return { proposalId: proposals[existingEditIdx].id, ...delta };
         }
         const propId = nextProposalId();
         const action: 'create' | 'edit' = existingBase ? 'edit' : 'create';
@@ -1927,13 +2011,42 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           originalContent: existingBase?.content ?? '',
           proposedContent: nextContent,
           status: 'pending',
+          formatterUsed,
         });
         if (action === 'create') {
           ledger.recordFileCreate(filePath, rationale);
         } else {
           ledger.recordFileModify(filePath, rationale);
         }
-        return propId;
+        return { proposalId: propId, ...delta };
+      };
+
+      const formatAndUpsertFileProposal = async (params: {
+        filePath: string;
+        content: string;
+        rationale: string;
+        isSurgicalEdit?: boolean;
+      }) => {
+        const mergedBefore = getMergedWorkspaceMap();
+        const previousContent = mergedBefore.get(params.filePath);
+        const fmt = await formatSourceCode({
+          filePath: params.filePath,
+          content: params.content,
+          workspaceFiles: mergedBefore,
+          originalContent: previousContent,
+          isSurgicalEdit: Boolean(params.isSurgicalEdit && previousContent !== undefined),
+        });
+        const upserted = upsertFileProposal(
+          params.filePath,
+          fmt.formatted,
+          params.rationale,
+          fmt.formatterUsed
+        );
+        return {
+          ...upserted,
+          formattedContent: fmt.formatted,
+          formatterUsed: fmt.formatterUsed,
+        };
       };
 
       const recordScreenshotArtifact = (artifact: ReturnType<typeof getCapturedScreenshot>) => {
@@ -2077,13 +2190,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         buildMode
           ? [
               '=== BUILD MODE ACTIVE (AUTONOMOUS BUILD, TEST & FIX) ===',
-              'You are in AUTONOMOUS BUILD MODE (identical to a live senior engineer inside an active dev environment):',
+              'You are in AUTONOMOUS BUILD MODE (identical to a live senior software engineer inside an active dev environment):',
               '1. NO PERMISSION DELAYS: Do NOT wait for 5 planning review loops (`review_implementation_plan` / `iterate_plan_item` loops are NOT required in Build Mode). Optionally share a short checklist with `update_execution_checklist` and immediately inspect/build.',
-              '2. INSTANT WORKSPACE & SANDBOX SYNC: Every `propose_create_folder`, `write_file_content`, `patch_file_content`, `edit_file_lines`, `insert_code`, `replace_text`, `edit_symbol`, `rename_symbol`, `append_file_content`, `delete_file_or_folder`, and `rename_file_or_folder` executes immediately in your live workspace AND persists to your shared build sandbox!',
-              '3. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!).',
-              '4. WRITE SUBSTANTIAL, PRODUCTION-GRADE CODE: Never build 30-line toy stubs for real projects. Write complete, richly detailed backend servers, models, routes, views, styling, and tests across clean modular files.',
-              '5. HONEST VERIFICATION & VISUAL QA: Run actual syntax checks, build scripts, unit tests, and Playwright screenshot/vision verification (`launch_application`, `capture_responsive_screenshots`, `inspect_screenshot`). Never echo fake "done" messages.',
-              '6. HOSTING & OS PACKAGING: Call `deploy_to_free_hosting` when asked to host/preview a site, and `build_deliverable_package` when asked to package for Windows/macOS/Linux/Android.',
+              '2. PROFESSIONAL COMMUNICATION LIFECYCLE: Communicate naturally before, during key phase transitions, and after execution completes:',
+              '   - Begin non-trivial tasks with a brief understanding/plan note alongside your initial inspection or setup tool calls.',
+              '   - Emit concise milestone updates ONLY at meaningful phase transitions (e.g., finished inspecting structure, implementing backend/UI, running tests, diagnosing & fixing an error). NEVER narrate individual file reads or writes.',
+              '   - After all tools complete, write a clear, accurate final response grounded strictly in actual tool results (what changed, tests/builds run and results, errors fixed, any remaining limitations). Never paste giant full-file dumps into the chat.',
+              '3. CONVENTIONAL SOURCE FORMATTING: Write clean, idiomatic, properly indented multi-line source code across all languages (never compressed single-line CSS rules or cramped blocks).',
+              '4. INSTANT WORKSPACE & SANDBOX SYNC: Every `propose_create_folder`, `write_file_content`, `patch_file_content`, `edit_file_lines`, `insert_code`, `replace_text`, `edit_symbol`, `rename_symbol`, `append_file_content`, `delete_file_or_folder`, and `rename_file_or_folder` executes immediately in your live workspace AND persists to your shared build sandbox!',
+              '5. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!).',
+              '6. WRITE SUBSTANTIAL, PRODUCTION-GRADE CODE: Never build 30-line toy stubs for real projects. Write complete, richly detailed backend servers, models, routes, views, styling, and tests across clean modular files.',
+              '7. HONEST VERIFICATION & VISUAL QA: Run actual syntax checks, build scripts, unit tests, and Playwright screenshot/vision verification (`launch_application`, `capture_responsive_screenshots`, `inspect_screenshot`). Never echo fake "done" messages.',
+              '8. HOSTING & OS PACKAGING: Call `deploy_to_free_hosting` when asked to host/preview a site, and `build_deliverable_package` when asked to package for Windows/macOS/Linux/Android.',
             ].join('\n')
           : mode === 'agent'
             ? [
@@ -2256,6 +2374,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           break;
         }
 
+        lastStepHadModelProse = false;
         if (responseText) {
           const firstLine = responseText.split('\n')[0].trim();
           if (firstLine) {
@@ -2264,6 +2383,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               message: firstLine.length > 100 ? `${firstLine.slice(0, 97)}...` : firstLine,
               step: step + 1,
             });
+          }
+          const phaseHint =
+            ledger.currentStage === 'understand'
+              ? 'understanding'
+              : ledger.currentStage === 'plan'
+                ? 'planning'
+                : ledger.currentStage === 'test' || ledger.currentStage === 'build'
+                  ? 'testing'
+                  : ledger.currentStage === 'recover'
+                    ? 'diagnosing'
+                    : ledger.currentStage === 'verify'
+                      ? 'verifying'
+                      : 'implementing';
+          const proseUpdate = progressTracker.recordModelProse(responseText, phaseHint);
+          if (proseUpdate) {
+            lastStepHadModelProse = true;
+            sendEvent({ type: 'progress', update: proseUpdate });
           }
         }
 
@@ -2288,6 +2424,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         };
 
         for (const call of calls) {
+          toolExecutionsCount++;
           const callName = call.name ?? '';
           const canonicalTool = TOOL_ALIASES[callName] ?? callName;
           const args = (call.args ?? {}) as Record<string, unknown>;
@@ -2327,6 +2464,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ? `Pass ${initRes.reviewPass}/5: ${summary} (${plannedFiles.length} files)`
                 : `Pass ${initRes.reviewPass}/5: Initial plan (${plannedFiles.length} files)`
             );
+            pushExecutionEvent({
+              category: 'planning',
+              status: 'success',
+              tool: 'set_implementation_plan',
+              title: 'Implementation plan drafted',
+              detail: summary || `${plannedFiles.length} planned files`,
+            });
             toolResult = {
               status: 'initial_plan_drafted',
               architectureSummary: summary,
@@ -2363,6 +2507,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ? `Pass ${reviewRes.reviewPass}/5 approved (${reviewRes.plannedItems.length} plan items ready)`
                 : `Pass ${reviewRes.reviewPass}/5 reviewed (${gapsFound.length} gap(s) flagged)`
             );
+            pushExecutionEvent({
+              category: 'planning',
+              status: reviewRes.accepted ? 'success' : 'running',
+              tool: 'review_implementation_plan',
+              title: reviewRes.accepted
+                ? `Plan approved (Pass ${reviewRes.reviewPass}/5)`
+                : `Plan reviewed (Pass ${reviewRes.reviewPass}/5)`,
+              detail:
+                gapsFound.length > 0
+                  ? `${gapsFound.length} gap(s) flagged`
+                  : `${reviewRes.plannedItems.length} planned item(s)`,
+            });
             toolResult = reviewRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'iterate_plan_item' && mode === 'agent') {
             const iterRes = planManager.recordItemIteration({
@@ -2384,6 +2540,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 'iterate_plan_item',
                 `${iterRes.itemLabel} — Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? ' (Resolved & verified)' : ''}`
               );
+              pushExecutionEvent({
+                category: 'planning',
+                status: iterRes.resolved ? 'success' : 'running',
+                tool: 'iterate_plan_item',
+                title: `Task update: ${iterRes.itemLabel}`,
+                detail: `Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? ' — Resolved & verified' : ''}`,
+              });
             }
             toolResult = iterRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'propose_create_folder' && mode === 'agent') {
@@ -2434,6 +2597,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   ? `${buildMode ? 'Initialized' : 'Staged'} workspace root folder "${cleanFolder}"`
                   : `${buildMode ? 'Created' : 'Staged'} folder "${cleanFolder}/"`
               );
+              pushExecutionEvent({
+                category: 'file',
+                status: buildMode ? 'success' : 'pending_approval',
+                tool: 'propose_create_folder',
+                title: isWorkspaceRoot
+                  ? `Initialize workspace folder ${cleanFolder}/`
+                  : `Create folder ${cleanFolder}/`,
+                detail: rationale,
+                path: cleanFolder,
+                proposalId,
+              });
               toolResult = {
                 status: buildMode ? 'applied' : 'pending_user_permission',
                 proposalId,
@@ -2519,6 +2693,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ? `Verified ${verifyRes.checkedFiles} files${verifyCommand ? ` & ran "${verifyCommand}"` : ''} — Passed`
                 : `Verification found ${verifyRes.errors.length} issue(s)`
             );
+            pushExecutionEvent({
+              category: 'build',
+              status: verifyRes.passed ? 'success' : 'error',
+              tool: 'verify_workspace_project',
+              title: verifyCommand
+                ? `Verify project & run ${verifyCommand}`
+                : `Verify project syntax & build (${verifyRes.checkedFiles} files)`,
+              detail: verifyRes.passed
+                ? `Passed (${(verifyRes.detectedStacks ?? []).join(', ') || 'standard'})`
+                : `${verifyRes.errors.length} issue(s) found`,
+              command: verifyCommand,
+              exitCode: verifyRes.passed ? 0 : 1,
+              output: [...verifyRes.errors, verifyRes.commandOutput || ''].filter(Boolean).join('\n'),
+              diagnostics: latestDiagnostics,
+            });
             toolResult = verifyRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'list_directory_tree') {
             const targetPath = typeof args.path === 'string' ? args.path : '';
@@ -2527,6 +2716,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             const treeRes = listDirectoryTree(mergedMap, getMergedWorkspaceFolders(), targetPath, maxDepth);
             ledger.setStage('inspect');
             pushTrace('list_directory_tree', `Listed ${treeRes.entries.length} entries${targetPath ? ` in ${targetPath}` : ''}`);
+            pushExecutionEvent({
+              category: 'inspection',
+              status: 'success',
+              tool: 'list_directory_tree',
+              title: targetPath ? `List directory ${targetPath}/` : 'List workspace directory tree',
+              detail: `${treeRes.entries.length} entry(s)`,
+              path: targetPath || undefined,
+            });
             toolResult = treeRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'inspect_project_structure') {
             const structRes = inspectProjectStructure(getMergedWorkspaceMap(), getMergedWorkspaceFolders());
@@ -2535,6 +2732,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               'inspect_project_structure',
               `Detected ${structRes.totalFiles} files · Stacks: ${structRes.stacks.join(', ') || 'general'}`
             );
+            pushExecutionEvent({
+              category: 'inspection',
+              status: 'success',
+              tool: 'inspect_project_structure',
+              title: 'Inspect project structure',
+              detail: `${structRes.totalFiles} files · Stacks: ${structRes.stacks.join(', ') || 'general'}`,
+            });
             toolResult = structRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'search_codebase') {
             const pattern =
@@ -2547,6 +2751,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             const searchRes = searchCodebaseRegex(getMergedWorkspaceMap(), pattern, extFilter);
             ledger.setStage('inspect');
             pushTrace('search_codebase', `Matched ${searchRes.matches.length} lines for /${pattern}/`);
+            pushExecutionEvent({
+              category: 'inspection',
+              status: 'success',
+              tool: 'search_codebase',
+              title: `Search codebase for /${pattern}/`,
+              detail: `${searchRes.matches.length} match(es)`,
+            });
             toolResult = searchRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'search_symbols') {
             const query = typeof args.query === 'string' ? args.query : '';
@@ -2554,6 +2765,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             const symRes = searchSymbolsInWorkspace(getMergedWorkspaceMap(), query, fileExtFilter);
             ledger.setStage('inspect');
             pushTrace('search_symbols', `Found ${symRes.symbols.length} symbol(s)${query ? ` matching "${query}"` : ''}`);
+            pushExecutionEvent({
+              category: 'inspection',
+              status: 'success',
+              tool: 'search_symbols',
+              title: query ? `Search symbols: ${query}` : 'Search workspace symbols',
+              detail: `${symRes.symbols.length} symbol(s) found`,
+            });
             toolResult = symRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'find_references') {
             const symbol = typeof args.symbol === 'string' ? args.symbol : '';
@@ -2561,6 +2779,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             const refRes = findSymbolReferences(getMergedWorkspaceMap(), symbol, extFilter);
             ledger.setStage('inspect');
             pushTrace('find_references', `Found ${refRes.references.length} reference(s) to "${symbol}"`);
+            pushExecutionEvent({
+              category: 'inspection',
+              status: 'success',
+              tool: 'find_references',
+              title: `Find references: ${symbol}`,
+              detail: `${refRes.references.length} reference(s)`,
+            });
             toolResult = refRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'get_file_metadata') {
             const targetPath = typeof args.path === 'string' ? args.path : '';
@@ -2568,6 +2793,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             ledger.setStage('inspect');
             if (metaRes.ok) {
               pushTrace('get_file_metadata', `${metaRes.path}: ${metaRes.lineCount} lines, ${metaRes.symbolCount} symbols`);
+              pushExecutionEvent({
+                category: 'inspection',
+                status: 'success',
+                tool: 'get_file_metadata',
+                title: `Inspect metadata: ${metaRes.path}`,
+                detail: `${metaRes.lineCount} lines, ${metaRes.symbolCount} symbol(s)`,
+                path: metaRes.path,
+              });
             }
             toolResult = metaRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'read_file') {
@@ -2581,6 +2814,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               readFilesCount++;
               ledger.recordFileRead(readRes.path);
               pushTrace('read_file', `Read ${readRes.path} (${readRes.startLine}–${readRes.endLine}/${readRes.totalLines})`);
+              pushExecutionEvent({
+                category: 'inspection',
+                status: 'success',
+                tool: 'read_file',
+                title: `Read ${readRes.path}`,
+                detail: `Lines ${readRes.startLine}–${readRes.endLine} of ${readRes.totalLines}`,
+                path: readRes.path,
+              });
             }
             toolResult = readRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'read_file_lines') {
@@ -2593,6 +2834,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               readFilesCount++;
               ledger.recordFileRead(resWin.path);
               pushTrace('read_file_lines', `Read ${resWin.path} (${resWin.startLine}–${resWin.endLine}/${resWin.totalLines})`);
+              pushExecutionEvent({
+                category: 'inspection',
+                status: 'success',
+                tool: 'read_file_lines',
+                title: `Read ${resWin.path}`,
+                detail: `Lines ${resWin.startLine}–${resWin.endLine} of ${resWin.totalLines}`,
+                path: resWin.path,
+              });
             }
             toolResult = resWin as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'write_file_content') {
@@ -2607,17 +2856,35 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   ? args.rationale.trim()
                   : `Write ${filePath}`;
               const existedBefore = getMergedWorkspaceMap().has(filePath);
-              upsertFileProposal(filePath, content, rationale);
+              const written = await formatAndUpsertFileProposal({
+                filePath,
+                content,
+                rationale,
+                isSurgicalEdit: false,
+              });
               ledger.setStage('implement');
               pushTrace(
                 'write_file_content',
                 `${buildMode ? (existedBefore ? 'Updated' : 'Created') : existedBefore ? 'Staged update to' : 'Staged new file'} ${filePath}`
               );
+              pushExecutionEvent({
+                category: 'file',
+                status: buildMode ? 'success' : 'pending_approval',
+                tool: 'write_file_content',
+                title: `${existedBefore ? 'Modify' : 'Create'} ${filePath}`,
+                detail: rationale,
+                path: filePath,
+                proposalId: written.proposalId,
+                additions: written.additions,
+                deletions: written.deletions,
+                formatterUsed: written.formatterUsed,
+              });
               lastVerifyAfterFinalEdit = false;
               toolResult = {
                 status: buildMode ? 'applied' : 'pending_user_permission',
                 path: filePath,
-                lineCount: content.split('\n').length,
+                lineCount: written.formattedContent.split('\n').length,
+                formatterUsed: written.formatterUsed,
                 message: buildMode
                   ? 'File written to live build workspace and synced for commands.'
                   : 'File staged for user approval and active in virtual workspace.',
@@ -2643,13 +2910,31 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 if (!patched.ok) {
                   toolResult = { error: patched.error };
                 } else {
-                  upsertFileProposal(filePath, patched.updatedContent, rationale);
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: patched.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true,
+                  });
                   ledger.setStage('implement');
                   lastVerifyAfterFinalEdit = false;
                   pushTrace('patch_file_content', `Patched ${filePath}`);
+                  pushExecutionEvent({
+                    category: 'file',
+                    status: buildMode ? 'success' : 'pending_approval',
+                    tool: 'patch_file_content',
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed,
+                  });
                   toolResult = {
                     status: buildMode ? 'applied' : 'pending_user_permission',
                     path: filePath,
+                    formatterUsed: written.formatterUsed,
                     message: buildMode
                       ? 'Patch applied to live build workspace and synced for commands.'
                       : 'Patch staged for user approval and applied in virtual workspace.',
@@ -2680,15 +2965,33 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     typeof args.rationale === 'string' && args.rationale.trim()
                       ? args.rationale.trim()
                       : `Insert code at line ${ins.insertedAtLine} in ${filePath}`;
-                  upsertFileProposal(filePath, ins.updatedContent, rationale);
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: ins.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true,
+                  });
                   ledger.setStage('implement');
                   lastVerifyAfterFinalEdit = false;
                   pushTrace('insert_code', `Inserted code at line ${ins.insertedAtLine} in ${filePath}`);
+                  pushExecutionEvent({
+                    category: 'file',
+                    status: buildMode ? 'success' : 'pending_approval',
+                    tool: 'insert_code',
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed,
+                  });
                   toolResult = {
                     ok: true,
                     status: buildMode ? 'applied' : 'pending_user_permission',
                     path: filePath,
                     insertedAtLine: ins.insertedAtLine,
+                    formatterUsed: written.formatterUsed,
                   };
                 }
               }
@@ -2714,15 +3017,33 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     typeof args.rationale === 'string' && args.rationale.trim()
                       ? args.rationale.trim()
                       : `Replace ${rep.replacements} occurrence(s) in ${filePath}`;
-                  upsertFileProposal(filePath, rep.updatedContent, rationale);
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: rep.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true,
+                  });
                   ledger.setStage('implement');
                   lastVerifyAfterFinalEdit = false;
                   pushTrace('replace_text', `Replaced ${rep.replacements} match(es) in ${filePath}`);
+                  pushExecutionEvent({
+                    category: 'file',
+                    status: buildMode ? 'success' : 'pending_approval',
+                    tool: 'replace_text',
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed,
+                  });
                   toolResult = {
                     ok: true,
                     status: buildMode ? 'applied' : 'pending_user_permission',
                     path: filePath,
                     replacementsCount: rep.replacements,
+                    formatterUsed: written.formatterUsed,
                   };
                 }
               }
@@ -2747,13 +3068,30 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     typeof args.rationale === 'string' && args.rationale.trim()
                       ? args.rationale.trim()
                       : `Update symbol "${symbolName}" in ${filePath}`;
-                  upsertFileProposal(filePath, symEdit.updatedContent, rationale);
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: symEdit.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true,
+                  });
                   ledger.setStage('implement');
                   lastVerifyAfterFinalEdit = false;
                   pushTrace(
                     'edit_symbol',
                     `Edited "${symbolName}" in ${filePath} (lines ${symEdit.startLine}–${symEdit.endLine})`
                   );
+                  pushExecutionEvent({
+                    category: 'file',
+                    status: buildMode ? 'success' : 'pending_approval',
+                    tool: 'edit_symbol',
+                    title: `Modify ${filePath} (${symbolName})`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed,
+                  });
                   toolResult = {
                     ok: true,
                     status: buildMode ? 'applied' : 'pending_user_permission',
@@ -2761,6 +3099,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     symbolName,
                     startLine: symEdit.startLine,
                     endLine: symEdit.endLine,
+                    formatterUsed: written.formatterUsed,
                   };
                 }
               }
@@ -2793,7 +3132,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   ? args.rationale.trim()
                   : `Rename symbol "${oldName}" to "${newName}" across ${ren.updates.length} file(s)`;
               for (const ed of ren.updates) {
-                upsertFileProposal(ed.path, ed.updatedContent, rationale);
+                const written = await formatAndUpsertFileProposal({
+                  filePath: ed.path,
+                  content: ed.updatedContent,
+                  rationale,
+                  isSurgicalEdit: true,
+                });
+                pushExecutionEvent({
+                  category: 'file',
+                  status: buildMode ? 'success' : 'pending_approval',
+                  tool: 'rename_symbol',
+                  title: `Modify ${ed.path}`,
+                  detail: rationale,
+                  path: ed.path,
+                  proposalId: written.proposalId,
+                  additions: written.additions,
+                  deletions: written.deletions,
+                  formatterUsed: written.formatterUsed,
+                });
               }
               ledger.setStage('implement');
               lastVerifyAfterFinalEdit = false;
@@ -2833,15 +3189,33 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 if (!editRes.ok) {
                   toolResult = { error: editRes.error };
                 } else {
-                  upsertFileProposal(filePath, editRes.updatedContent, rationale);
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: editRes.updatedContent,
+                    rationale,
+                    isSurgicalEdit: true,
+                  });
                   ledger.setStage('implement');
                   lastVerifyAfterFinalEdit = false;
                   pushTrace('edit_file_lines', `Edited ${filePath} (lines ${startLine}–${endLine})`);
+                  pushExecutionEvent({
+                    category: 'file',
+                    status: buildMode ? 'success' : 'pending_approval',
+                    tool: 'edit_file_lines',
+                    title: `Modify ${filePath}`,
+                    detail: rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed,
+                  });
                   toolResult = {
                     ok: true,
                     status: buildMode ? 'applied' : 'pending_user_permission',
                     path: filePath,
                     linesReplaced: editRes.linesReplaced,
+                    formatterUsed: written.formatterUsed,
                     message: buildMode
                       ? `Lines ${startLine}–${endLine} updated in live build workspace.`
                       : `Lines ${startLine}–${endLine} updated in virtual workspace and staged for user approval.`,
@@ -2862,7 +3236,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   : `Append content to ${filePath}`;
               const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
               const appendRes = appendFileContent(currentVirtualContent, contentToAppend);
-              upsertFileProposal(filePath, appendRes.updatedContent, rationale);
+              const written = await formatAndUpsertFileProposal({
+                filePath,
+                content: appendRes.updatedContent,
+                rationale,
+                isSurgicalEdit: false,
+              });
               ledger.setStage('implement');
               pushTrace(
                 'append_file_content',
@@ -2870,14 +3249,27 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   ? `Created & appended initial content to ${filePath}`
                   : `Appended ${appendRes.appendedLines} line(s) to ${filePath}`
               );
+              pushExecutionEvent({
+                category: 'file',
+                status: buildMode ? 'success' : 'pending_approval',
+                tool: 'append_file_content',
+                title: currentVirtualContent === undefined ? `Create ${filePath}` : `Append ${filePath}`,
+                detail: rationale,
+                path: filePath,
+                proposalId: written.proposalId,
+                additions: written.additions,
+                deletions: written.deletions,
+                formatterUsed: written.formatterUsed,
+              });
               lastVerifyAfterFinalEdit = false;
               toolResult = {
                 ok: true,
                 status: buildMode ? 'applied' : 'pending_user_permission',
                 path: filePath,
                 appendedLines: appendRes.appendedLines,
-                totalLines: appendRes.lineCount,
-                message: `Appended ${appendRes.appendedLines} line(s) to ${filePath} (${appendRes.lineCount} lines total).`,
+                totalLines: written.formattedContent.split('\n').length,
+                formatterUsed: written.formatterUsed,
+                message: `Appended ${appendRes.appendedLines} line(s) to ${filePath} (${written.formattedContent.split('\n').length} lines total).`,
               };
             }
           } else if (canonicalTool === 'delete_file_or_folder') {
@@ -2911,6 +3303,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ledger.recordFileDelete(rawPath, rationale);
                 lastVerifyAfterFinalEdit = false;
                 pushTrace('delete_file_or_folder', `${buildMode ? 'Deleted' : 'Staged deletion'} ${rawPath}`);
+                pushExecutionEvent({
+                  category: 'file',
+                  status: buildMode ? 'success' : 'pending_approval',
+                  tool: 'delete_file_or_folder',
+                  title: `Delete ${rawPath}`,
+                  detail: rationale,
+                  path: rawPath,
+                  proposalId,
+                  deletions: existing.content.split('\n').length,
+                });
                 toolResult = { status: buildMode ? 'applied' : 'pending_user_permission', proposalId, path: rawPath };
               } else if (mergedMapNow.has(rawPath)) {
                 const filtered = proposals.filter((p) => !(p.action === 'create' && p.path === rawPath));
@@ -2918,6 +3320,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ledger.recordFileDelete(rawPath, rationale);
                 lastVerifyAfterFinalEdit = false;
                 pushTrace('delete_file_or_folder', `Removed ${rawPath} from build workspace`);
+                pushExecutionEvent({
+                  category: 'file',
+                  status: 'success',
+                  tool: 'delete_file_or_folder',
+                  title: `Delete ${rawPath}`,
+                  detail: rationale,
+                  path: rawPath,
+                });
                 toolResult = { status: buildMode ? 'applied' : 'removed_staged_file', path: rawPath };
               } else {
                 const folderFiles = Array.from(mergedMapNow.keys()).filter(
@@ -2946,6 +3356,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   }
                   lastVerifyAfterFinalEdit = false;
                   pushTrace('delete_file_or_folder', `${buildMode ? 'Deleted' : 'Staged deletion'} ${rawPath}/ (${folderFiles.length} files)`);
+                  pushExecutionEvent({
+                    category: 'file',
+                    status: buildMode ? 'success' : 'pending_approval',
+                    tool: 'delete_file_or_folder',
+                    title: `Delete folder ${rawPath}/ (${folderFiles.length} files)`,
+                    detail: rationale,
+                    path: rawPath,
+                    proposalId,
+                  });
                   toolResult = {
                     status: buildMode ? 'applied' : 'pending_user_permission',
                     proposalId,
@@ -2997,6 +3416,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   ledger.recordFileModify(checkedTargetNew.path, `Renamed from ${oldPath}`);
                   lastVerifyAfterFinalEdit = false;
                   pushTrace('rename_file_or_folder', `${buildMode ? 'Renamed' : 'Staged rename'} ${oldPath} → ${checkedTargetNew.path}`);
+                  pushExecutionEvent({
+                    category: 'file',
+                    status: buildMode ? 'success' : 'pending_approval',
+                    tool: 'rename_file_or_folder',
+                    title: `Rename ${oldPath} -> ${checkedTargetNew.path}`,
+                    detail: rationale,
+                    path: oldPath,
+                    newPath: checkedTargetNew.path,
+                    proposalId,
+                  });
                   toolResult = {
                     status: buildMode ? 'applied' : 'pending_user_permission',
                     proposalId,
@@ -3051,6 +3480,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     status: 'pending',
                   });
                   pushTrace('run_shell_command', `Staged command "${command}" for explicit user approval`);
+                  pushExecutionEvent({
+                    category: 'command',
+                    status: 'pending_approval',
+                    tool: 'run_shell_command',
+                    title: `Command pending approval: ${command}`,
+                    detail: rationale || cmdDecision.reason,
+                    command,
+                    cwd: safeCwd || '.',
+                    proposalId,
+                  });
                   toolResult = {
                     status: 'pending_user_permission',
                     proposalId,
@@ -3095,24 +3534,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     combinedLog ? combinedLog.slice(0, 200) : `Exit code ${execRes.exitCode}`
                   );
 
+                  const isTestCmd = /\b(test|vitest|jest|unittest|pytest|node\s+--test)\b/i.test(command);
+                  const isBuildCmd = /\b(build|tsc|eslint|lint|node\s+-c|py_compile|vite|javac|gcc|g\+\+)\b/i.test(
+                    command
+                  );
+
                   if (execRes.exitCode !== 0) {
                     buildFailureLoops++;
                     lastVerifyPassed = false;
                   } else {
-                    if (
-                      sensitivity.requiresApproval &&
-                      /\b(test|build|tsc|eslint|lint|vitest|jest|unittest|pytest|node\s+-c|py_compile|vite)\b/i.test(
-                        command
-                      )
-                    ) {
+                    if (sensitivity.requiresApproval && (isTestCmd || isBuildCmd)) {
                       lastVerifyPassed = true;
                       lastVerifyAfterFinalEdit = true;
                     }
                   }
 
+                  let cmdProposalId: string | undefined;
                   if (sensitivity.requiresApproval) {
+                    cmdProposalId = nextProposalId();
                     proposals.push({
-                      id: nextProposalId(),
+                      id: cmdProposalId,
                       action: 'command',
                       path: safeCwd || workspace.name || '.',
                       command,
@@ -3131,6 +3572,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     `Ran "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? '' : ' — failed'}`
                   );
                   const errDiag = execRes.exitCode !== 0 ? classifyExecutionError(combinedLog, command) : null;
+                  pushExecutionEvent({
+                    category: isTestCmd ? 'test' : isBuildCmd ? 'build' : 'command',
+                    status: execRes.exitCode === 0 ? 'success' : 'error',
+                    tool: 'run_shell_command',
+                    title: command,
+                    detail:
+                      execRes.exitCode === 0
+                        ? `Exited cleanly (0)`
+                        : errDiag?.recoveryHint || `Failed with exit code ${execRes.exitCode}`,
+                    command,
+                    cwd: safeCwd || '.',
+                    exitCode: execRes.exitCode,
+                    output: combinedLog || `(exit code ${execRes.exitCode})`,
+                    diagnostics: latestDiagnostics,
+                    proposalId: cmdProposalId,
+                  });
                   toolResult = {
                     exitCode: execRes.exitCode,
                     stdout: execRes.stdout,
@@ -3148,6 +3605,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 latestDiagnostics = parseCompilerDiagnostics(msg);
                 buildFailureLoops++;
                 ledger.recordCommandRun(command, safeCwd || '.', 1, msg);
+                pushExecutionEvent({
+                  category: 'command',
+                  status: 'error',
+                  tool: 'run_shell_command',
+                  title: command,
+                  detail: msg,
+                  command,
+                  cwd: safeCwd || '.',
+                  exitCode: 1,
+                  output: msg,
+                  diagnostics: latestDiagnostics,
+                });
                 toolResult = {
                   exitCode: 1,
                   stdout: '',
@@ -3161,6 +3630,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             const joinedLogs = recentBuildLogs.slice(-5).join('\n');
             latestDiagnostics = parseCompilerDiagnostics(joinedLogs);
             pushTrace('get_compiler_diagnostics', `Parsed ${latestDiagnostics.length} compiler diagnostic(s)`);
+            pushExecutionEvent({
+              category: 'diagnostic',
+              status: latestDiagnostics.length > 0 ? 'error' : 'success',
+              tool: 'get_compiler_diagnostics',
+              title: `Compiler & build diagnostics (${latestDiagnostics.length})`,
+              detail:
+                latestDiagnostics.length > 0
+                  ? latestDiagnostics[0].error_message
+                  : 'No compiler errors found in recent logs',
+              output: joinedLogs.slice(-2500),
+              diagnostics: latestDiagnostics,
+            });
             toolResult = {
               diagnostics: latestDiagnostics,
               recentLogTail: joinedLogs.slice(-2500),
@@ -3223,6 +3704,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                   'run_automated_tests',
                   `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? 'passed' : `failed (exit ${execRes.exitCode})`}`
                 );
+                pushExecutionEvent({
+                  category: 'test',
+                  status: execRes.exitCode === 0 ? 'success' : 'error',
+                  tool: 'run_automated_tests',
+                  title: `Run tests: ${inferredCmd}`,
+                  detail: execRes.exitCode === 0 ? 'All tests passed' : `Tests failed (exit ${execRes.exitCode})`,
+                  command: inferredCmd,
+                  cwd: '.',
+                  exitCode: execRes.exitCode,
+                  output: combined || `(exit code ${execRes.exitCode})`,
+                  diagnostics: latestDiagnostics,
+                });
                 toolResult = {
                   passed: execRes.exitCode === 0,
                   command: inferredCmd,
@@ -3235,6 +3728,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 buildFailureLoops++;
                 lastVerifyPassed = false;
                 ledger.recordTestRun(inferredCmd, false, msg);
+                pushExecutionEvent({
+                  category: 'test',
+                  status: 'error',
+                  tool: 'run_automated_tests',
+                  title: `Run tests: ${inferredCmd}`,
+                  detail: msg,
+                  command: inferredCmd,
+                  cwd: '.',
+                  exitCode: 1,
+                  output: msg,
+                });
                 toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
               }
             }
@@ -3263,9 +3767,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`
               );
               pushTrace('launch_application', `App running at ${launchRes.url} (${launchRes.commandLabel})`);
+              pushExecutionEvent({
+                category: 'build',
+                status: 'success',
+                tool: 'launch_application',
+                title: `Launch application (${launchRes.commandLabel})`,
+                detail: `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`,
+                command: launchRes.commandLabel,
+              });
             } else {
               ledger.recordError('runtime_error', launchRes.error || 'App launch failed');
               pushTrace('launch_application', `App launch failed: ${launchRes.error}`);
+              pushExecutionEvent({
+                category: 'build',
+                status: 'error',
+                tool: 'launch_application',
+                title: 'Launch application failed',
+                detail: launchRes.error || 'App launch failed',
+                output: launchRes.error,
+              });
             }
             toolResult = launchRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'open_application_preview') {
@@ -3297,6 +3817,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               lastLaunchedUrl = fullLocalUrl;
               ledger.setStage('visual_inspect');
               pushTrace('open_application_preview', `Synced ${merged.size} files to live preview (${entryPath})`);
+              pushExecutionEvent({
+                category: 'build',
+                status: 'success',
+                tool: 'open_application_preview',
+                title: `Open live preview (${entryPath})`,
+                detail: `Synced ${merged.size} workspace files`,
+                path: entryPath,
+              });
               toolResult = {
                 ok: true,
                 previewId,
@@ -3366,6 +3894,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ? `Captured ${cap.width}x${cap.height} (${cap.artifact.shotId})${telemetryDefects.length > 0 ? ` — ${telemetryDefects.length} DOM defect(s)` : ''}`
                 : `Capture failed (${cap.error || 'browser unavailable'})`
             );
+            pushExecutionEvent({
+              category: 'screenshot',
+              status: cap.captured ? 'success' : 'error',
+              tool: canonicalTool,
+              title: cap.captured ? `Screenshot ${label}` : `Screenshot capture failed`,
+              detail: cap.captured
+                ? `${cap.width}x${cap.height} · ${telemetryDefects.length} DOM issue(s)`
+                : cap.error || 'Browser unavailable',
+            });
             toolResult = {
               captured: cap.captured,
               shotId: cap.artifact?.shotId,
@@ -3425,6 +3962,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ? `Captured ${shotSummaries.length} responsive screenshots (desktop, tablet, mobile)`
                 : `Responsive capture failed: ${suite.error || 'browser unavailable'}`
             );
+            pushExecutionEvent({
+              category: 'screenshot',
+              status: suite.ok ? 'success' : 'error',
+              tool: 'capture_responsive_screenshots',
+              title: `Responsive screenshots (${shotSummaries.length})`,
+              detail: suite.ok ? 'Desktop, tablet, and mobile captured' : suite.error || 'Capture failed',
+            });
             toolResult = {
               ok: suite.ok,
               shots: shotSummaries,
@@ -3466,6 +4010,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               'inspect_screenshot',
               `Inspected ${shotId}: ${visRes.inspection.verdict} (${visRes.inspection.defects.length} defect(s))`
             );
+            pushExecutionEvent({
+              category: 'screenshot',
+              status: visRes.inspection.verdict === 'defects_found' ? 'error' : 'success',
+              tool: 'inspect_screenshot',
+              title: `Vision QA: ${visRes.inspection.verdict}`,
+              detail: visRes.inspection.summary,
+            });
             toolResult = {
               ok: visRes.ok,
               shotId,
@@ -3497,6 +4048,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               'compare_screenshots',
               `Compared ${beforeShotId} → ${afterShotId}: ${cmpRes.improved ? 'Improved' : 'Needs refinement'} (${cmpRes.remainingDefects.length} remaining)`
             );
+            pushExecutionEvent({
+              category: 'screenshot',
+              status: cmpRes.remainingDefects.length > 0 ? 'error' : 'success',
+              tool: 'compare_screenshots',
+              title: `Compare screenshots (${beforeShotId} → ${afterShotId})`,
+              detail: cmpRes.summary,
+            });
             toolResult = cmpRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'inspect_element') {
             const selector = typeof args.selector === 'string' ? args.selector.trim() : '';
@@ -3522,6 +4080,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 ? `Inspected "${selector}": ${elemRes.info?.foundCount ?? 0} match(es)`
                 : `Element inspection failed (${elemRes.error})`
             );
+            pushExecutionEvent({
+              category: 'screenshot',
+              status: elemRes.ok ? 'success' : 'error',
+              tool: 'inspect_element',
+              title: `Inspect DOM element "${selector}"`,
+              detail: elemRes.ok ? `${elemRes.info?.foundCount ?? 0} match(es)` : elemRes.error || 'Inspection failed',
+            });
             toolResult = elemRes as unknown as Record<string, unknown>;
           } else if (canonicalTool === 'update_task_ledger') {
             const reqs = Array.isArray(args.requirements)
@@ -3648,11 +4213,28 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 lastVerifyPassed = true;
                 lastVerifyAfterFinalEdit = true;
                 pushTrace('build_deliverable_package', `Packaged ${buildRes.deliverable.filename}`);
+                pushExecutionEvent({
+                  category: 'build',
+                  status: 'success',
+                  tool: 'build_deliverable_package',
+                  title: `Package deliverable: ${buildRes.deliverable.filename}`,
+                  detail: buildRes.deliverable.summary,
+                  output: buildRes.commandOutput,
+                });
               } else {
                 buildFailureLoops++;
                 if (buildRes.commandOutput) recentBuildLogs.push(buildRes.commandOutput);
                 latestDiagnostics = buildRes.diagnostics;
                 pushTrace('build_deliverable_package', `Packaging failed (${buildRes.errors.length} error(s))`);
+                pushExecutionEvent({
+                  category: 'build',
+                  status: 'error',
+                  tool: 'build_deliverable_package',
+                  title: `Package deliverable (${target}) failed`,
+                  detail: buildRes.errors[0] || `${buildRes.errors.length} error(s)`,
+                  output: [buildRes.errors.join('\n'), buildRes.commandOutput || ''].filter(Boolean).join('\n'),
+                  diagnostics: latestDiagnostics,
+                });
               }
               toolResult = buildRes as unknown as Record<string, unknown>;
             }
@@ -3710,6 +4292,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               'replan_task',
               `${rootCause ? `Root cause: ${rootCause} · ` : ''}Next: ${nextPart || goal || 'Updated divide-and-conquer plan'} (${parts.length} sub-parts)`
             );
+            pushExecutionEvent({
+              category: 'planning',
+              status: 'running',
+              tool: 'replan_task',
+              title: 'Replanned task breakdown',
+              detail: rootCause ? `Root cause: ${rootCause}` : nextPart || goal || `${parts.length} sub-part(s)`,
+            });
             toolResult = {
               ok: true,
               goal,
@@ -3840,6 +4429,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                 });
                 lastVerifyAfterFinalEdit = false;
                 pushTrace('propose_firebase_setup', `Staged Firebase project "${projectId}" & Firestore Rules for user agreement`);
+                pushExecutionEvent({
+                  category: 'planning',
+                  status: 'pending_approval',
+                  tool: 'propose_firebase_setup',
+                  title: `Stage Firebase setup (${projectId})`,
+                  detail: 'Awaiting explicit user agreement for Firestore security rules',
+                  proposalId,
+                });
                 toolResult = {
                   status: 'pending_user_permission',
                   proposalId,
@@ -3867,36 +4464,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               const checked = validateWorkspaceRelativePath(fileToStage.path);
               if (checked.ok) {
                 const filePath = checked.path;
-                const existingBase = fileMap.get(filePath);
-                const existingCreateIdx = proposals.findIndex((p) => p.action === 'create' && p.path === filePath);
-                const existingEditIdx = proposals.findIndex((p) => p.action === 'edit' && p.path === filePath);
-                if (existingBase) {
-                  const propId = existingEditIdx !== -1 ? proposals[existingEditIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                  const nextProp: StagedProposal = {
-                    id: propId,
-                    action: 'edit',
-                    path: filePath,
-                    rationale: fileToStage.rationale,
-                    originalContent: existingBase.content,
-                    proposedContent: fileToStage.content,
-                    status: 'pending',
-                  };
-                  if (existingEditIdx !== -1) proposals[existingEditIdx] = nextProp;
-                  else proposals.push(nextProp);
-                } else {
-                  const propId = existingCreateIdx !== -1 ? proposals[existingCreateIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-                  const nextProp: StagedProposal = {
-                    id: propId,
-                    action: 'create',
-                    path: filePath,
-                    rationale: fileToStage.rationale,
-                    originalContent: '',
-                    proposedContent: fileToStage.content,
-                    status: 'pending',
-                  };
-                  if (existingCreateIdx !== -1) proposals[existingCreateIdx] = nextProp;
-                  else proposals.push(nextProp);
-                }
+                const written = await formatAndUpsertFileProposal({
+                  filePath,
+                  content: fileToStage.content,
+                  rationale: fileToStage.rationale,
+                  isSurgicalEdit: false,
+                });
+                pushExecutionEvent({
+                  category: 'file',
+                  status: buildMode ? 'success' : 'pending_approval',
+                  tool: 'deploy_to_free_hosting',
+                  title: `Configure ${filePath}`,
+                  detail: fileToStage.rationale,
+                  path: filePath,
+                  proposalId: written.proposalId,
+                  additions: written.additions,
+                  deletions: written.deletions,
+                  formatterUsed: written.formatterUsed,
+                });
               }
             }
             lastVerifyAfterFinalEdit = false;
@@ -3930,17 +4515,65 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         });
       }
 
+      ledger.setStage('report');
+      const executionReport = ledger.buildVerifiedChangeReport();
+      const changedFilesSummary = buildChangedFilesSummary(proposals, buildMode);
+
+      // CRITICAL: Never terminate the agent communication lifecycle immediately after tool calls
+      // without giving the model a final grounded synthesis turn to write a natural-language response.
+      if (
+        toolExecutionsCount > 0 &&
+        (!finalReply ||
+          finalReply.trim().length < 20 ||
+          (executionReport.outstandingIssues.length > 0 && finalReply.trim().length < 80))
+      ) {
+        sendEvent({
+          type: 'status',
+          message: 'Summarizing verified execution results and preparing final response...',
+          step: maxIterations,
+        });
+        try {
+          const synthPrompt = buildPostToolSynthesisPrompt({
+            prompt,
+            report: executionReport,
+            executionEvents,
+            changedFilesSummary,
+            hitMaxIterations: !finalReply,
+          });
+          const synthContents = compactAgentConversationContents(
+            [
+              ...contents,
+              {
+                role: 'user',
+                parts: [{ text: synthPrompt }],
+              },
+            ],
+            8
+          );
+          const synthRes = await generateWithModelFallback({
+            generateContent: (params) => ai.models.generateContent(params),
+            contents: synthContents,
+            systemInstruction: `${systemInstruction}\n\n=== FINAL RESPONSE SYNTHESIS ===\nAll tool calls have completed. Write a grounded final natural-language response based strictly on verified execution results.`,
+            tools: undefined,
+            reasoning: 'deep',
+            mode,
+          });
+          const synthText = (synthRes.response.text ?? '').trim();
+          if (synthText) {
+            finalReply = synthText;
+            activeModelLabel = synthRes.model.label;
+          }
+        } catch (synthErr) {
+          console.warn('[HCE Agent Final Synthesis Fallback]', synthErr);
+        }
+      }
+
       if (!finalReply) {
-        finalReply =
-          proposals.length > 0
-            ? buildMode
-              ? `Finished building and verifying ${proposals.length} workspace update${
-                  proposals.length > 1 ? 's' : ''
-                }.`
-              : `I have finished building and verifying ${proposals.length} change${
-                  proposals.length > 1 ? 's' : ''
-                }. Review and approve the file changes below.`
-            : 'Completed workspace inspection.';
+        finalReply = buildGroundedFallbackReply({
+          report: executionReport,
+          changedFilesSummary,
+          executionEvents,
+        });
       }
 
       const resolvedSuggestedWorkspaceName =
@@ -3952,8 +4585,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
       if (heartbeatTimer) clearInterval(heartbeatTimer);
 
-      ledger.setStage('report');
-      const executionReport = ledger.buildVerifiedChangeReport();
+      const progressUpdates = progressTracker.getUpdates();
 
       if (wantsStream) {
         sendEvent({ type: 'report', report: executionReport });
@@ -3970,6 +4602,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           deliverables,
           screenshots: capturedScreenshots,
           executionReport,
+          progressUpdates,
+          executionEvents,
+          changedFilesSummary,
         });
         res.end();
       } else {
@@ -3985,6 +4620,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           deliverables,
           screenshots: capturedScreenshots,
           executionReport,
+          progressUpdates,
+          executionEvents,
+          changedFilesSummary,
         });
       }
     } catch (err) {
