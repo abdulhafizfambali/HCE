@@ -15,8 +15,11 @@ import {
 import { buildSanitizedChildEnv, validateWorkspaceRelativePath } from './security.ts';
 import {
   buildSafeSpawnCommand,
+  detectAvailableShells,
   detectWorkspaceVenv,
+  ensurePosixPythonShim,
   resolveExecutable,
+  type ShellId,
 } from './toolchain.ts';
 
 const execFileAsync = promisify(execFile);
@@ -37,6 +40,9 @@ export interface TerminalExecResponse {
   stderr: string;
   exitCode: number;
   newCwd: string;
+  workspacePath?: string;
+  executionMode?: 'local' | 'cloud-sandbox';
+  platform?: NodeJS.Platform;
   clear?: boolean;
   killed?: boolean;
   timedOut?: boolean;
@@ -165,7 +171,7 @@ const COMMAND_ALIASES: Record<string, { cmd: string; prependArgs?: string[] }> =
 
 const SANDBOX_BASE_DIR = path.join(os.tmpdir(), 'hce-terminal-sandboxes');
 const SANDBOX_TTL_MS = 4 * 60 * 60 * 1000;
-const SYNC_MANIFEST_FILENAME = '.hce-sync-manifest.json';
+export const SYNC_MANIFEST_FILENAME = '.hce-sync-manifest.json';
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 
 interface ActiveProcessEntry {
@@ -257,7 +263,7 @@ export function resolveConfinedWorkspacePath(rootDir: string, relativePath: stri
   return resolved;
 }
 
-async function assertRealPathWithinSandbox(realSandboxRoot: string, targetPath: string): Promise<void> {
+export async function assertRealPathWithinSandbox(realSandboxRoot: string, targetPath: string): Promise<void> {
   let cursor = path.resolve(targetPath);
   while (true) {
     try {
@@ -646,7 +652,7 @@ function validatePathTokenInSandbox(token: string, sandboxRoot: string, cwdDir: 
 
 const SKIP_SYNC_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv', '.hce-bin']);
 
-async function snapshotSandboxFiles(rootDir: string): Promise<Map<string, string>> {
+export async function snapshotSandboxFiles(rootDir: string): Promise<Map<string, string>> {
   const map = new Map<string, string>();
 
   async function walk(dir: string, prefix: string) {
@@ -718,21 +724,80 @@ export async function cleanupWorkspaceSandboxes(): Promise<void> {
   await fs.rm(SANDBOX_BASE_DIR, { recursive: true, force: true }).catch(() => undefined);
 }
 
+export function getSandboxBaseDir(): string {
+  return SANDBOX_BASE_DIR;
+}
+
+export async function resolveWorkspaceExecutionRoot(params: {
+  sessionId: string;
+  workspaceName: string;
+  localWorkspaceRoot?: string;
+}): Promise<{
+  sandboxParent: string;
+  sandboxRoot: string;
+  executionMode: 'local' | 'cloud-sandbox';
+}> {
+  const envLocalRoot = process.env.HCE_WORKSPACE_ROOT?.trim();
+  const candidateLocal = params.localWorkspaceRoot?.trim() || envLocalRoot;
+  if (candidateLocal) {
+    const resolvedLocal = path.resolve(candidateLocal);
+    const stat = await fs.stat(resolvedLocal).catch(() => null);
+    if (stat?.isDirectory()) {
+      return {
+        sandboxParent: path.dirname(resolvedLocal),
+        sandboxRoot: resolvedLocal,
+        executionMode: 'local',
+      };
+    }
+  }
+
+  const safeProjectName =
+    (params.workspaceName || 'workspace').replace(/[^A-Za-z0-9._-]/g, '_') || 'workspace';
+  // Share one physical sandbox directory per authenticated HCE session + workspace across
+  // interactive terminal tabs, HTTP fallback commands, Run File, and Agent builds/verifications,
+  // while keeping standalone test sessionIds isolated.
+  const unifiedMatch = /^([^:]+):(?:main|interactive|default|local-tab-[^:]+|agent-(?:build|verify):.+)$/.exec(
+    params.sessionId || ''
+  );
+  const bucketKey = unifiedMatch
+    ? `hce-shared-ws:${unifiedMatch[1]}`
+    : (params.sessionId || 'default');
+  const sessionHash = crypto
+    .createHash('sha256')
+    .update(bucketKey)
+    .digest('hex')
+    .slice(0, 16);
+  const sandboxParent = path.join(SANDBOX_BASE_DIR, sessionHash);
+  const sandboxRoot = path.join(sandboxParent, safeProjectName);
+  return {
+    sandboxParent,
+    sandboxRoot,
+    executionMode: 'cloud-sandbox',
+  };
+}
+
 export async function prepareSandboxWorkspace(params: {
   sessionId: string;
   workspaceName: string;
   files: IncomingTerminalFile[];
   folders: string[];
-}): Promise<{ sandboxParent: string; sandboxRoot: string; realSandboxRoot: string }> {
-  const safeProjectName =
-    (params.workspaceName || 'workspace').replace(/[^A-Za-z0-9._-]/g, '_') || 'workspace';
-  const sessionHash = crypto
-    .createHash('sha256')
-    .update(params.sessionId || 'default')
-    .digest('hex')
-    .slice(0, 16);
-  const sandboxParent = path.join(SANDBOX_BASE_DIR, sessionHash);
-  const sandboxRoot = path.join(sandboxParent, safeProjectName);
+  localWorkspaceRoot?: string;
+}): Promise<{
+  sandboxParent: string;
+  sandboxRoot: string;
+  realSandboxRoot: string;
+  executionMode: 'local' | 'cloud-sandbox';
+}> {
+  const { sandboxParent, sandboxRoot, executionMode } = await resolveWorkspaceExecutionRoot({
+    sessionId: params.sessionId,
+    workspaceName: params.workspaceName,
+    localWorkspaceRoot: params.localWorkspaceRoot,
+  });
+
+  if (executionMode === 'local') {
+    const realSandboxRoot = await fs.realpath(sandboxRoot);
+    return { sandboxParent, sandboxRoot, realSandboxRoot, executionMode };
+  }
 
   await syncWorkspaceFilesToPersistentSandbox({
     sandboxParent,
@@ -741,10 +806,10 @@ export async function prepareSandboxWorkspace(params: {
     folders: params.folders,
   });
   const realSandboxRoot = await fs.realpath(sandboxRoot);
-  return { sandboxParent, sandboxRoot, realSandboxRoot };
+  return { sandboxParent, sandboxRoot, realSandboxRoot, executionMode };
 }
 
-async function syncWorkspaceFilesToPersistentSandbox(params: {
+export async function syncWorkspaceFilesToPersistentSandbox(params: {
   sandboxParent: string;
   sandboxRoot: string;
   files: IncomingTerminalFile[];
@@ -1072,6 +1137,49 @@ async function spawnStreamedSegment(params: {
   });
 }
 
+export async function buildHumanShellSpawnSpec(params: {
+  command: string;
+  shellId?: ShellId;
+  env: NodeJS.ProcessEnv;
+}): Promise<{ command: string; args: string[]; windowsVerbatimArguments?: boolean }> {
+  const { defaultShellId, shells } = await detectAvailableShells({ env: params.env });
+  const chosen =
+    shells.find((s) => s.id === params.shellId) ||
+    shells.find((s) => s.id === defaultShellId) ||
+    shells[0];
+
+  if (process.platform === 'win32') {
+    if (chosen.id === 'cmd') {
+      return {
+        command: chosen.executable,
+        args: ['/d', '/c', params.command],
+      };
+    }
+    if (chosen.id === 'git-bash') {
+      return {
+        command: chosen.executable,
+        args: ['-lc', params.command],
+      };
+    }
+    return {
+      command: chosen.executable,
+      args: ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', params.command],
+    };
+  }
+
+  if (chosen.id === 'pwsh') {
+    return {
+      command: chosen.executable,
+      args: ['-NoLogo', '-NoProfile', '-Command', params.command],
+    };
+  }
+
+  return {
+    command: chosen.executable,
+    args: ['-c', params.command],
+  };
+}
+
 export async function runWorkspaceCommand(params: {
   sessionId: string;
   workspaceName: string;
@@ -1079,6 +1187,8 @@ export async function runWorkspaceCommand(params: {
   cwd: string;
   files: IncomingTerminalFile[];
   folders: string[];
+  localWorkspaceRoot?: string;
+  shellId?: ShellId;
   timeoutMs?: number;
   callerContext?: 'human' | 'agent';
   callbacks?: TerminalStreamCallbacks;
@@ -1093,8 +1203,22 @@ export async function runWorkspaceCommand(params: {
     originalContents?: Record<string, string>;
   };
 }): Promise<TerminalExecResponse> {
-  const segments = parseCommandSegments(params.command);
-  if (segments.length === 0) {
+  const rawCommand = params.command.trim();
+  if (!rawCommand) {
+    return {
+      stdout: '',
+      stderr: '',
+      exitCode: 0,
+      newCwd: params.cwd,
+      updatedFiles: [],
+      deletedPaths: [],
+      createdFolders: [],
+    };
+  }
+
+  const callerContext = params.callerContext ?? 'agent';
+  const segments = callerContext === 'agent' ? parseCommandSegments(rawCommand) : [];
+  if (callerContext === 'agent' && segments.length === 0) {
     return {
       stdout: '',
       stderr: '',
@@ -1108,22 +1232,24 @@ export async function runWorkspaceCommand(params: {
 
   void pruneOldSandboxes();
 
-  const safeProjectName =
-    (params.workspaceName || 'workspace').replace(/[^A-Za-z0-9._-]/g, '_') || 'workspace';
-  const sessionHash = crypto
-    .createHash('sha256')
-    .update(params.sessionId || 'default')
-    .digest('hex')
-    .slice(0, 16);
-  const sandboxParent = path.join(SANDBOX_BASE_DIR, sessionHash);
-  const sandboxRoot = path.join(sandboxParent, safeProjectName);
-
-  const originalMap = await syncWorkspaceFilesToPersistentSandbox({
-    sandboxParent,
-    sandboxRoot,
-    files: params.files,
-    folders: params.folders,
+  const { sandboxParent, sandboxRoot, executionMode } = await resolveWorkspaceExecutionRoot({
+    sessionId: params.sessionId,
+    workspaceName: params.workspaceName,
+    localWorkspaceRoot: params.localWorkspaceRoot,
   });
+
+  const safeProjectName =
+    (params.workspaceName || path.basename(sandboxRoot) || 'workspace').replace(/[^A-Za-z0-9._-]/g, '_') || 'workspace';
+
+  const originalMap =
+    executionMode === 'local'
+      ? await snapshotSandboxFiles(sandboxRoot)
+      : await syncWorkspaceFilesToPersistentSandbox({
+          sandboxParent,
+          sandboxRoot,
+          files: params.files,
+          folders: params.folders,
+        });
   const realSandboxRoot = await fs.realpath(sandboxRoot);
 
   const checkedCwd = validateWorkspaceRelativePath(params.cwd || '', {
@@ -1137,7 +1263,10 @@ export async function runWorkspaceCommand(params: {
   if (currentRelCwd) {
     const checkDir = resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd);
     await assertRealPathWithinSandbox(realSandboxRoot, checkDir);
-    await fs.mkdir(checkDir, { recursive: true });
+    const stat = await fs.stat(checkDir).catch(() => null);
+    if (!stat?.isDirectory()) {
+      currentRelCwd = '';
+    }
   }
 
   const stdoutChunks: string[] = [];
@@ -1171,6 +1300,196 @@ export async function runWorkspaceCommand(params: {
     stderrChunks.push(clean);
     params.callbacks?.onStderr?.(text);
   };
+
+  // Human interactive / shell-unrestricted execution path (pipes, redirection, arbitrary binaries, env, etc.)
+  if (callerContext === 'human') {
+    const currentAbsCwd = currentRelCwd
+      ? resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd)
+      : sandboxRoot;
+
+    const lowerTrimmed = rawCommand.toLowerCase();
+    if (lowerTrimmed === 'clear' || lowerTrimmed === 'cls' || lowerTrimmed === 'clear-host') {
+      return {
+        stdout: '',
+        stderr: '',
+        exitCode: 0,
+        newCwd: currentRelCwd,
+        workspacePath: sandboxRoot,
+        executionMode,
+        platform: process.platform,
+        clear: true,
+        updatedFiles: [],
+        deletedPaths: [],
+        createdFolders: [],
+      };
+    }
+
+    const cdMatch = /^cd(?:\s+(.*))?$/i.exec(rawCommand);
+    if (cdMatch && !/[;&|`$<>]/.test(rawCommand)) {
+      const rawTarget = (cdMatch[1] ?? '').trim().replace(/^["']|["']$/g, '');
+      if (!rawTarget || rawTarget === '~' || rawTarget === '/' || rawTarget === '\\') {
+        return {
+          stdout: '',
+          stderr: '',
+          exitCode: 0,
+          newCwd: '',
+          workspacePath: sandboxRoot,
+          executionMode,
+          platform: process.platform,
+          updatedFiles: [],
+          deletedPaths: [],
+          createdFolders: [],
+        };
+      }
+      const nextAbs = resolveConfinedWorkspacePath(
+        sandboxRoot,
+        currentRelCwd ? `${currentRelCwd}/${rawTarget}` : rawTarget
+      );
+      const stat = await fs.stat(nextAbs).catch(() => null);
+      if (!stat) {
+        emitStderr(`cd: no such file or directory: ${rawTarget}\n`);
+        return {
+          stdout: '',
+          stderr: stderrChunks.join('\n'),
+          exitCode: 1,
+          newCwd: currentRelCwd,
+          workspacePath: sandboxRoot,
+          executionMode,
+          platform: process.platform,
+          updatedFiles: [],
+          deletedPaths: [],
+          createdFolders: [],
+        };
+      }
+      if (!stat.isDirectory()) {
+        emitStderr(`cd: not a directory: ${rawTarget}\n`);
+        return {
+          stdout: '',
+          stderr: stderrChunks.join('\n'),
+          exitCode: 1,
+          newCwd: currentRelCwd,
+          workspacePath: sandboxRoot,
+          executionMode,
+          platform: process.platform,
+          updatedFiles: [],
+          deletedPaths: [],
+          createdFolders: [],
+        };
+      }
+      const nextRel = path.relative(sandboxRoot, nextAbs).replace(/\\/g, '/');
+      return {
+        stdout: '',
+        stderr: '',
+        exitCode: 0,
+        newCwd: nextRel,
+        workspacePath: sandboxRoot,
+        executionMode,
+        platform: process.platform,
+        updatedFiles: [],
+        deletedPaths: [],
+        createdFolders: [],
+      };
+    }
+
+    const venvInfo = await detectWorkspaceVenv(sandboxRoot);
+    const prependedPathEntries: string[] = [];
+    const extraEnv: Record<string, string> = {};
+    if (venvInfo) {
+      prependedPathEntries.push(venvInfo.binDir);
+      extraEnv.VIRTUAL_ENV = venvInfo.venvDir;
+    }
+    prependedPathEntries.push(path.join(sandboxRoot, 'node_modules', '.bin'));
+    const shimDir = await ensurePosixPythonShim(path.join(sandboxParent, '.hce-bin'), process.env);
+    if (shimDir) {
+      prependedPathEntries.push(shimDir);
+    }
+
+    const childEnv = buildSanitizedChildEnv(sandboxRoot, extraEnv, {
+      prependedPathEntries,
+      allowPythonUserSite: true,
+      interactiveUserShell: true,
+      preserveHostHome: executionMode === 'local',
+    });
+
+    const spawnSpec = await buildHumanShellSpawnSpec({
+      command: rawCommand,
+      shellId: params.shellId,
+      env: childEnv,
+    });
+
+    const cmdTimeout = Math.max(
+      1000,
+      typeof params.timeoutMs === 'number' && params.timeoutMs > 0 ? params.timeoutMs : 600_000
+    );
+
+    const execRes = await spawnStreamedSegment({
+      sessionId: params.sessionId,
+      command: spawnSpec.command,
+      args: spawnSpec.args,
+      windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+      cwd: currentAbsCwd,
+      env: childEnv,
+      timeoutMs: cmdTimeout,
+      onStdout: (chunk) => params.callbacks?.onStdout?.(chunk),
+      onStderr: (chunk) => params.callbacks?.onStderr?.(chunk),
+    });
+
+    const afterMap = await snapshotSandboxFiles(sandboxRoot);
+    const updatedFiles: WorkspaceFile[] = [];
+    const deletedPaths: string[] = [];
+    const createdFoldersSet = new Set<string>();
+
+    for (const [relPath, content] of afterMap.entries()) {
+      const prev = originalMap.get(relPath);
+      if (prev === undefined || prev !== content) {
+        updatedFiles.push({
+          path: relPath,
+          content,
+          originalContent: prev ?? content,
+          language: detectLanguageFromPath(relPath),
+          lastModified: Date.now(),
+        });
+        const parts = relPath.split('/');
+        for (let i = 1; i < parts.length; i++) {
+          createdFoldersSet.add(parts.slice(0, i).join('/'));
+        }
+      }
+    }
+    for (const prevPath of originalMap.keys()) {
+      if (!afterMap.has(prevPath)) {
+        deletedPaths.push(prevPath);
+      }
+    }
+
+    if (executionMode === 'cloud-sandbox') {
+      try {
+        const manifestPath = path.join(sandboxParent, SYNC_MANIFEST_FILENAME);
+        await fs.writeFile(
+          manifestPath,
+          JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap.keys()) }),
+          'utf8'
+        );
+      } catch {
+        // ignore manifest write error
+      }
+    }
+
+    return {
+      stdout: execRes.stdout.replace(/\n$/, ''),
+      stderr: execRes.stderr.replace(/\n$/, ''),
+      exitCode: execRes.exitCode,
+      newCwd: currentRelCwd,
+      workspacePath: sandboxRoot,
+      executionMode,
+      platform: process.platform,
+      clear: shouldClear,
+      killed: execRes.killed,
+      timedOut: execRes.timedOut,
+      updatedFiles,
+      deletedPaths,
+      createdFolders: Array.from(createdFoldersSet),
+    };
+  }
 
   for (const seg of segments) {
     const currentAbsCwd = currentRelCwd
@@ -1943,15 +2262,17 @@ export async function runWorkspaceCommand(params: {
   }
 
   // Update manifest so IDE-deleted files aren't desynchronized
-  try {
-    const manifestPath = path.join(sandboxParent, SYNC_MANIFEST_FILENAME);
-    await fs.writeFile(
-      manifestPath,
-      JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap.keys()) }),
-      'utf8'
-    );
-  } catch {
-    // ignore manifest write error
+  if (executionMode === 'cloud-sandbox') {
+    try {
+      const manifestPath = path.join(sandboxParent, SYNC_MANIFEST_FILENAME);
+      await fs.writeFile(
+        manifestPath,
+        JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap.keys()) }),
+        'utf8'
+      );
+    } catch {
+      // ignore manifest write error
+    }
   }
 
   return {
@@ -1959,6 +2280,9 @@ export async function runWorkspaceCommand(params: {
     stderr: stderrChunks.join('\n'),
     exitCode,
     newCwd: currentRelCwd,
+    workspacePath: sandboxRoot,
+    executionMode,
+    platform: process.platform,
     clear: shouldClear,
     killed: processKilled,
     timedOut: processTimedOut,

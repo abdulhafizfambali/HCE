@@ -1,31 +1,127 @@
 // server.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 import express from "express";
-import fs9 from "node:fs";
+import fs10 from "node:fs";
 import http2 from "node:http";
-import path11 from "node:path";
+import os9 from "node:os";
+import path12 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+import { WebSocketServer } from "ws";
 
 // server/envConfig.ts
 import dotenv from "dotenv";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+var AI_PROVIDER_DEFINITIONS = [
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    description: "Powers the HCE AI Agent, inline completions, and live preview AI gateway.",
+    fields: [
+      {
+        envVar: "GEMINI_API_KEY",
+        fieldKey: "apiKey",
+        label: "Gemini API Key",
+        secret: true
+      }
+    ]
+  },
+  {
+    id: "cloudflare",
+    name: "Cloudflare Workers AI",
+    description: "Requires both your Cloudflare Account ID and Workers AI API Token.",
+    fields: [
+      {
+        envVar: "CLOUDFLARE_ACCOUNT_ID",
+        fieldKey: "accountId",
+        label: "Cloudflare Account ID",
+        secret: true
+      },
+      {
+        envVar: "CLOUDFLARE_API_TOKEN",
+        fieldKey: "apiToken",
+        label: "Cloudflare API Token",
+        secret: true
+      }
+    ]
+  },
+  {
+    id: "groq",
+    name: "Groq",
+    description: "Ultra-low-latency inference powered by GroqCloud API credentials.",
+    fields: [
+      {
+        envVar: "GROQ_API_KEY",
+        fieldKey: "apiKey",
+        label: "Groq API Key",
+        secret: true
+      }
+    ]
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    description: "Unified multi-model routing gateway configured on the backend server.",
+    fields: [
+      {
+        envVar: "OPENROUTER_API_KEY",
+        fieldKey: "apiKey",
+        label: "OpenRouter API Key",
+        secret: true
+      }
+    ]
+  }
+];
+var AI_CREDENTIAL_ENV_VARS = [
+  "GEMINI_API_KEY",
+  "CLOUDFLARE_API_TOKEN",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "GROQ_API_KEY",
+  "OPENROUTER_API_KEY"
+];
+var AI_CREDENTIAL_ENV_SET = new Set(AI_CREDENTIAL_ENV_VARS);
 var PLACEHOLDER_KEYS = /* @__PURE__ */ new Set([
   "MY_GEMINI_API_KEY",
   "YOUR_GEMINI_API_KEY",
   "YOUR_API_KEY",
   "GEMINI_API_KEY",
+  "MY_CLOUDFLARE_API_TOKEN",
+  "YOUR_CLOUDFLARE_API_TOKEN",
+  "CLOUDFLARE_API_TOKEN",
+  "MY_CLOUDFLARE_ACCOUNT_ID",
+  "YOUR_CLOUDFLARE_ACCOUNT_ID",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "MY_GROQ_API_KEY",
+  "YOUR_GROQ_API_KEY",
+  "GROQ_API_KEY",
+  "MY_OPENROUTER_API_KEY",
+  "YOUR_OPENROUTER_API_KEY",
+  "OPENROUTER_API_KEY",
   "REPLACE_WITH_YOUR_KEY",
-  "REPLACE_ME"
+  "REPLACE_ME",
+  "YOUR_TOKEN_HERE",
+  "CHANGEME"
 ]);
+function isAiProviderId(value) {
+  return value === "gemini" || value === "cloudflare" || value === "groq" || value === "openrouter";
+}
+function getAiProviderDefinition(providerId) {
+  const def = AI_PROVIDER_DEFINITIONS.find((p) => p.id === providerId);
+  if (!def) {
+    throw new Error(`Unknown AI provider: ${String(providerId)}`);
+  }
+  return def;
+}
 function isPlaceholderOrEmptyApiKey(value) {
   if (typeof value !== "string") return true;
   const trimmed = value.trim();
   if (!trimmed) return true;
   if (PLACEHOLDER_KEYS.has(trimmed.toUpperCase())) return true;
   if (/^<[^>]+>$/.test(trimmed)) return true;
+  if (/^(?:your|my|example|sample|placeholder)[_-]/i.test(trimmed)) return true;
   return false;
 }
 function resolveAppRootDir(importMetaUrl, cwd = process.cwd()) {
@@ -84,8 +180,9 @@ function loadHceEnv(options = {}) {
       loadedFiles.push(envPath);
       for (const [k, v] of Object.entries(parsed)) {
         const current = process.env[k];
-        const currentIsEmptyOrPlaceholder = k === "GEMINI_API_KEY" ? isPlaceholderOrEmptyApiKey(current) : current === void 0 || current === "";
-        const incomingIsValid = k === "GEMINI_API_KEY" ? !isPlaceholderOrEmptyApiKey(v) : v !== "";
+        const isCredentialKey = AI_CREDENTIAL_ENV_SET.has(k);
+        const currentIsEmptyOrPlaceholder = isCredentialKey ? isPlaceholderOrEmptyApiKey(current) : current === void 0 || current === "";
+        const incomingIsValid = isCredentialKey ? !isPlaceholderOrEmptyApiKey(v) : v !== "";
         if (currentIsEmptyOrPlaceholder && incomingIsValid) {
           process.env[k] = v;
           dotenvKeys.add(k);
@@ -94,57 +191,181 @@ function loadHceEnv(options = {}) {
     } catch {
     }
   }
-  const status = getGeminiConfigStatus(options);
+  const geminiStatus = getGeminiConfigStatus(options);
+  const allStatuses = getAllAiProviderConfigStatus(options);
+  const configuredProviders = Object.keys(allStatuses.providers).filter(
+    (id) => allStatuses.providers[id].configured
+  );
   return {
     loadedFiles,
     primaryEnvPath: primaryWritablePath,
-    geminiConfigured: status.configured,
-    geminiSource: status.source
+    geminiConfigured: geminiStatus.configured,
+    geminiSource: geminiStatus.source,
+    configuredProviders
+  };
+}
+function getFieldSource(envVar) {
+  const configured = !isPlaceholderOrEmptyApiKey(process.env[envVar]);
+  if (!configured) {
+    return { configured: false, source: "none" };
+  }
+  return {
+    configured: true,
+    source: getEnvSourceMap().has(envVar) ? "dotenv" : "environment"
+  };
+}
+function getPersistenceEnvironmentInfo(options = {}) {
+  const { primaryWritablePath } = resolveHceEnvPaths(options);
+  const resolvedPrimary = path.resolve(primaryWritablePath);
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const isInsideTmp = resolvedPrimary === resolvedTmp || resolvedPrimary.startsWith(resolvedTmp + path.sep);
+  const isCloudRunContainer = Boolean(
+    process.env.K_SERVICE || process.env.CLOUD_RUN_JOB || process.env.K_REVISION
+  );
+  const hasDesktopUserData = Boolean(options.userDataDir && options.userDataDir.trim());
+  let writable = true;
+  try {
+    const dir = path.dirname(resolvedPrimary);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.accessSync(dir, fs.constants.W_OK);
+    if (fs.existsSync(resolvedPrimary)) {
+      fs.accessSync(resolvedPrimary, fs.constants.W_OK);
+    }
+  } catch {
+    writable = false;
+  }
+  if (!writable) {
+    return {
+      persistenceMode: "read-only",
+      persistentAcrossRestarts: false,
+      envPath: resolvedPrimary,
+      summary: "Read-only filesystem detected; runtime changes cannot be written to .env.",
+      warning: "Configure AI provider credentials as environment variables or secrets in your hosting platform so they remain available across restarts."
+    };
+  }
+  if (hasDesktopUserData && !isInsideTmp) {
+    return {
+      persistenceMode: "desktop-userdata",
+      persistentAcrossRestarts: true,
+      envPath: resolvedPrimary,
+      summary: "Credentials are stored server-side in your persistent desktop user-data .env file (0600 permissions) and survive refreshes and restarts."
+    };
+  }
+  if (isCloudRunContainer || isInsideTmp) {
+    return {
+      persistenceMode: "ephemeral-container",
+      persistentAcrossRestarts: false,
+      envPath: resolvedPrimary,
+      summary: "Running in a cloud/container runtime: saved .env credentials persist across page refreshes on this running instance, but container redeploys or instance recycles reset local container files.",
+      warning: "For permanent persistence across cloud container restarts or redeploys, configure GEMINI_API_KEY, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, GROQ_API_KEY, and OPENROUTER_API_KEY in your deployment environment secrets (or run HCE locally/desktop)."
+    };
+  }
+  return {
+    persistenceMode: "local-dotenv",
+    persistentAcrossRestarts: true,
+    envPath: resolvedPrimary,
+    summary: "Credentials are stored server-side in your local .env file (0600 permissions, git-ignored) and persist across refreshes, reopens, and backend restarts."
   };
 }
 function getGeminiConfigStatus(options = {}) {
   const { candidates, primaryWritablePath } = resolveHceEnvPaths(options);
   const existingEnvPath = candidates.find((p) => fs.existsSync(p)) ?? primaryWritablePath;
-  const configured = !isPlaceholderOrEmptyApiKey(process.env.GEMINI_API_KEY);
-  const dotenvKeys = getEnvSourceMap();
-  let source = "none";
-  if (configured) {
-    source = dotenvKeys.has("GEMINI_API_KEY") ? "dotenv" : "environment";
-  }
+  const fieldState = getFieldSource("GEMINI_API_KEY");
   return {
-    configured,
+    configured: fieldState.configured,
     envVar: "GEMINI_API_KEY",
-    source,
+    source: fieldState.source,
     envPath: existingEnvPath
   };
 }
-function validateSubmittedGeminiApiKey(rawKey) {
-  if (typeof rawKey !== "string") {
-    return { ok: false, error: "API key must be a string." };
+function getAiProviderConfigStatus(providerId, options = {}) {
+  const def = getAiProviderDefinition(providerId);
+  const { candidates, primaryWritablePath } = resolveHceEnvPaths(options);
+  const existingEnvPath = candidates.find((p) => fs.existsSync(p)) ?? primaryWritablePath;
+  const fields = def.fields.map((field) => {
+    const st = getFieldSource(field.envVar);
+    return {
+      envVar: field.envVar,
+      fieldKey: field.fieldKey,
+      label: field.label,
+      configured: st.configured,
+      source: st.source
+    };
+  });
+  const configuredCount = fields.filter((f) => f.configured).length;
+  const configured = configuredCount === fields.length;
+  const partiallyConfigured = configuredCount > 0 && configuredCount < fields.length;
+  const activeSources = new Set(fields.filter((f) => f.configured).map((f) => f.source));
+  let source = "none";
+  if (activeSources.size === 1) {
+    source = Array.from(activeSources)[0];
+  } else if (activeSources.size > 1) {
+    source = "mixed";
   }
-  const trimmed = rawKey.trim();
+  return {
+    providerId: def.id,
+    name: def.name,
+    description: def.description,
+    configured,
+    partiallyConfigured,
+    source,
+    envPath: existingEnvPath,
+    fields
+  };
+}
+function getAllAiProviderConfigStatus(options = {}) {
+  return {
+    providers: {
+      gemini: getAiProviderConfigStatus("gemini", options),
+      cloudflare: getAiProviderConfigStatus("cloudflare", options),
+      groq: getAiProviderConfigStatus("groq", options),
+      openrouter: getAiProviderConfigStatus("openrouter", options)
+    },
+    persistence: getPersistenceEnvironmentInfo(options)
+  };
+}
+function validateCredentialValue(envVar, rawValue) {
+  const friendlyLabel = envVar === "CLOUDFLARE_ACCOUNT_ID" ? "Cloudflare Account ID" : envVar === "CLOUDFLARE_API_TOKEN" ? "Cloudflare API Token" : envVar === "GROQ_API_KEY" ? "Groq API key" : envVar === "OPENROUTER_API_KEY" ? "OpenRouter API key" : "API key";
+  if (typeof rawValue !== "string") {
+    return { ok: false, error: `${friendlyLabel} must be a string.` };
+  }
+  const trimmed = rawValue.trim();
   if (!trimmed) {
-    return { ok: false, error: "API key cannot be empty." };
+    return { ok: false, error: `${friendlyLabel} cannot be empty.` };
   }
   if (isPlaceholderOrEmptyApiKey(trimmed)) {
     return {
       ok: false,
-      error: "Please enter a real Gemini API key rather than a placeholder value."
+      error: `Please enter a real ${friendlyLabel} rather than a placeholder value.`
     };
   }
   if (/[\s\0\r\n"'`\\]/.test(trimmed)) {
     return {
       ok: false,
-      error: "API key contains invalid whitespace, quotes, or control characters."
+      error: `${friendlyLabel} contains invalid whitespace, quotes, or control characters.`
     };
+  }
+  if (envVar === "CLOUDFLARE_ACCOUNT_ID") {
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(trimmed)) {
+      return {
+        ok: false,
+        error: "Cloudflare Account ID must be 16\u2013128 alphanumeric, hyphen, or underscore characters."
+      };
+    }
+    return { ok: true, value: trimmed };
   }
   if (trimmed.length < 16 || trimmed.length > 256) {
     return {
       ok: false,
-      error: "API key length looks invalid (expected 16\u2013256 characters)."
+      error: `${friendlyLabel} length looks invalid (expected 16\u2013256 characters).`
     };
   }
-  return { ok: true, key: trimmed };
+  return { ok: true, value: trimmed };
+}
+function validateSubmittedGeminiApiKey(rawKey) {
+  const res = validateCredentialValue("GEMINI_API_KEY", rawKey);
+  if (!res.ok) return res;
+  return { ok: true, key: res.value };
 }
 function upsertEnvVarText(existingText, key, value) {
   const eol = existingText.includes("\r\n") ? "\r\n" : "\n";
@@ -174,11 +395,7 @@ function upsertEnvVarText(existingText, key, value) {
   const trimmedEnd = nextLines.join(eol).replace(/(?:\r?\n)+$/, "");
   return trimmedEnd ? `${trimmedEnd}${eol}` : "";
 }
-function saveGeminiApiKeyToEnv(rawKey, options = {}) {
-  const checked = validateSubmittedGeminiApiKey(rawKey);
-  if (!checked.ok) {
-    throw new Error(checked.error);
-  }
+function writeEnvEntriesToPrimaryFile(updates, options = {}) {
   const { primaryWritablePath } = resolveHceEnvPaths(options);
   fs.mkdirSync(path.dirname(primaryWritablePath), { recursive: true });
   let currentText = "";
@@ -189,7 +406,10 @@ function saveGeminiApiKeyToEnv(rawKey, options = {}) {
   } catch {
     currentText = "";
   }
-  const updatedText = upsertEnvVarText(currentText, "GEMINI_API_KEY", checked.key);
+  let updatedText = currentText;
+  for (const item of updates) {
+    updatedText = upsertEnvVarText(updatedText, item.envVar, item.value);
+  }
   fs.writeFileSync(primaryWritablePath, updatedText, { encoding: "utf8", mode: 384 });
   if (process.platform !== "win32") {
     try {
@@ -197,25 +417,444 @@ function saveGeminiApiKeyToEnv(rawKey, options = {}) {
     } catch {
     }
   }
-  process.env.GEMINI_API_KEY = checked.key;
-  getEnvSourceMap().add("GEMINI_API_KEY");
-  return getGeminiConfigStatus(options);
+  const dotenvKeys = getEnvSourceMap();
+  for (const item of updates) {
+    process.env[item.envVar] = item.value;
+    dotenvKeys.add(item.envVar);
+  }
 }
-function clearGeminiApiKeyFromEnv(options = {}) {
+function saveAiProviderCredentials(providerId, payload, options = {}) {
+  const def = getAiProviderDefinition(providerId);
+  const updates = [];
+  for (const field of def.fields) {
+    const rawCandidate = payload[field.envVar] !== void 0 ? payload[field.envVar] : payload[field.fieldKey];
+    if (rawCandidate === void 0 || rawCandidate === null) {
+      continue;
+    }
+    if (typeof rawCandidate === "string" && rawCandidate.trim() === "") {
+      continue;
+    }
+    const checked = validateCredentialValue(field.envVar, rawCandidate);
+    if (!checked.ok) {
+      throw new Error(checked.error);
+    }
+    updates.push({ envVar: field.envVar, value: checked.value });
+  }
+  if (updates.length === 0) {
+    throw new Error(
+      `Enter a valid ${def.fields.map((f) => f.label).join(" or ")} to save. Existing saved values are preserved when left blank.`
+    );
+  }
+  writeEnvEntriesToPrimaryFile(updates, options);
+  return getAiProviderConfigStatus(providerId, options);
+}
+function clearAiProviderCredentials(providerId, options = {}) {
+  const def = getAiProviderDefinition(providerId);
   const { candidates, primaryWritablePath } = resolveHceEnvPaths(options);
   const targets = /* @__PURE__ */ new Set([primaryWritablePath, ...candidates]);
   for (const target of targets) {
     try {
       if (!fs.existsSync(target)) continue;
-      const existing = fs.readFileSync(target, "utf8");
-      const nextText = upsertEnvVarText(existing, "GEMINI_API_KEY", null);
+      let nextText = fs.readFileSync(target, "utf8");
+      for (const field of def.fields) {
+        nextText = upsertEnvVarText(nextText, field.envVar, null);
+      }
       fs.writeFileSync(target, nextText, { encoding: "utf8", mode: 384 });
     } catch {
     }
   }
-  delete process.env.GEMINI_API_KEY;
-  getEnvSourceMap().delete("GEMINI_API_KEY");
+  const dotenvKeys = getEnvSourceMap();
+  for (const field of def.fields) {
+    delete process.env[field.envVar];
+    dotenvKeys.delete(field.envVar);
+  }
+  return getAiProviderConfigStatus(providerId, options);
+}
+function saveGeminiApiKeyToEnv(rawKey, options = {}) {
+  const checked = validateSubmittedGeminiApiKey(rawKey);
+  if (!checked.ok) {
+    throw new Error(checked.error);
+  }
+  writeEnvEntriesToPrimaryFile([{ envVar: "GEMINI_API_KEY", value: checked.key }], options);
   return getGeminiConfigStatus(options);
+}
+function clearGeminiApiKeyFromEnv(options = {}) {
+  clearAiProviderCredentials("gemini", options);
+  return getGeminiConfigStatus(options);
+}
+function redactProviderSecrets(text) {
+  if (!text) return "";
+  let sanitized = text;
+  for (const envVar of AI_CREDENTIAL_ENV_VARS) {
+    const val = process.env[envVar]?.trim();
+    if (val && val.length >= 6) {
+      sanitized = sanitized.split(val).join(`[REDACTED:${envVar}]`);
+    }
+  }
+  return sanitized;
+}
+
+// server/aiProviderTester.ts
+var STATUS_LABELS = {
+  connected: "Connected",
+  authentication_failed: "Authentication failed",
+  invalid_configuration: "Invalid configuration",
+  provider_unavailable: "Provider unavailable",
+  rate_limited: "Rate limited"
+};
+function makeTestResult(providerId, status, message, httpStatus) {
+  return {
+    providerId,
+    status,
+    statusLabel: STATUS_LABELS[status],
+    ok: status === "connected",
+    message: redactProviderSecrets(message),
+    ...httpStatus !== void 0 ? { httpStatus } : {},
+    checkedAt: Date.now()
+  };
+}
+async function readUpstreamSummary(res) {
+  try {
+    const raw = await res.text();
+    if (!raw) return "";
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.error === "string" && parsed.error.trim()) {
+        return redactProviderSecrets(parsed.error.trim()).slice(0, 200);
+      }
+      if (parsed?.error && typeof parsed.error === "object" && typeof parsed.error.message === "string" && parsed.error.message.trim()) {
+        return redactProviderSecrets(parsed.error.message.trim()).slice(0, 200);
+      }
+      if (Array.isArray(parsed?.errors) && parsed.errors[0]?.message) {
+        return redactProviderSecrets(String(parsed.errors[0].message)).slice(0, 200);
+      }
+      if (typeof parsed?.message === "string" && parsed.message.trim()) {
+        return redactProviderSecrets(parsed.message.trim()).slice(0, 200);
+      }
+    } catch {
+    }
+    return redactProviderSecrets(raw.replace(/\s+/g, " ").trim()).slice(0, 200);
+  } catch {
+    return "";
+  }
+}
+function classifyFetchError(providerId, err) {
+  const rawMsg = err instanceof Error ? err.message : String(err || "Network error");
+  const safeMsg = redactProviderSecrets(rawMsg);
+  if (/abort|timeout/i.test(safeMsg)) {
+    return makeTestResult(
+      providerId,
+      "provider_unavailable",
+      "Connection timed out while contacting provider API."
+    );
+  }
+  return makeTestResult(
+    providerId,
+    "provider_unavailable",
+    `Unable to reach provider endpoint: ${safeMsg}`
+  );
+}
+async function testAiProviderConnection(providerId, options = {}) {
+  const fetchImpl = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 1e4;
+  if (providerId === "gemini") {
+    const rawKey2 = process.env.GEMINI_API_KEY;
+    if (isPlaceholderOrEmptyApiKey(rawKey2)) {
+      return makeTestResult(
+        "gemini",
+        "invalid_configuration",
+        "GEMINI_API_KEY is missing or still set to a placeholder value."
+      );
+    }
+    const keyCheck2 = validateCredentialValue("GEMINI_API_KEY", rawKey2);
+    if (!keyCheck2.ok) {
+      return makeTestResult("gemini", "invalid_configuration", keyCheck2.error);
+    }
+    try {
+      const res = await fetchImpl(
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+        {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            "x-goog-api-key": keyCheck2.value
+          },
+          signal: AbortSignal.timeout(timeoutMs)
+        }
+      );
+      if (res.ok) {
+        const body = await res.json().catch(() => ({}));
+        if (Array.isArray(body?.models)) {
+          return makeTestResult(
+            "gemini",
+            "connected",
+            "Authenticated with Google Gemini API successfully.",
+            res.status
+          );
+        }
+        return makeTestResult(
+          "gemini",
+          "provider_unavailable",
+          "Gemini API returned an unexpected response format.",
+          res.status
+        );
+      }
+      const detail = await readUpstreamSummary(res);
+      if (res.status === 401 || res.status === 403 || res.status === 400 && /api.?key|invalid|unauthorized/i.test(detail)) {
+        return makeTestResult(
+          "gemini",
+          "authentication_failed",
+          detail ? `Gemini authentication failed: ${detail}` : "Gemini API key was rejected.",
+          res.status
+        );
+      }
+      if (res.status === 429) {
+        return makeTestResult(
+          "gemini",
+          "rate_limited",
+          detail ? `Gemini rate limit reached: ${detail}` : "Gemini API quota or rate limit exceeded.",
+          res.status
+        );
+      }
+      if (res.status === 400 || res.status === 404) {
+        return makeTestResult(
+          "gemini",
+          "invalid_configuration",
+          detail || `Invalid Gemini request configuration (HTTP ${res.status}).`,
+          res.status
+        );
+      }
+      return makeTestResult(
+        "gemini",
+        "provider_unavailable",
+        detail || `Gemini API returned HTTP ${res.status}.`,
+        res.status
+      );
+    } catch (err) {
+      return classifyFetchError("gemini", err);
+    }
+  }
+  if (providerId === "cloudflare") {
+    const rawAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+    const rawToken = process.env.CLOUDFLARE_API_TOKEN;
+    if (isPlaceholderOrEmptyApiKey(rawAccountId) || isPlaceholderOrEmptyApiKey(rawToken)) {
+      return makeTestResult(
+        "cloudflare",
+        "invalid_configuration",
+        "Both CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required."
+      );
+    }
+    const acctCheck = validateCredentialValue("CLOUDFLARE_ACCOUNT_ID", rawAccountId);
+    if (!acctCheck.ok) {
+      return makeTestResult("cloudflare", "invalid_configuration", acctCheck.error);
+    }
+    const tokenCheck = validateCredentialValue("CLOUDFLARE_API_TOKEN", rawToken);
+    if (!tokenCheck.ok) {
+      return makeTestResult("cloudflare", "invalid_configuration", tokenCheck.error);
+    }
+    try {
+      const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acctCheck.value)}/ai/models/search?per_page=1`;
+      const res = await fetchImpl(endpoint, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${tokenCheck.value}`
+        },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      const body = await res.json().catch(() => null);
+      if (res.ok && body?.success === true) {
+        return makeTestResult(
+          "cloudflare",
+          "connected",
+          "Authenticated with Cloudflare Workers AI successfully.",
+          res.status
+        );
+      }
+      const cfMessage = redactProviderSecrets(
+        body?.errors?.map((e) => e.message).filter(Boolean).join("; ") || ""
+      ).slice(0, 200);
+      if (res.status === 401 || res.status === 403) {
+        return makeTestResult(
+          "cloudflare",
+          "authentication_failed",
+          cfMessage ? `Cloudflare authentication failed: ${cfMessage}` : "Cloudflare API token was rejected.",
+          res.status
+        );
+      }
+      if (res.status === 429) {
+        return makeTestResult(
+          "cloudflare",
+          "rate_limited",
+          cfMessage || "Cloudflare API rate limit exceeded.",
+          res.status
+        );
+      }
+      if (res.status === 400 || res.status === 404) {
+        const isAuthErr = /token|auth|unauthorized|permission/i.test(cfMessage);
+        return makeTestResult(
+          "cloudflare",
+          isAuthErr ? "authentication_failed" : "invalid_configuration",
+          cfMessage || `Invalid Cloudflare Account ID or configuration (HTTP ${res.status}).`,
+          res.status
+        );
+      }
+      return makeTestResult(
+        "cloudflare",
+        "provider_unavailable",
+        cfMessage || `Cloudflare Workers AI returned HTTP ${res.status}.`,
+        res.status
+      );
+    } catch (err) {
+      return classifyFetchError("cloudflare", err);
+    }
+  }
+  if (providerId === "groq") {
+    const rawKey2 = process.env.GROQ_API_KEY;
+    if (isPlaceholderOrEmptyApiKey(rawKey2)) {
+      return makeTestResult(
+        "groq",
+        "invalid_configuration",
+        "GROQ_API_KEY is missing or still set to a placeholder value."
+      );
+    }
+    const keyCheck2 = validateCredentialValue("GROQ_API_KEY", rawKey2);
+    if (!keyCheck2.ok) {
+      return makeTestResult("groq", "invalid_configuration", keyCheck2.error);
+    }
+    try {
+      const res = await fetchImpl("https://api.groq.com/openai/v1/models", {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${keyCheck2.value}`
+        },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (res.ok) {
+        const body = await res.json().catch(() => ({}));
+        if (Array.isArray(body?.data)) {
+          return makeTestResult(
+            "groq",
+            "connected",
+            "Authenticated with Groq API successfully.",
+            res.status
+          );
+        }
+        return makeTestResult(
+          "groq",
+          "provider_unavailable",
+          "Groq API returned an unexpected response payload.",
+          res.status
+        );
+      }
+      const detail = await readUpstreamSummary(res);
+      if (res.status === 401 || res.status === 403) {
+        return makeTestResult(
+          "groq",
+          "authentication_failed",
+          detail ? `Groq authentication failed: ${detail}` : "Groq API key was rejected.",
+          res.status
+        );
+      }
+      if (res.status === 429) {
+        return makeTestResult(
+          "groq",
+          "rate_limited",
+          detail || "Groq API rate limit exceeded.",
+          res.status
+        );
+      }
+      if (res.status === 400 || res.status === 404) {
+        return makeTestResult(
+          "groq",
+          "invalid_configuration",
+          detail || `Invalid Groq configuration (HTTP ${res.status}).`,
+          res.status
+        );
+      }
+      return makeTestResult(
+        "groq",
+        "provider_unavailable",
+        detail || `Groq API returned HTTP ${res.status}.`,
+        res.status
+      );
+    } catch (err) {
+      return classifyFetchError("groq", err);
+    }
+  }
+  const rawKey = process.env.OPENROUTER_API_KEY;
+  if (isPlaceholderOrEmptyApiKey(rawKey)) {
+    return makeTestResult(
+      "openrouter",
+      "invalid_configuration",
+      "OPENROUTER_API_KEY is missing or still set to a placeholder value."
+    );
+  }
+  const keyCheck = validateCredentialValue("OPENROUTER_API_KEY", rawKey);
+  if (!keyCheck.ok) {
+    return makeTestResult("openrouter", "invalid_configuration", keyCheck.error);
+  }
+  try {
+    const res = await fetchImpl("https://openrouter.ai/api/v1/auth/key", {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${keyCheck.value}`
+      },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (body && typeof body.data === "object" && body.data !== null) {
+        return makeTestResult(
+          "openrouter",
+          "connected",
+          "Authenticated with OpenRouter API successfully.",
+          res.status
+        );
+      }
+      return makeTestResult(
+        "openrouter",
+        "provider_unavailable",
+        "OpenRouter returned an unexpected auth payload.",
+        res.status
+      );
+    }
+    const detail = await readUpstreamSummary(res);
+    if (res.status === 401 || res.status === 403) {
+      return makeTestResult(
+        "openrouter",
+        "authentication_failed",
+        detail ? `OpenRouter authentication failed: ${detail}` : "OpenRouter API key was rejected.",
+        res.status
+      );
+    }
+    if (res.status === 429) {
+      return makeTestResult(
+        "openrouter",
+        "rate_limited",
+        detail || "OpenRouter API rate limit exceeded.",
+        res.status
+      );
+    }
+    if (res.status === 400 || res.status === 404) {
+      return makeTestResult(
+        "openrouter",
+        "invalid_configuration",
+        detail || `Invalid OpenRouter configuration (HTTP ${res.status}).`,
+        res.status
+      );
+    }
+    return makeTestResult(
+      "openrouter",
+      "provider_unavailable",
+      detail || `OpenRouter API returned HTTP ${res.status}.`,
+      res.status
+    );
+  } catch (err) {
+    return classifyFetchError("openrouter", err);
+  }
 }
 
 // server/geminiFailover.ts
@@ -694,7 +1333,7 @@ async function generateWithModelFallback({
 // server/gitWorkspace.ts
 import { execFile } from "node:child_process";
 import fs2 from "node:fs/promises";
-import os from "node:os";
+import os2 from "node:os";
 import path2 from "node:path";
 import { promisify } from "node:util";
 
@@ -1124,6 +1763,43 @@ function validateWorkspaceRelativePath(rawPath, options = {}) {
   }
   return { ok: true, path: segments.join("/") };
 }
+var SENSITIVE_ENV_EXACT_KEYS = /* @__PURE__ */ new Set([
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GENAI_API_KEY",
+  "CLOUDFLARE_API_TOKEN",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "GROQ_API_KEY",
+  "OPENROUTER_API_KEY",
+  "HCE_SESSION_SECRET",
+  "HCE_ACCESS_CODE",
+  "GITHUB_CLIENT_SECRET",
+  "GITHUB_OAUTH_CLIENT_SECRET",
+  "GOOGLE_CLIENT_SECRET",
+  "OAUTH_CLIENT_SECRET",
+  "NETLIFY_AUTH_TOKEN",
+  "VERCEL_TOKEN",
+  "RENDER_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY"
+]);
+function isSensitiveEnvKey(key) {
+  const upper = key.trim().toUpperCase();
+  if (SENSITIVE_ENV_EXACT_KEYS.has(upper)) return true;
+  if (upper.startsWith("HCE_") && (upper.includes("SECRET") || upper.includes("TOKEN") || upper.includes("KEY") || upper.includes("CODE"))) {
+    return true;
+  }
+  return false;
+}
+function stripSensitiveEnvVars(env) {
+  const cleaned = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === void 0) continue;
+    if (isSensitiveEnvKey(k)) continue;
+    cleaned[k] = v;
+  }
+  return cleaned;
+}
 function getEnvCaseInsensitive(env, targetKey) {
   if (env[targetKey] !== void 0) return env[targetKey];
   const lowerTarget = targetKey.toLowerCase();
@@ -1157,7 +1833,7 @@ var WINDOWS_SAFE_SYSTEM_VARS = [
 ];
 function buildSanitizedChildEnv(sandboxRoot, extraAllowedEnv = {}, options = {}) {
   const platform = options.platform ?? process.platform;
-  const parentEnv = options.parentEnv ?? process.env;
+  const parentEnv = stripSensitiveEnvVars(options.parentEnv ?? process.env);
   const prepended = (options.prependedPathEntries ?? []).filter(
     (entry) => Boolean(entry && !/[\0\r\n"']/.test(entry))
   );
@@ -1184,22 +1860,29 @@ function buildSanitizedChildEnv(sandboxRoot, extraAllowedEnv = {}, options = {})
     for (const p of existingParts) addPath(p);
     addPath(system32);
     addPath(systemRoot);
+    const baseWinEnv = options.interactiveUserShell ? { ...parentEnv } : {};
+    const hostUserProfile = getEnvCaseInsensitive(parentEnv, "USERPROFILE");
     const winEnv = {
+      ...baseWinEnv,
       PATH: dedupedPath.join(";"),
       PATHEXT: getEnvCaseInsensitive(parentEnv, "PATHEXT") || ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC",
-      HOME: sandboxRoot,
-      TMPDIR: sandboxRoot,
-      TEMP: sandboxRoot,
-      TMP: sandboxRoot,
+      HOME: options.preserveHostHome && (getEnvCaseInsensitive(parentEnv, "HOME") || hostUserProfile) ? getEnvCaseInsensitive(parentEnv, "HOME") || hostUserProfile : sandboxRoot,
+      TMPDIR: options.interactiveUserShell ? getEnvCaseInsensitive(parentEnv, "TEMP") || sandboxRoot : sandboxRoot,
+      TEMP: options.interactiveUserShell ? getEnvCaseInsensitive(parentEnv, "TEMP") || sandboxRoot : sandboxRoot,
+      TMP: options.interactiveUserShell ? getEnvCaseInsensitive(parentEnv, "TMP") || sandboxRoot : sandboxRoot,
       LANG: "C.UTF-8",
       LC_ALL: "C.UTF-8",
       PYTHONDONTWRITEBYTECODE: "1",
       PYTHONNOUSERSITE: options.allowPythonUserSite ? "0" : "1",
       PYTHONIOENCODING: "utf-8",
       NODE_OPTIONS: "",
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "NUL"
+      TERM_PROGRAM: "HafizCodeEditor",
+      TERM_PROGRAM_VERSION: "1.0",
+      ...options.interactiveUserShell ? {} : {
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "NUL"
+      }
     };
     for (const sysVar of WINDOWS_SAFE_SYSTEM_VARS) {
       const val = getEnvCaseInsensitive(parentEnv, sysVar);
@@ -1215,32 +1898,44 @@ function buildSanitizedChildEnv(sandboxRoot, extraAllowedEnv = {}, options = {})
     };
   }
   const rawPosixPath = parentEnv.PATH ?? "/usr/local/bin:/usr/bin:/bin";
-  const safePathEntries = rawPosixPath.split(":").map((p) => p.trim()).filter(
-    (p) => p === "/usr/local/bin" || p === "/usr/bin" || p === "/bin" || p === "/usr/local/sbin" || p === "/usr/sbin"
-  );
+  const safePathEntries = rawPosixPath.split(":").map((p) => p.trim()).filter((p) => Boolean(p && p.startsWith("/") && !/[\0\r\n"':]/.test(p) && !p.includes("..")));
   const combinedPosix = [];
   const seenPosix = /* @__PURE__ */ new Set();
-  for (const p of [...prepended, ...safePathEntries.length > 0 ? safePathEntries : ["/usr/local/bin", "/usr/bin", "/bin"]]) {
+  for (const p of [
+    ...prepended,
+    ...safePathEntries.length > 0 ? safePathEntries : ["/usr/local/bin", "/usr/bin", "/bin"],
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin"
+  ]) {
     if (p && !seenPosix.has(p)) {
       seenPosix.add(p);
       combinedPosix.push(p);
     }
   }
+  const basePosixEnv = options.interactiveUserShell ? { ...parentEnv } : {};
   return {
+    ...basePosixEnv,
     PATH: combinedPosix.join(":"),
-    HOME: sandboxRoot,
-    TMPDIR: sandboxRoot,
-    TEMP: sandboxRoot,
-    TMP: sandboxRoot,
-    LANG: "C.UTF-8",
-    LC_ALL: "C.UTF-8",
+    HOME: options.preserveHostHome && parentEnv.HOME ? parentEnv.HOME : sandboxRoot,
+    TMPDIR: options.interactiveUserShell && parentEnv.TMPDIR ? parentEnv.TMPDIR : sandboxRoot,
+    TEMP: options.interactiveUserShell && parentEnv.TEMP ? parentEnv.TEMP : sandboxRoot,
+    TMP: options.interactiveUserShell && parentEnv.TMP ? parentEnv.TMP : sandboxRoot,
+    LANG: parentEnv.LANG || "C.UTF-8",
+    LC_ALL: parentEnv.LC_ALL || "C.UTF-8",
+    TERM: options.interactiveUserShell ? parentEnv.TERM || "xterm-256color" : "xterm-256color",
+    COLORTERM: "truecolor",
+    TERM_PROGRAM: "HafizCodeEditor",
+    TERM_PROGRAM_VERSION: "1.0",
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONNOUSERSITE: options.allowPythonUserSite ? "0" : "1",
     PYTHONIOENCODING: "utf-8",
     NODE_OPTIONS: "",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
+    ...options.interactiveUserShell ? {} : {
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null"
+    },
     ...extraAllowedEnv
   };
 }
@@ -1475,7 +2170,7 @@ async function listGitHubRepositories(token) {
 }
 async function cloneGitHubRepository(rawUrl, rawBranch, token) {
   const parsed = parseGitHubRepoUrl(rawUrl, rawBranch);
-  const tempRoot = await fs2.mkdtemp(path2.join(os.tmpdir(), "hce-clone-"));
+  const tempRoot = await fs2.mkdtemp(path2.join(os2.tmpdir(), "hce-clone-"));
   const targetDir = path2.join(tempRoot, parsed.repo);
   try {
     const { gitPrefixArgs, env } = await createGitCredentialArgsAndEnv(tempRoot, token);
@@ -1666,7 +2361,7 @@ async function pushGitHubRepository(params) {
   const commitMsg = (params.commitMessage || "").trim() || "Update workspace from Hafiz Code Editor";
   const parsed = parseGitHubRepoUrl(params.repoUrl, params.branch);
   const targetBranch = parsed.branch || "main";
-  const tempRoot = await fs2.mkdtemp(path2.join(os.tmpdir(), "hce-push-"));
+  const tempRoot = await fs2.mkdtemp(path2.join(os2.tmpdir(), "hce-push-"));
   const targetDir = path2.join(tempRoot, parsed.repo);
   try {
     const { gitPrefixArgs, env } = await createGitCredentialArgsAndEnv(tempRoot, cleanToken);
@@ -1793,13 +2488,14 @@ async function pushGitHubRepository(params) {
 import { execFile as execFile3, spawn } from "node:child_process";
 import crypto2 from "node:crypto";
 import fs4 from "node:fs/promises";
-import os2 from "node:os";
+import os4 from "node:os";
 import path4 from "node:path";
 import { promisify as promisify3 } from "node:util";
 
 // server/toolchain.ts
 import { execFile as execFile2 } from "node:child_process";
 import fs3 from "node:fs/promises";
+import os3 from "node:os";
 import path3 from "node:path";
 import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
@@ -1860,12 +2556,23 @@ async function detectWorkspaceVenv(sandboxRoot, options = {}) {
             break;
           }
         }
+        const activateShCand = p.join(binDir, "activate");
+        const activatePs1Cand = p.join(binDir, "Activate.ps1");
+        const activateBatCand = p.join(binDir, "activate.bat");
+        const [shProbe, ps1Probe, batProbe] = await Promise.all([
+          probeExecutableFile(activateShCand, platform, fsProbe),
+          probeExecutableFile(activatePs1Cand, platform, fsProbe),
+          probeExecutableFile(activateBatCand, platform, fsProbe)
+        ]);
         return {
           venvName,
           venvDir,
           binDir,
           pythonBin: pyCand,
-          pipBin
+          pipBin,
+          activateSh: shProbe.exists ? activateShCand : void 0,
+          activatePs1: ps1Probe.exists ? activatePs1Cand : void 0,
+          activateBat: batProbe.exists ? activateBatCand : void 0
         };
       }
     }
@@ -2240,13 +2947,286 @@ ${stderr}`.trim();
     return void 0;
   }
 }
+async function detectAvailableShells(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const fsProbe = options.fsProbe ?? defaultFsProbe;
+  const pathDelimiter = platform === "win32" ? ";" : ":";
+  const pathDirs = (getEnvValueCI(env, "PATH") || "").split(pathDelimiter).map((d) => d.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+  if (platform === "win32") {
+    const winPath = path3.win32;
+    const systemRoot = getEnvValueCI(env, "SystemRoot") || getEnvValueCI(env, "WINDIR") || "C:\\Windows";
+    const programFiles = getEnvValueCI(env, "ProgramFiles") || "C:\\Program Files";
+    const programFilesX86 = getEnvValueCI(env, "ProgramFiles(x86)") || "C:\\Program Files (x86)";
+    const localAppData = getEnvValueCI(env, "LOCALAPPDATA") || "";
+    const pwshPath = await searchDirsForCommand(
+      ["pwsh.exe"],
+      [
+        ...pathDirs,
+        winPath.join(programFiles, "PowerShell", "7"),
+        winPath.join(programFiles, "PowerShell", "7-preview"),
+        winPath.join(localAppData, "Microsoft", "WindowsApps")
+      ],
+      [".exe"],
+      platform,
+      fsProbe
+    );
+    const powershellPath = await searchDirsForCommand(
+      ["powershell.exe"],
+      [
+        winPath.join(systemRoot, "System32", "WindowsPowerShell", "v1.0"),
+        ...pathDirs
+      ],
+      [".exe"],
+      platform,
+      fsProbe
+    );
+    const comSpec = getEnvValueCI(env, "ComSpec");
+    const cmdPath = await searchDirsForCommand(
+      ["cmd.exe"],
+      [
+        comSpec ? winPath.dirname(comSpec) : "",
+        winPath.join(systemRoot, "System32"),
+        ...pathDirs
+      ],
+      [".exe"],
+      platform,
+      fsProbe
+    );
+    const gitBashPath = await searchDirsForCommand(
+      ["bash.exe"],
+      [
+        winPath.join(programFiles, "Git", "bin"),
+        winPath.join(programFiles, "Git", "usr", "bin"),
+        winPath.join(programFilesX86, "Git", "bin"),
+        localAppData ? winPath.join(localAppData, "Programs", "Git", "bin") : ""
+      ],
+      [".exe"],
+      platform,
+      fsProbe
+    );
+    const defaultShellId2 = pwshPath ? "pwsh" : powershellPath ? "powershell" : "cmd";
+    const candidates = [
+      ...pwshPath ? [
+        {
+          id: "pwsh",
+          label: "PowerShell 7",
+          executable: pwshPath,
+          args: ["-NoLogo"],
+          available: true,
+          isDefault: defaultShellId2 === "pwsh"
+        }
+      ] : [],
+      ...powershellPath ? [
+        {
+          id: "powershell",
+          label: "PowerShell",
+          executable: powershellPath,
+          args: ["-NoLogo"],
+          available: true,
+          isDefault: defaultShellId2 === "powershell"
+        }
+      ] : [],
+      ...cmdPath ? [
+        {
+          id: "cmd",
+          label: "Command Prompt",
+          executable: cmdPath,
+          args: ["/K"],
+          available: true,
+          isDefault: defaultShellId2 === "cmd"
+        }
+      ] : [],
+      ...gitBashPath ? [
+        {
+          id: "git-bash",
+          label: "Git Bash",
+          executable: gitBashPath,
+          args: ["--login", "-i"],
+          available: true,
+          isDefault: false
+        }
+      ] : []
+    ];
+    if (candidates.length === 0) {
+      candidates.push({
+        id: "cmd",
+        label: "Command Prompt",
+        executable: comSpec || winPath.join(systemRoot, "System32", "cmd.exe"),
+        args: ["/K"],
+        available: true,
+        isDefault: true
+      });
+    }
+    return { defaultShellId: defaultShellId2, shells: candidates };
+  }
+  const bashPath = await searchDirsForCommand(
+    ["bash"],
+    ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", ...pathDirs],
+    [""],
+    platform,
+    fsProbe
+  );
+  const zshPath = await searchDirsForCommand(
+    ["zsh"],
+    ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", ...pathDirs],
+    [""],
+    platform,
+    fsProbe
+  );
+  const shPath = await searchDirsForCommand(
+    ["sh"],
+    ["/bin", "/usr/bin", ...pathDirs],
+    [""],
+    platform,
+    fsProbe
+  );
+  const pwshUnixPath = await searchDirsForCommand(
+    ["pwsh"],
+    ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", ...pathDirs],
+    [""],
+    platform,
+    fsProbe
+  );
+  const envShellBase = path3.posix.basename(env.SHELL || "").toLowerCase();
+  const defaultShellId = platform === "darwin" && envShellBase === "zsh" && zshPath ? "zsh" : bashPath ? "bash" : zshPath ? "zsh" : "sh";
+  const shells = [];
+  if (bashPath) {
+    shells.push({
+      id: "bash",
+      label: "bash",
+      executable: bashPath,
+      args: ["-i"],
+      available: true,
+      isDefault: defaultShellId === "bash"
+    });
+  }
+  if (zshPath) {
+    shells.push({
+      id: "zsh",
+      label: "zsh",
+      executable: zshPath,
+      args: ["-i"],
+      available: true,
+      isDefault: defaultShellId === "zsh"
+    });
+  }
+  if (shPath) {
+    shells.push({
+      id: "sh",
+      label: "sh",
+      executable: shPath,
+      args: ["-i"],
+      available: true,
+      isDefault: defaultShellId === "sh"
+    });
+  }
+  if (pwshUnixPath) {
+    shells.push({
+      id: "pwsh",
+      label: "PowerShell",
+      executable: pwshUnixPath,
+      args: ["-NoLogo"],
+      available: true,
+      isDefault: false
+    });
+  }
+  if (shells.length === 0) {
+    shells.push({
+      id: "sh",
+      label: "sh",
+      executable: "/bin/sh",
+      args: ["-i"],
+      available: true,
+      isDefault: true
+    });
+  }
+  return { defaultShellId, shells };
+}
+async function inspectPythonDiagnostics(sandboxRoot) {
+  const pyResolved = await resolveExecutable("python3", { sandboxRoot }) || await resolveExecutable("python", { sandboxRoot });
+  if (!pyResolved) {
+    return {
+      available: false,
+      pipAvailable: false,
+      ensurepipAvailable: false,
+      venvModuleAvailable: false,
+      pytestAvailable: false,
+      diagnosticNote: "No Python interpreter found in workspace .venv, system PATH, or standard install folders."
+    };
+  }
+  const pySpec = await buildSafeSpawnCommand(pyResolved, []);
+  const childEnv = buildSanitizedChildEnv(sandboxRoot || process.cwd(), {}, { allowPythonUserSite: true });
+  const version = await readToolVersion(pySpec, "--version", sandboxRoot);
+  const probeModule = async (args) => {
+    try {
+      const { stdout, stderr } = await execFileAsync2(pySpec.command, [...pySpec.args, ...args], {
+        timeout: 3e3,
+        windowsHide: true,
+        env: childEnv
+      });
+      return { ok: true, output: `${stdout}
+${stderr}`.trim() };
+    } catch (err) {
+      const e = err;
+      return {
+        ok: false,
+        output: `${e.stdout || ""}
+${e.stderr || ""}
+${e.message || ""}`.trim()
+      };
+    }
+  };
+  const [pipProbe, venvProbe, pytestProbe] = await Promise.all([
+    probeModule(["-m", "pip", "--version"]),
+    probeModule(["-c", 'import venv; has_ep=True\ntry:\n import ensurepip\nexcept Exception:\n has_ep=False\nprint("VENV=1;ENSUREPIP=" + ("1" if has_ep else "0"))']),
+    probeModule(["-m", "pytest", "--version"])
+  ]);
+  const venvModuleAvailable = venvProbe.ok && venvProbe.output.includes("VENV=1");
+  const ensurepipAvailable = venvProbe.ok && venvProbe.output.includes("ENSUREPIP=1");
+  const notes = [];
+  if (!pipProbe.ok) {
+    notes.push("pip is not installed for this Python interpreter.");
+  }
+  if (venvModuleAvailable && !ensurepipAvailable) {
+    notes.push("ensurepip is unavailable on host; `python -m venv .venv` requires `python3-venv` or `--without-pip`.");
+  }
+  if (!pytestProbe.ok) {
+    notes.push("pytest is not installed in the active Python environment.");
+  }
+  return {
+    available: true,
+    executablePath: pyResolved.resolvedPath,
+    version,
+    pipAvailable: pipProbe.ok,
+    pipVersion: pipProbe.ok ? pipProbe.output.split(/\r?\n/)[0]?.slice(0, 120) : void 0,
+    ensurepipAvailable,
+    venvModuleAvailable,
+    pytestAvailable: pytestProbe.ok,
+    pytestVersion: pytestProbe.ok ? pytestProbe.output.split(/\r?\n/)[0]?.slice(0, 120) : void 0,
+    diagnosticNote: notes.length > 0 ? notes.join(" ") : void 0
+  };
+}
+function getPlatformOsLabel(platform = process.platform) {
+  if (platform === "win32") return "Windows";
+  if (platform === "darwin") return "macOS";
+  if (platform === "linux") return "Linux";
+  return platform;
+}
 async function detectInstalledToolchains(sandboxRoot) {
-  const venv = await detectWorkspaceVenv(sandboxRoot);
+  const [venv, shellInfo, pythonDiagnostics] = await Promise.all([
+    detectWorkspaceVenv(sandboxRoot),
+    detectAvailableShells(),
+    inspectPythonDiagnostics(sandboxRoot)
+  ]);
   const probes = [
     { key: "python", bin: "python" },
+    { key: "python3", bin: "python3" },
     { key: "pip", bin: "pip" },
+    { key: "pytest", bin: "pytest" },
     { key: "node", bin: "node" },
     { key: "npm", bin: "npm" },
+    { key: "npx", bin: "npx" },
     { key: "git", bin: "git" },
     { key: "g++", bin: "g++" },
     { key: "clang++", bin: "clang++" },
@@ -2258,12 +3238,24 @@ async function detectInstalledToolchains(sandboxRoot) {
   ];
   const entries = await Promise.all(
     probes.map(async (item) => {
+      if (item.key === "pip" && !pythonDiagnostics.pipAvailable) {
+        const directPip = await resolveExecutable("pip", { sandboxRoot });
+        if (!directPip || directPip.prependArgs?.includes("pip")) {
+          return [item.key, { available: false }];
+        }
+      }
+      if (item.key === "pytest" && !pythonDiagnostics.pytestAvailable) {
+        return [item.key, { available: false }];
+      }
       const resolved = await resolveExecutable(item.bin, { sandboxRoot });
       if (!resolved) {
         return [item.key, { available: false }];
       }
       const spec = await buildSafeSpawnCommand(resolved, []);
       const version = await readToolVersion(spec, item.flag ?? "--version", sandboxRoot);
+      if ((item.key === "pip" || item.key === "pytest") && !version) {
+        return [item.key, { available: false, path: resolved.resolvedPath, viaVenv: resolved.viaVenv }];
+      }
       return [
         item.key,
         {
@@ -2277,7 +3269,13 @@ async function detectInstalledToolchains(sandboxRoot) {
   );
   return {
     platform: process.platform,
+    osLabel: getPlatformOsLabel(process.platform),
+    arch: process.arch,
+    hostname: os3.hostname(),
     venv,
+    defaultShellId: shellInfo.defaultShellId,
+    shells: shellInfo.shells,
+    pythonDiagnostics,
     toolchains: Object.fromEntries(entries)
   };
 }
@@ -2371,7 +3369,7 @@ var COMMAND_ALIASES = {
   sl: { cmd: "cd" },
   "Write-Output": { cmd: "echo" }
 };
-var SANDBOX_BASE_DIR = path4.join(os2.tmpdir(), "hce-terminal-sandboxes");
+var SANDBOX_BASE_DIR = path4.join(os4.tmpdir(), "hce-terminal-sandboxes");
 var SANDBOX_TTL_MS = 4 * 60 * 60 * 1e3;
 var SYNC_MANIFEST_FILENAME = ".hce-sync-manifest.json";
 var MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -2807,11 +3805,43 @@ async function pruneOldSandboxes() {
   } catch {
   }
 }
-async function prepareSandboxWorkspace(params) {
+function getSandboxBaseDir() {
+  return SANDBOX_BASE_DIR;
+}
+async function resolveWorkspaceExecutionRoot(params) {
+  const envLocalRoot = process.env.HCE_WORKSPACE_ROOT?.trim();
+  const candidateLocal = params.localWorkspaceRoot?.trim() || envLocalRoot;
+  if (candidateLocal) {
+    const resolvedLocal = path4.resolve(candidateLocal);
+    const stat = await fs4.stat(resolvedLocal).catch(() => null);
+    if (stat?.isDirectory()) {
+      return {
+        sandboxParent: path4.dirname(resolvedLocal),
+        sandboxRoot: resolvedLocal,
+        executionMode: "local"
+      };
+    }
+  }
   const safeProjectName = (params.workspaceName || "workspace").replace(/[^A-Za-z0-9._-]/g, "_") || "workspace";
   const sessionHash = crypto2.createHash("sha256").update(params.sessionId || "default").digest("hex").slice(0, 16);
   const sandboxParent = path4.join(SANDBOX_BASE_DIR, sessionHash);
   const sandboxRoot = path4.join(sandboxParent, safeProjectName);
+  return {
+    sandboxParent,
+    sandboxRoot,
+    executionMode: "cloud-sandbox"
+  };
+}
+async function prepareSandboxWorkspace(params) {
+  const { sandboxParent, sandboxRoot, executionMode } = await resolveWorkspaceExecutionRoot({
+    sessionId: params.sessionId,
+    workspaceName: params.workspaceName,
+    localWorkspaceRoot: params.localWorkspaceRoot
+  });
+  if (executionMode === "local") {
+    const realSandboxRoot2 = await fs4.realpath(sandboxRoot);
+    return { sandboxParent, sandboxRoot, realSandboxRoot: realSandboxRoot2, executionMode };
+  }
   await syncWorkspaceFilesToPersistentSandbox({
     sandboxParent,
     sandboxRoot,
@@ -2819,7 +3849,7 @@ async function prepareSandboxWorkspace(params) {
     folders: params.folders
   });
   const realSandboxRoot = await fs4.realpath(sandboxRoot);
-  return { sandboxParent, sandboxRoot, realSandboxRoot };
+  return { sandboxParent, sandboxRoot, realSandboxRoot, executionMode };
 }
 async function syncWorkspaceFilesToPersistentSandbox(params) {
   await fs4.mkdir(params.sandboxRoot, { recursive: true });
@@ -3093,9 +4123,54 @@ Process timed out after ${Math.round(params.timeoutMs / 1e3)}s.`;
     });
   });
 }
+async function buildHumanShellSpawnSpec(params) {
+  const { defaultShellId, shells } = await detectAvailableShells({ env: params.env });
+  const chosen = shells.find((s) => s.id === params.shellId) || shells.find((s) => s.id === defaultShellId) || shells[0];
+  if (process.platform === "win32") {
+    if (chosen.id === "cmd") {
+      return {
+        command: chosen.executable,
+        args: ["/d", "/c", params.command]
+      };
+    }
+    if (chosen.id === "git-bash") {
+      return {
+        command: chosen.executable,
+        args: ["-lc", params.command]
+      };
+    }
+    return {
+      command: chosen.executable,
+      args: ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", params.command]
+    };
+  }
+  if (chosen.id === "pwsh") {
+    return {
+      command: chosen.executable,
+      args: ["-NoLogo", "-NoProfile", "-Command", params.command]
+    };
+  }
+  return {
+    command: chosen.executable,
+    args: ["-c", params.command]
+  };
+}
 async function runWorkspaceCommand(params) {
-  const segments = parseCommandSegments(params.command);
-  if (segments.length === 0) {
+  const rawCommand = params.command.trim();
+  if (!rawCommand) {
+    return {
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+      newCwd: params.cwd,
+      updatedFiles: [],
+      deletedPaths: [],
+      createdFolders: []
+    };
+  }
+  const callerContext = params.callerContext ?? "agent";
+  const segments = callerContext === "agent" ? parseCommandSegments(rawCommand) : [];
+  if (callerContext === "agent" && segments.length === 0) {
     return {
       stdout: "",
       stderr: "",
@@ -3107,11 +4182,13 @@ async function runWorkspaceCommand(params) {
     };
   }
   void pruneOldSandboxes();
-  const safeProjectName = (params.workspaceName || "workspace").replace(/[^A-Za-z0-9._-]/g, "_") || "workspace";
-  const sessionHash = crypto2.createHash("sha256").update(params.sessionId || "default").digest("hex").slice(0, 16);
-  const sandboxParent = path4.join(SANDBOX_BASE_DIR, sessionHash);
-  const sandboxRoot = path4.join(sandboxParent, safeProjectName);
-  const originalMap = await syncWorkspaceFilesToPersistentSandbox({
+  const { sandboxParent, sandboxRoot, executionMode } = await resolveWorkspaceExecutionRoot({
+    sessionId: params.sessionId,
+    workspaceName: params.workspaceName,
+    localWorkspaceRoot: params.localWorkspaceRoot
+  });
+  const safeProjectName = (params.workspaceName || path4.basename(sandboxRoot) || "workspace").replace(/[^A-Za-z0-9._-]/g, "_") || "workspace";
+  const originalMap = executionMode === "local" ? await snapshotSandboxFiles(sandboxRoot) : await syncWorkspaceFilesToPersistentSandbox({
     sandboxParent,
     sandboxRoot,
     files: params.files,
@@ -3129,7 +4206,10 @@ async function runWorkspaceCommand(params) {
   if (currentRelCwd) {
     const checkDir = resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd);
     await assertRealPathWithinSandbox(realSandboxRoot, checkDir);
-    await fs4.mkdir(checkDir, { recursive: true });
+    const stat = await fs4.stat(checkDir).catch(() => null);
+    if (!stat?.isDirectory()) {
+      currentRelCwd = "";
+    }
   }
   const stdoutChunks = [];
   const stderrChunks = [];
@@ -3156,6 +4236,178 @@ async function runWorkspaceCommand(params) {
     stderrChunks.push(clean);
     params.callbacks?.onStderr?.(text);
   };
+  if (callerContext === "human") {
+    const currentAbsCwd = currentRelCwd ? resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd) : sandboxRoot;
+    const lowerTrimmed = rawCommand.toLowerCase();
+    if (lowerTrimmed === "clear" || lowerTrimmed === "cls" || lowerTrimmed === "clear-host") {
+      return {
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        newCwd: currentRelCwd,
+        workspacePath: sandboxRoot,
+        executionMode,
+        platform: process.platform,
+        clear: true,
+        updatedFiles: [],
+        deletedPaths: [],
+        createdFolders: []
+      };
+    }
+    const cdMatch = /^cd(?:\s+(.*))?$/i.exec(rawCommand);
+    if (cdMatch && !/[;&|`$<>]/.test(rawCommand)) {
+      const rawTarget = (cdMatch[1] ?? "").trim().replace(/^["']|["']$/g, "");
+      if (!rawTarget || rawTarget === "~" || rawTarget === "/" || rawTarget === "\\") {
+        return {
+          stdout: "",
+          stderr: "",
+          exitCode: 0,
+          newCwd: "",
+          workspacePath: sandboxRoot,
+          executionMode,
+          platform: process.platform,
+          updatedFiles: [],
+          deletedPaths: [],
+          createdFolders: []
+        };
+      }
+      const nextAbs = resolveConfinedWorkspacePath(
+        sandboxRoot,
+        currentRelCwd ? `${currentRelCwd}/${rawTarget}` : rawTarget
+      );
+      const stat = await fs4.stat(nextAbs).catch(() => null);
+      if (!stat) {
+        emitStderr(`cd: no such file or directory: ${rawTarget}
+`);
+        return {
+          stdout: "",
+          stderr: stderrChunks.join("\n"),
+          exitCode: 1,
+          newCwd: currentRelCwd,
+          workspacePath: sandboxRoot,
+          executionMode,
+          platform: process.platform,
+          updatedFiles: [],
+          deletedPaths: [],
+          createdFolders: []
+        };
+      }
+      if (!stat.isDirectory()) {
+        emitStderr(`cd: not a directory: ${rawTarget}
+`);
+        return {
+          stdout: "",
+          stderr: stderrChunks.join("\n"),
+          exitCode: 1,
+          newCwd: currentRelCwd,
+          workspacePath: sandboxRoot,
+          executionMode,
+          platform: process.platform,
+          updatedFiles: [],
+          deletedPaths: [],
+          createdFolders: []
+        };
+      }
+      const nextRel = path4.relative(sandboxRoot, nextAbs).replace(/\\/g, "/");
+      return {
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        newCwd: nextRel,
+        workspacePath: sandboxRoot,
+        executionMode,
+        platform: process.platform,
+        updatedFiles: [],
+        deletedPaths: [],
+        createdFolders: []
+      };
+    }
+    const venvInfo = await detectWorkspaceVenv(sandboxRoot);
+    const prependedPathEntries = [];
+    const extraEnv = {};
+    if (venvInfo) {
+      prependedPathEntries.push(venvInfo.binDir);
+      extraEnv.VIRTUAL_ENV = venvInfo.venvDir;
+    }
+    prependedPathEntries.push(path4.join(sandboxRoot, "node_modules", ".bin"));
+    const childEnv = buildSanitizedChildEnv(sandboxRoot, extraEnv, {
+      prependedPathEntries,
+      allowPythonUserSite: true,
+      interactiveUserShell: true,
+      preserveHostHome: executionMode === "local"
+    });
+    const spawnSpec = await buildHumanShellSpawnSpec({
+      command: rawCommand,
+      shellId: params.shellId,
+      env: childEnv
+    });
+    const cmdTimeout = Math.max(
+      1e3,
+      typeof params.timeoutMs === "number" && params.timeoutMs > 0 ? params.timeoutMs : 6e5
+    );
+    const execRes = await spawnStreamedSegment({
+      sessionId: params.sessionId,
+      command: spawnSpec.command,
+      args: spawnSpec.args,
+      windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+      cwd: currentAbsCwd,
+      env: childEnv,
+      timeoutMs: cmdTimeout,
+      onStdout: (chunk) => params.callbacks?.onStdout?.(chunk),
+      onStderr: (chunk) => params.callbacks?.onStderr?.(chunk)
+    });
+    const afterMap2 = await snapshotSandboxFiles(sandboxRoot);
+    const updatedFiles2 = [];
+    const deletedPaths2 = [];
+    const createdFoldersSet2 = /* @__PURE__ */ new Set();
+    for (const [relPath, content] of afterMap2.entries()) {
+      const prev = originalMap.get(relPath);
+      if (prev === void 0 || prev !== content) {
+        updatedFiles2.push({
+          path: relPath,
+          content,
+          originalContent: prev ?? content,
+          language: detectLanguageFromPath(relPath),
+          lastModified: Date.now()
+        });
+        const parts = relPath.split("/");
+        for (let i = 1; i < parts.length; i++) {
+          createdFoldersSet2.add(parts.slice(0, i).join("/"));
+        }
+      }
+    }
+    for (const prevPath of originalMap.keys()) {
+      if (!afterMap2.has(prevPath)) {
+        deletedPaths2.push(prevPath);
+      }
+    }
+    if (executionMode === "cloud-sandbox") {
+      try {
+        const manifestPath = path4.join(sandboxParent, SYNC_MANIFEST_FILENAME);
+        await fs4.writeFile(
+          manifestPath,
+          JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap2.keys()) }),
+          "utf8"
+        );
+      } catch {
+      }
+    }
+    return {
+      stdout: execRes.stdout.replace(/\n$/, ""),
+      stderr: execRes.stderr.replace(/\n$/, ""),
+      exitCode: execRes.exitCode,
+      newCwd: currentRelCwd,
+      workspacePath: sandboxRoot,
+      executionMode,
+      platform: process.platform,
+      clear: shouldClear,
+      killed: execRes.killed,
+      timedOut: execRes.timedOut,
+      updatedFiles: updatedFiles2,
+      deletedPaths: deletedPaths2,
+      createdFolders: Array.from(createdFoldersSet2)
+    };
+  }
   for (const seg of segments) {
     const currentAbsCwd = currentRelCwd ? resolveConfinedWorkspacePath(sandboxRoot, currentRelCwd) : sandboxRoot;
     if (seg.cmd === "clear") {
@@ -3882,20 +5134,25 @@ Cloned ${Object.keys(cloned.files).length} files into ./${cloned.workspaceName}/
       deletedPaths.push(prevPath);
     }
   }
-  try {
-    const manifestPath = path4.join(sandboxParent, SYNC_MANIFEST_FILENAME);
-    await fs4.writeFile(
-      manifestPath,
-      JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap.keys()) }),
-      "utf8"
-    );
-  } catch {
+  if (executionMode === "cloud-sandbox") {
+    try {
+      const manifestPath = path4.join(sandboxParent, SYNC_MANIFEST_FILENAME);
+      await fs4.writeFile(
+        manifestPath,
+        JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap.keys()) }),
+        "utf8"
+      );
+    } catch {
+    }
   }
   return {
     stdout: stdoutChunks.join("\n"),
     stderr: stderrChunks.join("\n"),
     exitCode,
     newCwd: currentRelCwd,
+    workspacePath: sandboxRoot,
+    executionMode,
+    platform: process.platform,
     clear: shouldClear,
     killed: processKilled,
     timedOut: processTimedOut,
@@ -3907,6 +5164,867 @@ Cloned ${Object.keys(cloned.files).length} files into ./${cloned.workspaceName}/
     gitStageUpdate: stageTouched ? { stagedPaths: Array.from(stagedSet) } : void 0,
     gitCommitCreated
   };
+}
+
+// server/terminalSessionManager.ts
+import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
+import crypto3 from "node:crypto";
+import fs5 from "node:fs/promises";
+import { createRequire } from "node:module";
+import os5 from "node:os";
+import path5 from "node:path";
+import { promisify as promisify4 } from "node:util";
+var execFileAsync4 = promisify4(execFile4);
+var require2 = createRequire(import.meta.url);
+var cachedNodePty;
+function getNodePtyModule() {
+  if (cachedNodePty !== void 0) return cachedNodePty;
+  try {
+    const loaded = require2("node-pty");
+    if (loaded && typeof loaded.spawn === "function") {
+      cachedNodePty = loaded;
+      return loaded;
+    }
+  } catch {
+  }
+  cachedNodePty = null;
+  return null;
+}
+var POSIX_PTY_BRIDGE_PY = `
+import fcntl
+import json
+import os
+import pty
+import select
+import signal
+import struct
+import sys
+import termios
+
+def set_winsize(fd, rows, cols):
+    try:
+        rows = max(4, min(500, int(rows)))
+        cols = max(10, min(500, int(cols)))
+        winsize = struct.pack("HHHH", rows, cols, 0, 0)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+    except Exception:
+        pass
+
+def main():
+    cols = int(sys.argv[1])
+    rows = int(sys.argv[2])
+    shell_exe = sys.argv[3]
+    shell_args = sys.argv[4:]
+
+    master_fd, slave_fd = pty.openpty()
+    set_winsize(slave_fd, rows, cols)
+
+    pid = os.fork()
+    if pid == 0:
+        os.close(master_fd)
+        try:
+            os.setsid()
+        except Exception:
+            pass
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except Exception:
+            pass
+        os.dup2(slave_fd, 0)
+        os.dup2(slave_fd, 1)
+        os.dup2(slave_fd, 2)
+        if slave_fd > 2:
+            os.close(slave_fd)
+        for extra_fd in (3, 4):
+            try:
+                os.close(extra_fd)
+            except Exception:
+                pass
+        os.execvp(shell_exe, [shell_exe] + shell_args)
+        os._exit(127)
+
+    os.close(slave_fd)
+
+    def handle_sig(signum, frame):
+        try:
+            os.killpg(os.getpgid(pid), signum)
+        except Exception:
+            try:
+                os.kill(pid, signum)
+            except Exception:
+                pass
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGHUP, handle_sig)
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    ctrl_fd = 3
+    ctrl_buf = b""
+    stdin_open = True
+    ctrl_open = True
+
+    try:
+        while True:
+            watch = [master_fd]
+            if stdin_open:
+                watch.append(stdin_fd)
+            if ctrl_open:
+                watch.append(ctrl_fd)
+
+            try:
+                readable, _, _ = select.select(watch, [], [], 0.25)
+            except InterruptedError:
+                continue
+
+            if master_fd in readable:
+                try:
+                    data = os.read(master_fd, 8192)
+                except OSError:
+                    data = b""
+                if not data:
+                    break
+                mv = memoryview(data)
+                written = 0
+                while written < len(mv):
+                    written += os.write(stdout_fd, mv[written:])
+
+            if stdin_open and stdin_fd in readable:
+                try:
+                    inp = os.read(stdin_fd, 4096)
+                except OSError:
+                    inp = b""
+                if not inp:
+                    stdin_open = False
+                else:
+                    mv = memoryview(inp)
+                    written = 0
+                    while written < len(mv):
+                        written += os.write(master_fd, mv[written:])
+
+            if ctrl_open and ctrl_fd in readable:
+                try:
+                    chunk = os.read(ctrl_fd, 1024)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    ctrl_open = False
+                else:
+                    ctrl_buf += chunk
+                    while b"\\n" in ctrl_buf:
+                        line, ctrl_buf = ctrl_buf.split(b"\\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line.decode("utf-8"))
+                            if "cols" in msg and "rows" in msg:
+                                set_winsize(master_fd, msg["rows"], msg["cols"])
+                                try:
+                                    os.killpg(os.getpgid(pid), signal.SIGWINCH)
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+
+            done_pid, status = os.waitpid(pid, os.WNOHANG)
+            if done_pid == pid:
+                while True:
+                    try:
+                        r, _, _ = select.select([master_fd], [], [], 0.02)
+                        if not r:
+                            break
+                        tail = os.read(master_fd, 8192)
+                        if not tail:
+                            break
+                        os.write(stdout_fd, tail)
+                    except OSError:
+                        break
+                code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+                sys.exit(code)
+    finally:
+        try:
+            os.close(master_fd)
+        except Exception:
+            pass
+
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+    sys.exit(code)
+
+if __name__ == "__main__":
+    main()
+`.trim();
+var MAX_SCROLLBACK_CHARS = 25e4;
+var HCE_OSC_PREFIX = "\x1B]1337;Hce";
+function appendScrollback(session, text) {
+  if (!text) return;
+  session.scrollback += text;
+  if (session.scrollback.length > MAX_SCROLLBACK_CHARS) {
+    session.scrollback = session.scrollback.slice(session.scrollback.length - MAX_SCROLLBACK_CHARS);
+  }
+}
+function computeRelativeCwd(workspaceRoot, currentCwd) {
+  const normRoot = path5.resolve(workspaceRoot);
+  const normCwd = path5.resolve(currentCwd);
+  if (normCwd === normRoot) return "";
+  if (normCwd.startsWith(normRoot + path5.sep)) {
+    return path5.relative(normRoot, normCwd).replace(/\\/g, "/");
+  }
+  return currentCwd;
+}
+function summarizeSession(session) {
+  return {
+    id: session.id,
+    title: session.title,
+    shellId: session.shell.id,
+    shellLabel: session.shell.label,
+    platform: process.platform,
+    osLabel: getPlatformOsLabel(process.platform),
+    executionMode: session.executionMode,
+    workspaceRoot: session.workspaceRoot,
+    cwd: session.cwd,
+    relCwd: computeRelativeCwd(session.workspaceRoot, session.cwd),
+    venvDir: session.venvDir,
+    pid: session.pid,
+    ptyMode: session.ptyMode,
+    alive: session.alive,
+    exitCode: session.exitCode,
+    ports: Array.from(session.ports.values()).sort((a, b) => a.port - b.port),
+    createdAt: session.createdAt
+  };
+}
+function parseHceOscPayload(payload) {
+  if (!payload.startsWith("Cwd=")) return null;
+  const fields = payload.split(";");
+  let cwd;
+  let venvDir;
+  let exitCode;
+  for (const field of fields) {
+    const eq = field.indexOf("=");
+    if (eq === -1) continue;
+    const key = field.slice(0, eq);
+    const val = field.slice(eq + 1);
+    if (key === "Cwd" && val) cwd = val;
+    if (key === "Venv") venvDir = val || void 0;
+    if (key === "Exit") {
+      const parsed = Number.parseInt(val, 10);
+      exitCode = Number.isFinite(parsed) ? parsed : null;
+    }
+  }
+  return { cwd, venvDir, exitCode };
+}
+function detectPortsInOutput(chunk) {
+  const clean = chunk.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  const found = [];
+  const patterns = [
+    /https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::\]):(\d{2,5})/gi,
+    /(?:listening|running|started|serving)(?:\s+http)?(?:\s+on)?(?:\s+port|\s+at)?\s*[: ](\d{4,5})\b/gi
+  ];
+  for (const re of patterns) {
+    let match;
+    while ((match = re.exec(clean)) !== null) {
+      const portNum = Number.parseInt(match[1], 10);
+      if (portNum >= 80 && portNum <= 65535 && portNum !== 3e3) {
+        found.push({
+          port: portNum,
+          url: `http://localhost:${portNum}`,
+          label: `localhost:${portNum}`,
+          detectedAt: Date.now()
+        });
+      }
+    }
+  }
+  return found;
+}
+var TerminalSessionManager = class {
+  constructor() {
+    this.sessions = /* @__PURE__ */ new Map();
+    this.sessionCounter = 0;
+  }
+  emit(session, event) {
+    for (const listener of session.listeners) {
+      try {
+        listener(event);
+      } catch {
+      }
+    }
+  }
+  processIncomingOutput(session, rawChunk) {
+    if (!rawChunk) return;
+    const combined = session.oscCarry + rawChunk;
+    session.oscCarry = "";
+    let cursor = 0;
+    let visibleOut = "";
+    let stateChanged = false;
+    let promptDoneExit;
+    while (cursor < combined.length) {
+      const start = combined.indexOf(HCE_OSC_PREFIX, cursor);
+      if (start === -1) {
+        let partialLen = 0;
+        for (let l = Math.min(HCE_OSC_PREFIX.length - 1, combined.length - cursor); l >= 1; l--) {
+          if (HCE_OSC_PREFIX.startsWith(combined.slice(combined.length - l))) {
+            partialLen = l;
+            break;
+          }
+        }
+        visibleOut += combined.slice(cursor, combined.length - partialLen);
+        if (partialLen > 0) {
+          session.oscCarry = combined.slice(combined.length - partialLen);
+        }
+        break;
+      }
+      visibleOut += combined.slice(cursor, start);
+      const payloadStart = start + HCE_OSC_PREFIX.length;
+      const belEnd = combined.indexOf("\x07", payloadStart);
+      const stEnd = combined.indexOf("\x1B\\", payloadStart);
+      let endIdx = -1;
+      let terminatorLen = 0;
+      if (belEnd !== -1 && (stEnd === -1 || belEnd < stEnd)) {
+        endIdx = belEnd;
+        terminatorLen = 1;
+      } else if (stEnd !== -1) {
+        endIdx = stEnd;
+        terminatorLen = 2;
+      }
+      if (endIdx === -1) {
+        const remaining = combined.slice(start);
+        if (remaining.length < 4096) {
+          session.oscCarry = remaining;
+        } else {
+          visibleOut += remaining;
+        }
+        break;
+      }
+      const payload = combined.slice(payloadStart, endIdx);
+      const parsed = parseHceOscPayload(payload);
+      if (parsed) {
+        if (parsed.cwd && parsed.cwd !== session.cwd) {
+          session.cwd = parsed.cwd;
+          stateChanged = true;
+        }
+        if (parsed.venvDir !== session.venvDir) {
+          session.venvDir = parsed.venvDir;
+          stateChanged = true;
+        }
+        if (parsed.exitCode !== void 0) {
+          promptDoneExit = parsed.exitCode;
+        }
+      }
+      cursor = endIdx + terminatorLen;
+    }
+    if (visibleOut) {
+      appendScrollback(session, visibleOut);
+      this.emit(session, { type: "output", sessionId: session.id, data: visibleOut });
+      const detectedPorts = detectPortsInOutput(visibleOut);
+      if (detectedPorts.length > 0) {
+        let portAdded = false;
+        for (const p of detectedPorts) {
+          if (!session.ports.has(p.port)) {
+            session.ports.set(p.port, p);
+            portAdded = true;
+          }
+        }
+        if (portAdded) {
+          this.emit(session, {
+            type: "ports",
+            sessionId: session.id,
+            ports: Array.from(session.ports.values()).sort((a, b) => a.port - b.port)
+          });
+        }
+      }
+    }
+    if (stateChanged) {
+      this.emit(session, { type: "state", session: summarizeSession(session) });
+    }
+    if (promptDoneExit !== void 0) {
+      this.emit(session, {
+        type: "prompt_done",
+        sessionId: session.id,
+        exitCode: promptDoneExit,
+        relCwd: computeRelativeCwd(session.workspaceRoot, session.cwd)
+      });
+    }
+  }
+  async prepareShellLaunch(params) {
+    const { shell, sessionId } = params;
+    const oscEmitPosix = `printf '\\033]1337;HceCwd=%s;Venv=%s;Exit=%s\\007' "$PWD" "\${VIRTUAL_ENV:-}" "$__hce_ec"`;
+    if (shell.id === "bash" || shell.id === "git-bash") {
+      const rcTempDir = await fs5.mkdtemp(path5.join(os5.tmpdir(), `hce-term-${sessionId.slice(0, 8)}-`));
+      const rcFile = path5.join(rcTempDir, ".bashrc");
+      const rcScript = [
+        'if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc" 2>/dev/null || true; fi',
+        "__hce_prompt_cmd() {",
+        "  local __hce_ec=$?",
+        `  ${oscEmitPosix}`,
+        '  if [ -n "${VIRTUAL_ENV:-}" ]; then',
+        "    local __venv_name",
+        '    __venv_name="$(basename "$VIRTUAL_ENV")"',
+        '    PS1="($__venv_name) \\[\\033[01;32m\\]\\u@\\h\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ "',
+        "  else",
+        '    PS1="\\[\\033[01;32m\\]\\u@\\h\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ "',
+        "  fi",
+        "}",
+        'PROMPT_COMMAND="__hce_prompt_cmd"'
+      ].join("\n");
+      await fs5.writeFile(rcFile, rcScript, "utf8");
+      return {
+        command: shell.executable,
+        args: ["--rcfile", rcFile, "-i"],
+        env: {
+          ...params.env,
+          HCE_SHELL_SESSION: sessionId
+        },
+        rcTempDir,
+        preferPty: process.platform !== "win32"
+      };
+    }
+    if (shell.id === "zsh") {
+      const rcTempDir = await fs5.mkdtemp(path5.join(os5.tmpdir(), `hce-term-${sessionId.slice(0, 8)}-`));
+      const rcFile = path5.join(rcTempDir, ".zshrc");
+      const rcScript = [
+        'if [ -f "${ZDOTDIR_ORIG:-$HOME}/.zshrc" ]; then . "${ZDOTDIR_ORIG:-$HOME}/.zshrc" 2>/dev/null || true; fi',
+        "setopt PROMPT_SUBST",
+        "precmd() {",
+        "  local __hce_ec=$?",
+        `  ${oscEmitPosix}`,
+        '  if [ -n "${VIRTUAL_ENV:-}" ]; then',
+        '    local __venv_name="$(basename "$VIRTUAL_ENV")"',
+        '    PROMPT="($__venv_name) %F{green}%n@%m%f:%F{blue}%~%f%# "',
+        "  else",
+        '    PROMPT="%F{green}%n@%m%f:%F{blue}%~%f%# "',
+        "  fi",
+        "}"
+      ].join("\n");
+      await fs5.writeFile(rcFile, rcScript, "utf8");
+      return {
+        command: shell.executable,
+        args: ["-i"],
+        env: {
+          ...params.env,
+          ZDOTDIR_ORIG: params.env.ZDOTDIR || params.env.HOME || "",
+          ZDOTDIR: rcTempDir,
+          HCE_SHELL_SESSION: sessionId
+        },
+        rcTempDir,
+        preferPty: process.platform !== "win32"
+      };
+    }
+    if (shell.id === "sh") {
+      const rcTempDir = await fs5.mkdtemp(path5.join(os5.tmpdir(), `hce-term-${sessionId.slice(0, 8)}-`));
+      const envFile = path5.join(rcTempDir, ".shrc");
+      await fs5.writeFile(envFile, 'PS1="$ "\n', "utf8");
+      return {
+        command: shell.executable,
+        args: ["-i"],
+        env: {
+          ...params.env,
+          ENV: envFile,
+          HCE_SHELL_SESSION: sessionId
+        },
+        rcTempDir,
+        preferPty: process.platform !== "win32"
+      };
+    }
+    if (shell.id === "pwsh" || shell.id === "powershell") {
+      const initCmd = 'function global:prompt { $ec = $LASTEXITCODE; if ($null -eq $ec) { $ec = 0 }; $loc = (Get-Location).Path; $ve = $env:VIRTUAL_ENV; [Console]::Write("$([char]27)]1337;HceCwd=$loc;Venv=$ve;Exit=$ec$([char]7)"); if ($ve) { "($(Split-Path $ve -Leaf)) PS $loc> " } else { "PS $loc> " } }';
+      return {
+        command: shell.executable,
+        args: ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", initCmd],
+        env: params.env,
+        preferPty: true
+      };
+    }
+    return {
+      command: shell.executable,
+      args: shell.args.length ? shell.args : ["/K"],
+      env: params.env,
+      preferPty: true
+    };
+  }
+  async createSession(params) {
+    const { sandboxParent, sandboxRoot, executionMode } = await resolveWorkspaceExecutionRoot({
+      sessionId: params.workspaceSessionKey,
+      workspaceName: params.workspaceName,
+      localWorkspaceRoot: params.localWorkspaceRoot
+    });
+    let baselineMap;
+    if (executionMode === "local") {
+      baselineMap = await snapshotSandboxFiles(sandboxRoot);
+    } else {
+      baselineMap = await syncWorkspaceFilesToPersistentSandbox({
+        sandboxParent,
+        sandboxRoot,
+        files: params.files ?? [],
+        folders: params.folders ?? []
+      });
+    }
+    let startCwd = sandboxRoot;
+    if (params.initialRelCwd) {
+      const checked = validateWorkspaceRelativePath(params.initialRelCwd, {
+        allowEmpty: true,
+        allowDotDir: true
+      });
+      if (checked.ok && checked.path) {
+        const candidate = resolveConfinedWorkspacePath(sandboxRoot, checked.path);
+        const st = await fs5.stat(candidate).catch(() => null);
+        if (st?.isDirectory()) {
+          startCwd = candidate;
+        }
+      }
+    }
+    const venvInfo = await detectWorkspaceVenv(sandboxRoot);
+    const prependedPathEntries = [];
+    const extraEnv = {};
+    if (venvInfo) {
+      prependedPathEntries.push(venvInfo.binDir);
+      extraEnv.VIRTUAL_ENV = venvInfo.venvDir;
+    }
+    prependedPathEntries.push(path5.join(sandboxRoot, "node_modules", ".bin"));
+    const childEnv = buildSanitizedChildEnv(sandboxRoot, extraEnv, {
+      prependedPathEntries,
+      allowPythonUserSite: true,
+      interactiveUserShell: true,
+      preserveHostHome: executionMode === "local"
+    });
+    const { defaultShellId, shells } = await detectAvailableShells({ env: childEnv });
+    const chosenShell = shells.find((s) => s.id === params.shellId) || shells.find((s) => s.id === defaultShellId) || shells[0];
+    const sessionId = `term-${crypto3.randomBytes(6).toString("hex")}`;
+    this.sessionCounter += 1;
+    const cols = Math.max(20, Math.min(400, params.cols ?? 110));
+    const rows = Math.max(6, Math.min(200, params.rows ?? 28));
+    const launch = await this.prepareShellLaunch({
+      sessionId,
+      shell: chosenShell,
+      workspaceRoot: sandboxRoot,
+      initialCwd: startCwd,
+      env: childEnv
+    });
+    const session = {
+      id: sessionId,
+      ownerSid: params.ownerSid,
+      title: params.title?.trim() || `${chosenShell.label} #${this.sessionCounter}`,
+      shell: chosenShell,
+      executionMode,
+      sandboxParent,
+      workspaceRoot: sandboxRoot,
+      cwd: startCwd,
+      venvDir: venvInfo?.venvDir,
+      ptyMode: "pipe",
+      pid: 0,
+      alive: true,
+      exitCode: null,
+      createdAt: Date.now(),
+      scrollback: "",
+      oscCarry: "",
+      rcTempDir: launch.rcTempDir,
+      ports: /* @__PURE__ */ new Map(),
+      lastSnapshot: baselineMap,
+      listeners: /* @__PURE__ */ new Set()
+    };
+    this.sessions.set(sessionId, session);
+    const finalizeExit = (exitCode, signal) => {
+      if (!session.alive && session.exitCode !== null) return;
+      session.alive = false;
+      session.exitCode = exitCode;
+      if (session.rcTempDir) {
+        void fs5.rm(session.rcTempDir, { recursive: true, force: true }).catch(() => void 0);
+      }
+      this.emit(session, { type: "exit", sessionId: session.id, exitCode, signal });
+      this.emit(session, { type: "state", session: summarizeSession(session) });
+    };
+    const nodePty = launch.preferPty ? getNodePtyModule() : null;
+    if (nodePty) {
+      try {
+        const ptyProc = nodePty.spawn(launch.command, launch.args, {
+          name: "xterm-256color",
+          cols,
+          rows,
+          cwd: startCwd,
+          env: launch.env
+        });
+        session.ptyMode = "node-pty";
+        session.pid = ptyProc.pid;
+        session.ptyProcess = ptyProc;
+        ptyProc.onData((data) => this.processIncomingOutput(session, data));
+        ptyProc.onExit((ev) => finalizeExit(ev.exitCode, ev.signal ? String(ev.signal) : null));
+        return summarizeSession(session);
+      } catch {
+      }
+    }
+    if (process.platform !== "win32" && launch.preferPty) {
+      const pyExec = await resolveExecutable("python3", { sandboxRoot }) || await resolveExecutable("python", { sandboxRoot });
+      if (pyExec) {
+        const child2 = spawn2(
+          pyExec.resolvedPath,
+          ["-u", "-c", POSIX_PTY_BRIDGE_PY, String(cols), String(rows), launch.command, ...launch.args],
+          {
+            cwd: startCwd,
+            env: launch.env,
+            detached: true,
+            stdio: ["pipe", "pipe", "pipe", "pipe"]
+          }
+        );
+        session.ptyMode = "python-pty";
+        session.pid = child2.pid ?? 0;
+        session.childProcess = child2;
+        session.resizeStream = child2.stdio[3];
+        child2.stdout?.on("data", (chunk) => {
+          this.processIncomingOutput(session, chunk.toString("utf8"));
+        });
+        child2.stderr?.on("data", (chunk) => {
+          this.processIncomingOutput(session, chunk.toString("utf8"));
+        });
+        child2.on("error", (err) => {
+          this.emit(session, { type: "error", sessionId: session.id, message: err.message });
+          finalizeExit(1);
+        });
+        child2.on("close", (code, signal) => {
+          finalizeExit(typeof code === "number" ? code : null, signal);
+        });
+        return summarizeSession(session);
+      }
+    }
+    const fallbackArgs = chosenShell.id === "bash" || chosenShell.id === "zsh" || chosenShell.id === "sh" ? launch.args : launch.args;
+    const child = spawn2(launch.command, fallbackArgs, {
+      cwd: startCwd,
+      env: launch.env,
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    session.ptyMode = "pipe";
+    session.pid = child.pid ?? 0;
+    session.childProcess = child;
+    child.stdout?.on("data", (chunk) => {
+      this.processIncomingOutput(session, chunk.toString("utf8"));
+    });
+    child.stderr?.on("data", (chunk) => {
+      this.processIncomingOutput(session, chunk.toString("utf8"));
+    });
+    child.on("error", (err) => {
+      this.emit(session, { type: "error", sessionId: session.id, message: err.message });
+      finalizeExit(1);
+    });
+    child.on("close", (code, signal) => {
+      finalizeExit(typeof code === "number" ? code : null, signal);
+    });
+    return summarizeSession(session);
+  }
+  getSession(sessionId, ownerSid) {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.ownerSid !== ownerSid) return null;
+    return s;
+  }
+  getSessionSummary(sessionId, ownerSid) {
+    const s = this.getSession(sessionId, ownerSid);
+    return s ? summarizeSession(s) : null;
+  }
+  listSessions(ownerSid) {
+    return Array.from(this.sessions.values()).filter((s) => s.ownerSid === ownerSid).map(summarizeSession);
+  }
+  attachListener(sessionId, ownerSid, listener) {
+    const session = this.getSession(sessionId, ownerSid);
+    if (!session) return null;
+    session.listeners.add(listener);
+    return {
+      session: summarizeSession(session),
+      scrollback: session.scrollback,
+      detach: () => {
+        session.listeners.delete(listener);
+      }
+    };
+  }
+  writeInput(sessionId, ownerSid, data) {
+    const session = this.getSession(sessionId, ownerSid);
+    if (!session || !session.alive) return false;
+    if (session.ptyProcess) {
+      session.ptyProcess.write(data);
+      return true;
+    }
+    if (session.childProcess?.stdin && !session.childProcess.stdin.destroyed) {
+      if (session.ptyMode === "pipe") {
+        if (data === "") {
+          void this.interruptForeground(sessionId, ownerSid);
+          return true;
+        }
+        const normalized = data.replace(/\r(?!\n)/g, "\n");
+        session.childProcess.stdin.write(normalized);
+        return true;
+      }
+      session.childProcess.stdin.write(data);
+      return true;
+    }
+    return false;
+  }
+  resize(sessionId, ownerSid, cols, rows) {
+    const session = this.getSession(sessionId, ownerSid);
+    if (!session || !session.alive) return false;
+    const safeCols = Math.max(10, Math.min(500, Math.floor(cols)));
+    const safeRows = Math.max(4, Math.min(500, Math.floor(rows)));
+    if (session.ptyProcess) {
+      try {
+        session.ptyProcess.resize(safeCols, safeRows);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (session.resizeStream && !session.resizeStream.destroyed) {
+      try {
+        session.resizeStream.write(`${JSON.stringify({ cols: safeCols, rows: safeRows })}
+`);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  async interruptForeground(sessionId, ownerSid) {
+    const session = this.getSession(sessionId, ownerSid);
+    if (!session || !session.alive) return false;
+    if (session.ptyProcess) {
+      session.ptyProcess.write("");
+      return true;
+    }
+    if (session.ptyMode === "python-pty" && session.childProcess?.stdin && !session.childProcess.stdin.destroyed) {
+      session.childProcess.stdin.write("");
+      return true;
+    }
+    if (session.pid > 0 && process.platform !== "win32") {
+      try {
+        process.kill(-session.pid, "SIGINT");
+        return true;
+      } catch {
+        try {
+          session.childProcess?.kill("SIGINT");
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+  async syncSessionFiles(params) {
+    const session = this.getSession(params.sessionId, params.ownerSid);
+    if (!session) return null;
+    if (params.files && session.executionMode === "cloud-sandbox") {
+      await syncWorkspaceFilesToPersistentSandbox({
+        sandboxParent: session.sandboxParent,
+        sandboxRoot: session.workspaceRoot,
+        files: params.files,
+        folders: params.folders ?? []
+      });
+    }
+    const afterMap = await snapshotSandboxFiles(session.workspaceRoot);
+    const updatedFiles = [];
+    const deletedPaths = [];
+    const createdFoldersSet = /* @__PURE__ */ new Set();
+    for (const [relPath, content] of afterMap.entries()) {
+      const prev = session.lastSnapshot.get(relPath);
+      if (prev === void 0 || prev !== content) {
+        updatedFiles.push({
+          path: relPath,
+          content,
+          originalContent: prev ?? content,
+          language: detectLanguageFromPath(relPath),
+          lastModified: Date.now()
+        });
+        const parts = relPath.split("/");
+        for (let i = 1; i < parts.length; i++) {
+          createdFoldersSet.add(parts.slice(0, i).join("/"));
+        }
+      }
+    }
+    for (const prevPath of session.lastSnapshot.keys()) {
+      if (!afterMap.has(prevPath)) {
+        deletedPaths.push(prevPath);
+      }
+    }
+    session.lastSnapshot = afterMap;
+    if (session.executionMode === "cloud-sandbox") {
+      try {
+        const manifestPath = path5.join(session.sandboxParent, SYNC_MANIFEST_FILENAME);
+        await fs5.writeFile(
+          manifestPath,
+          JSON.stringify({ updatedAt: Date.now(), files: Array.from(afterMap.keys()) }),
+          "utf8"
+        );
+      } catch {
+      }
+    }
+    return {
+      updatedFiles,
+      deletedPaths,
+      createdFolders: Array.from(createdFoldersSet),
+      relCwd: computeRelativeCwd(session.workspaceRoot, session.cwd),
+      workspaceRoot: session.workspaceRoot
+    };
+  }
+  async killSession(sessionId, ownerSid) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    if (ownerSid && session.ownerSid !== ownerSid) return false;
+    session.alive = false;
+    session.listeners.clear();
+    if (session.ptyProcess) {
+      try {
+        session.ptyProcess.kill();
+      } catch {
+      }
+    }
+    if (session.childProcess) {
+      const pid = session.pid;
+      if (pid > 0 && process.platform === "win32") {
+        try {
+          await execFileAsync4("taskkill", ["/PID", String(pid), "/T", "/F"], {
+            timeout: 4e3,
+            windowsHide: true
+          });
+        } catch {
+          try {
+            session.childProcess.kill("SIGTERM");
+          } catch {
+          }
+        }
+      } else if (pid > 0) {
+        try {
+          process.kill(-pid, "SIGTERM");
+        } catch {
+          try {
+            session.childProcess.kill("SIGTERM");
+          } catch {
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        if (session.childProcess.exitCode === null && session.childProcess.signalCode === null) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            try {
+              session.childProcess.kill("SIGKILL");
+            } catch {
+            }
+          }
+        }
+      }
+    }
+    if (session.rcTempDir) {
+      await fs5.rm(session.rcTempDir, { recursive: true, force: true }).catch(() => void 0);
+    }
+    this.sessions.delete(sessionId);
+    return true;
+  }
+  async killAll() {
+    const ids = Array.from(this.sessions.keys());
+    await Promise.all(ids.map((id) => this.killSession(id)));
+  }
+};
+var terminalSessionManager = new TerminalSessionManager();
+async function shutdownAllInteractiveTerminals() {
+  await terminalSessionManager.killAll();
 }
 
 // server/agentSafety.ts
@@ -4580,14 +6698,14 @@ Use \`propose_create_folder\`, \`write_file_content\`, \`edit_file_lines\`, or \
 }
 
 // server/projectVerifier.ts
-import { execFile as execFile4 } from "node:child_process";
-import fs5 from "node:fs/promises";
-import os3 from "node:os";
-import path6 from "node:path";
-import { promisify as promisify4 } from "node:util";
+import { execFile as execFile5 } from "node:child_process";
+import fs6 from "node:fs/promises";
+import os6 from "node:os";
+import path7 from "node:path";
+import { promisify as promisify5 } from "node:util";
 
 // server/workspaceTools.ts
-import path5 from "node:path";
+import path6 from "node:path";
 var IGNORED_TREE_SEGMENTS = /* @__PURE__ */ new Set([".git", "build", "node_modules", ".gradle", "__pycache__", ".venv", "dist"]);
 function isIgnoredWorkspacePath(relPath) {
   const segments = relPath.split("/").filter(Boolean);
@@ -5082,7 +7200,7 @@ function inspectProjectStructure(fileMap, folders) {
     const top = k.includes("/") ? k.split("/")[0] : "(root)";
     folderCounts.set(top, (folderCounts.get(top) ?? 0) + 1);
     const lower = k.toLowerCase();
-    const base = path5.posix.basename(lower);
+    const base = path6.posix.basename(lower);
     if (/^(index|main|app|server|manage)\.(html|ts|tsx|js|jsx|mjs|py|java|c|cpp)$/.test(base) || /^(src|server|app)\/(index|main|app|server)\.(ts|tsx|js|jsx|py)$/.test(lower)) {
       entryPoints.push(k);
     }
@@ -5548,7 +7666,7 @@ pages_build_output_dir = "${params.buildOutputDir || "."}"
 }
 
 // server/projectVerifier.ts
-var execFileAsync4 = promisify4(execFile4);
+var execFileAsync5 = promisify5(execFile5);
 function applyStagedChangesToVirtualMap(baseFiles, proposals) {
   const map = /* @__PURE__ */ new Map();
   for (const f of baseFiles) {
@@ -5619,7 +7737,7 @@ async function verifyVirtualWorkspaceProject(params) {
   }
   const structure = inspectProjectStructure(merged, params.folders);
   const detectedStacks = structure.stacks;
-  const tempDir = await fs5.mkdtemp(path6.join(os3.tmpdir(), "hce-verify-"));
+  const tempDir = await fs6.mkdtemp(path7.join(os6.tmpdir(), "hce-verify-"));
   try {
     const pyFiles = [];
     const cFiles = [];
@@ -5652,13 +7770,13 @@ async function verifyVirtualWorkspaceProject(params) {
             errors.push(`${safeRelPath}: Syntax error \u2014 ${err instanceof Error ? err.message : String(err)}`);
           }
         } else if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
-          const dest = resolveConfinedWorkspacePath(tempDir, path6.basename(safeRelPath));
-          await fs5.writeFile(dest, content, "utf8");
+          const dest = resolveConfinedWorkspacePath(tempDir, path7.basename(safeRelPath));
+          await fs6.writeFile(dest, content, "utf8");
           const nodeResolved = await resolveExecutable("node");
           if (nodeResolved) {
             try {
               const nodeSpec = await buildSafeSpawnCommand(nodeResolved, ["--check", dest]);
-              await execFileAsync4(nodeSpec.command, nodeSpec.args, {
+              await execFileAsync5(nodeSpec.command, nodeSpec.args, {
                 timeout: 5e3,
                 windowsHide: true,
                 env: buildSanitizedChildEnv(tempDir)
@@ -5671,11 +7789,11 @@ async function verifyVirtualWorkspaceProject(params) {
         }
       } else if (lower.endsWith(".py")) {
         const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
-        await fs5.mkdir(path6.dirname(dest), { recursive: true });
-        await fs5.writeFile(dest, content, "utf8");
+        await fs6.mkdir(path7.dirname(dest), { recursive: true });
+        await fs6.writeFile(dest, content, "utf8");
         pyFiles.push(dest);
       } else if (lower.endsWith(".html") || lower.endsWith(".htm")) {
-        const htmlDir = path6.posix.dirname(safeRelPath);
+        const htmlDir = path7.posix.dirname(safeRelPath);
         const assetAttrRegex = /<(?:script\b[^>]*\bsrc|link\b[^>]*\bhref)=["']([^"']+)["']/gi;
         let assetMatch;
         while ((assetMatch = assetAttrRegex.exec(content)) !== null) {
@@ -5684,7 +7802,7 @@ async function verifyVirtualWorkspaceProject(params) {
             continue;
           }
           const cleanRef = ref.split("?")[0].split("#")[0];
-          const resolved = cleanRef.startsWith("/") ? cleanRef.replace(/^\/+/, "") : path6.posix.normalize(htmlDir === "." ? cleanRef : path6.posix.join(htmlDir, cleanRef));
+          const resolved = cleanRef.startsWith("/") ? cleanRef.replace(/^\/+/, "") : path7.posix.normalize(htmlDir === "." ? cleanRef : path7.posix.join(htmlDir, cleanRef));
           if (!merged.has(resolved)) {
             errors.push(`${safeRelPath}: Referenced local asset "${ref}" (resolved to "${resolved}") does not exist in workspace.`);
           }
@@ -5725,18 +7843,18 @@ async function verifyVirtualWorkspaceProject(params) {
         }
       } else if (lower.endsWith(".c")) {
         const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
-        await fs5.mkdir(path6.dirname(dest), { recursive: true });
-        await fs5.writeFile(dest, content, "utf8");
+        await fs6.mkdir(path7.dirname(dest), { recursive: true });
+        await fs6.writeFile(dest, content, "utf8");
         cFiles.push(dest);
       } else if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".cxx")) {
         const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
-        await fs5.mkdir(path6.dirname(dest), { recursive: true });
-        await fs5.writeFile(dest, content, "utf8");
+        await fs6.mkdir(path7.dirname(dest), { recursive: true });
+        await fs6.writeFile(dest, content, "utf8");
         cppFiles.push(dest);
       } else if (lower.endsWith(".java")) {
         const dest = resolveConfinedWorkspacePath(tempDir, safeRelPath);
-        await fs5.mkdir(path6.dirname(dest), { recursive: true });
-        await fs5.writeFile(dest, content, "utf8");
+        await fs6.mkdir(path7.dirname(dest), { recursive: true });
+        await fs6.writeFile(dest, content, "utf8");
         javaFiles.push(dest);
       }
     }
@@ -5746,7 +7864,7 @@ async function verifyVirtualWorkspaceProject(params) {
         for (const pyPath of pyFiles.slice(0, 20)) {
           try {
             const pySpec = await buildSafeSpawnCommand(pyResolved, ["-m", "py_compile", pyPath]);
-            await execFileAsync4(pySpec.command, pySpec.args, {
+            await execFileAsync5(pySpec.command, pySpec.args, {
               timeout: 5e3,
               windowsHide: true,
               env: buildSanitizedChildEnv(tempDir)
@@ -5764,7 +7882,7 @@ async function verifyVirtualWorkspaceProject(params) {
         for (const cPath of cFiles.slice(0, 12)) {
           try {
             const spec = await buildSafeSpawnCommand(gccResolved, ["-fsyntax-only", cPath]);
-            await execFileAsync4(spec.command, spec.args, {
+            await execFileAsync5(spec.command, spec.args, {
               timeout: 8e3,
               windowsHide: true,
               env: buildSanitizedChildEnv(tempDir)
@@ -5782,7 +7900,7 @@ async function verifyVirtualWorkspaceProject(params) {
         for (const cppPath of cppFiles.slice(0, 12)) {
           try {
             const spec = await buildSafeSpawnCommand(gppResolved, ["-fsyntax-only", cppPath]);
-            await execFileAsync4(spec.command, spec.args, {
+            await execFileAsync5(spec.command, spec.args, {
               timeout: 8e3,
               windowsHide: true,
               env: buildSanitizedChildEnv(tempDir)
@@ -5798,10 +7916,10 @@ async function verifyVirtualWorkspaceProject(params) {
       const javacResolved = await resolveExecutable("javac");
       if (javacResolved) {
         try {
-          const outDir = path6.join(tempDir, ".javac-out");
-          await fs5.mkdir(outDir, { recursive: true });
+          const outDir = path7.join(tempDir, ".javac-out");
+          await fs6.mkdir(outDir, { recursive: true });
           const spec = await buildSafeSpawnCommand(javacResolved, ["-d", outDir, ...javaFiles.slice(0, 15)]);
-          await execFileAsync4(spec.command, spec.args, {
+          await execFileAsync5(spec.command, spec.args, {
             timeout: 12e3,
             windowsHide: true,
             env: buildSanitizedChildEnv(tempDir)
@@ -5860,7 +7978,7 @@ async function verifyVirtualWorkspaceProject(params) {
       commandExitCode
     };
   } finally {
-    await fs5.rm(tempDir, { recursive: true, force: true }).catch(() => void 0);
+    await fs6.rm(tempDir, { recursive: true, force: true }).catch(() => void 0);
   }
 }
 
@@ -6558,15 +8676,15 @@ async function searchPackageRegistry(ecosystemInput, queryInput) {
 }
 
 // server/uiSnapshot.ts
-import { execFile as execFile5 } from "node:child_process";
-import crypto3 from "node:crypto";
-import fs6 from "node:fs/promises";
-import { createRequire } from "node:module";
-import os4 from "node:os";
-import path7 from "node:path";
-import { promisify as promisify5 } from "node:util";
-var execFileAsync5 = promisify5(execFile5);
-var nodeRequire = createRequire(import.meta.url);
+import { execFile as execFile6 } from "node:child_process";
+import crypto4 from "node:crypto";
+import fs7 from "node:fs/promises";
+import { createRequire as createRequire2 } from "node:module";
+import os7 from "node:os";
+import path8 from "node:path";
+import { promisify as promisify6 } from "node:util";
+var execFileAsync6 = promisify6(execFile6);
+var nodeRequire = createRequire2(import.meta.url);
 function getChromeCandidates(platform = process.platform, env = process.env) {
   const explicit = env.CHROME_PATH?.trim() || "";
   if (platform === "win32") {
@@ -6575,12 +8693,12 @@ function getChromeCandidates(platform = process.platform, env = process.env) {
     const localAppData = env.LOCALAPPDATA || "";
     return [
       explicit,
-      localAppData ? path7.win32.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") : "",
-      path7.win32.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
-      path7.win32.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
-      path7.win32.join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path7.win32.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
-      localAppData ? path7.win32.join(localAppData, "Chromium", "Application", "chrome.exe") : ""
+      localAppData ? path8.win32.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") : "",
+      path8.win32.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
+      path8.win32.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
+      path8.win32.join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path8.win32.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
+      localAppData ? path8.win32.join(localAppData, "Chromium", "Application", "chrome.exe") : ""
     ].filter(Boolean);
   }
   if (platform === "darwin") {
@@ -6608,8 +8726,8 @@ function registerSnapshotSession(filesMap) {
       activeSnapshots.delete(key);
     }
   }
-  const id = crypto3.randomBytes(12).toString("hex");
-  const token = crypto3.randomBytes(16).toString("hex");
+  const id = crypto4.randomBytes(12).toString("hex");
+  const token = crypto4.randomBytes(16).toString("hex");
   activeSnapshots.set(id, {
     id,
     token,
@@ -6624,7 +8742,7 @@ function verifySnapshotToken(snapId, candidateToken) {
   const a = Buffer.from(sess.token, "utf8");
   const b = Buffer.from(candidateToken.trim(), "utf8");
   if (a.length !== b.length) return false;
-  return crypto3.timingSafeEqual(a, b);
+  return crypto4.timingSafeEqual(a, b);
 }
 function getSnapshotFile(snapId, relPath) {
   const sess = activeSnapshots.get(snapId);
@@ -6637,7 +8755,7 @@ function getSnapshotFile(snapId, relPath) {
 async function findHeadlessBrowserBinary() {
   for (const candidate of getChromeCandidates()) {
     try {
-      await fs6.access(candidate);
+      await fs7.access(candidate);
       return candidate;
     } catch {
     }
@@ -6684,7 +8802,7 @@ function registerCapturedScreenshot(params) {
     if (!oldest) break;
     activeScreenshots.delete(oldest);
   }
-  const shotId = `shot-${crypto3.randomBytes(8).toString("hex")}`;
+  const shotId = `shot-${crypto4.randomBytes(8).toString("hex")}`;
   const token = issueScopedToken(
     {
       typ: "screenshot",
@@ -7101,9 +9219,9 @@ async function captureApplicationScreenshot(params) {
         error: "Headless Chromium binary not available on host."
       };
     }
-    const outPng = path7.join(os4.tmpdir(), `hce-cli-shot-${crypto3.randomBytes(8).toString("hex")}.png`);
+    const outPng = path8.join(os7.tmpdir(), `hce-cli-shot-${crypto4.randomBytes(8).toString("hex")}.png`);
     try {
-      await execFileAsync5(
+      await execFileAsync6(
         browserBin,
         [
           "--headless",
@@ -7116,10 +9234,10 @@ async function captureApplicationScreenshot(params) {
         ],
         {
           timeout: 15e3,
-          env: buildSanitizedChildEnv(os4.tmpdir())
+          env: buildSanitizedChildEnv(os7.tmpdir())
         }
       );
-      const pngBuffer = await fs6.readFile(outPng);
+      const pngBuffer = await fs7.readFile(outPng);
       const telemetry = buildEmptyTelemetry("cli-fallback");
       const artifact = registerCapturedScreenshot({
         ownerSid: params.ownerSid,
@@ -7145,7 +9263,7 @@ async function captureApplicationScreenshot(params) {
         layoutAudit
       };
     } finally {
-      await fs6.rm(outPng, { force: true }).catch(() => void 0);
+      await fs7.rm(outPng, { force: true }).catch(() => void 0);
     }
   } finally {
     if (snapSessionId) {
@@ -7552,12 +9670,12 @@ async function compareScreenshotsWithVision(params) {
 }
 
 // server/appLauncher.ts
-import { spawn as spawn2 } from "node:child_process";
-import crypto4 from "node:crypto";
-import fs7 from "node:fs/promises";
+import { spawn as spawn3 } from "node:child_process";
+import crypto5 from "node:crypto";
+import fs8 from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
-import path8 from "node:path";
+import path9 from "node:path";
 var activeAppsById = /* @__PURE__ */ new Map();
 var MAX_APP_SESSIONS = 24;
 var APP_IDLE_TTL_MS = 20 * 60 * 1e3;
@@ -7678,7 +9796,7 @@ async function launchWorkspaceApplication(params) {
   }
   const port = await allocateFreeLocalPort();
   const cleanHealthPath = params.healthPath && params.healthPath.startsWith("/") ? params.healthPath : staticEntry && !resolvedCmd ? `/${staticEntry}` : "/";
-  const appSessionId = `app-${crypto4.randomBytes(6).toString("hex")}`;
+  const appSessionId = `app-${crypto5.randomBytes(6).toString("hex")}`;
   if (!resolvedCmd) {
     if (!staticEntry) {
       return {
@@ -7698,13 +9816,13 @@ async function launchWorkspaceApplication(params) {
         const checked = validateWorkspaceRelativePath(rel, { allowEmpty: true });
         const safeRel = checked.ok && checked.path ? checked.path : staticEntry;
         let absPath = resolveConfinedWorkspacePath(sandboxRoot, safeRel);
-        let targetStat = await fs7.stat(absPath).catch(() => null);
+        let targetStat = await fs8.stat(absPath).catch(() => null);
         if (!targetStat || !targetStat.isFile()) {
-          const staticDir = path8.posix.dirname(staticEntry);
+          const staticDir = path9.posix.dirname(staticEntry);
           if (staticDir && staticDir !== ".") {
             const altRel = `${staticDir}/${safeRel}`;
             const altAbs = resolveConfinedWorkspacePath(sandboxRoot, altRel);
-            const altStat = await fs7.stat(altAbs).catch(() => null);
+            const altStat = await fs8.stat(altAbs).catch(() => null);
             if (altStat?.isFile()) {
               absPath = altAbs;
               targetStat = altStat;
@@ -7712,7 +9830,7 @@ async function launchWorkspaceApplication(params) {
           }
           if (!targetStat || !targetStat.isFile()) {
             absPath = resolveConfinedWorkspacePath(sandboxRoot, staticEntry);
-            targetStat = await fs7.stat(absPath).catch(() => null);
+            targetStat = await fs8.stat(absPath).catch(() => null);
           }
         }
         if (!targetStat || !targetStat.isFile()) {
@@ -7720,13 +9838,13 @@ async function launchWorkspaceApplication(params) {
           res.end("Not found");
           return;
         }
-        const realFile = await fs7.realpath(absPath);
+        const realFile = await fs8.realpath(absPath);
         if (!realFile.startsWith(realSandboxRoot)) {
           res.statusCode = 403;
           res.end("Forbidden");
           return;
         }
-        const buf = await fs7.readFile(realFile);
+        const buf = await fs8.readFile(realFile);
         res.setHeader("Content-Type", getMimeType(realFile));
         res.statusCode = 200;
         res.end(buf);
@@ -7771,7 +9889,19 @@ async function launchWorkspaceApplication(params) {
       startupStderr: ""
     };
   }
-  const segs = parseCommandSegments(resolvedCmd);
+  let segs;
+  try {
+    segs = parseCommandSegments(resolvedCmd);
+  } catch (err) {
+    return {
+      ok: false,
+      commandLabel: resolvedCmd,
+      entryPath: staticEntry,
+      startupStdout: "",
+      startupStderr: "",
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
   if (segs.length !== 1 || segs[0].redirectOut) {
     return {
       ok: false,
@@ -7818,7 +9948,7 @@ async function launchWorkspaceApplication(params) {
       prependedPathEntries: venvInfo ? [venvInfo.binDir] : []
     }
   );
-  const child = spawn2(spawnSpec.command, spawnSpec.args, {
+  const child = spawn3(spawnSpec.command, spawnSpec.args, {
     cwd: sandboxRoot,
     env: childEnv,
     windowsHide: true,
@@ -8169,16 +10299,16 @@ ${reqLines}`,
       currentStage: this.currentStage,
       completedStages: Array.from(this.completedStages),
       requirements: [...this.requirements],
-      filesCreated: Array.from(this.filesCreated.entries()).map(([path12, purpose]) => ({
-        path: path12,
+      filesCreated: Array.from(this.filesCreated.entries()).map(([path13, purpose]) => ({
+        path: path13,
         purpose
       })),
-      filesModified: Array.from(this.filesModified.entries()).map(([path12, change]) => ({
-        path: path12,
+      filesModified: Array.from(this.filesModified.entries()).map(([path13, change]) => ({
+        path: path13,
         change
       })),
-      filesDeleted: Array.from(this.filesDeleted.entries()).map(([path12, reason]) => ({
-        path: path12,
+      filesDeleted: Array.from(this.filesDeleted.entries()).map(([path13, reason]) => ({
+        path: path13,
         reason
       })),
       foldersCreated: Array.from(this.foldersCreated).sort(),
@@ -8195,15 +10325,15 @@ ${reqLines}`,
 };
 
 // server/appBuilder.ts
-import { execFile as execFile6 } from "node:child_process";
-import crypto5 from "node:crypto";
-import fs8 from "node:fs/promises";
-import os5 from "node:os";
-import path9 from "node:path";
-import { promisify as promisify6 } from "node:util";
+import { execFile as execFile7 } from "node:child_process";
+import crypto6 from "node:crypto";
+import fs9 from "node:fs/promises";
+import os8 from "node:os";
+import path10 from "node:path";
+import { promisify as promisify7 } from "node:util";
 import JSZip from "jszip";
-var execFileAsync6 = promisify6(execFile6);
-var BUILDS_ROOT = path9.join(os5.tmpdir(), "hce-builds");
+var execFileAsync7 = promisify7(execFile7);
+var BUILDS_ROOT = path10.join(os8.tmpdir(), "hce-builds");
 function sanitizeSlug(raw, fallback = "hce-app") {
   const cleaned = (raw || fallback).trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
   return cleaned || fallback;
@@ -8228,13 +10358,13 @@ function validateAndNormalizePackageId(raw, appSlug) {
 }
 function resolveSafeBuildArtifactPath(buildId, filename) {
   if (!/^[a-f0-9]{16,32}$/.test(buildId)) return null;
-  const baseName = path9.basename(filename);
+  const baseName = path10.basename(filename);
   if (baseName !== filename || !/^[A-Za-z0-9._-]+$/.test(baseName)) return null;
-  const baseDir = path9.resolve(BUILDS_ROOT);
-  const buildDir = path9.resolve(baseDir, buildId);
-  if (!buildDir.startsWith(baseDir + path9.sep)) return null;
-  const resolvedFile = path9.resolve(buildDir, baseName);
-  if (!resolvedFile.startsWith(buildDir + path9.sep)) return null;
+  const baseDir = path10.resolve(BUILDS_ROOT);
+  const buildDir = path10.resolve(baseDir, buildId);
+  if (!buildDir.startsWith(baseDir + path10.sep)) return null;
+  const resolvedFile = path10.resolve(buildDir, baseName);
+  if (!resolvedFile.startsWith(buildDir + path10.sep)) return null;
   return resolvedFile;
 }
 function sanitizeAppDisplayName(raw) {
@@ -8248,26 +10378,26 @@ async function validatePythonFiles(fileMap, tempDir) {
     ([p]) => p.toLowerCase().endsWith(".py")
   );
   if (pyEntries.length === 0) return { errors, diagnostics };
-  const pyCheckRoot = path9.join(tempDir, "pycheck");
-  await fs8.mkdir(pyCheckRoot, { recursive: true });
+  const pyCheckRoot = path10.join(tempDir, "pycheck");
+  await fs9.mkdir(pyCheckRoot, { recursive: true });
   const pyResolved = await resolveExecutable("python3");
   if (!pyResolved) {
     return { errors, diagnostics };
   }
   for (const [relPath, content] of pyEntries.slice(0, 30)) {
     const dest = resolveConfinedWorkspacePath(pyCheckRoot, relPath);
-    await fs8.mkdir(path9.dirname(dest), { recursive: true });
-    await fs8.writeFile(dest, content, "utf8");
+    await fs9.mkdir(path10.dirname(dest), { recursive: true });
+    await fs9.writeFile(dest, content, "utf8");
     try {
       const spec = await buildSafeSpawnCommand(pyResolved, ["-m", "py_compile", dest]);
-      await execFileAsync6(spec.command, spec.args, {
+      await execFileAsync7(spec.command, spec.args, {
         timeout: 5e3,
         windowsHide: true,
         env: buildSanitizedChildEnv(pyCheckRoot)
       });
     } catch (err) {
       const stderr = err.stderr || String(err);
-      const normalized = stderr.replace(pyCheckRoot + path9.sep, "");
+      const normalized = stderr.replace(pyCheckRoot + path10.sep, "");
       errors.push(`${relPath}: ${normalized.trim()}`);
       diagnostics.push(...parseCompilerDiagnostics(normalized));
     }
@@ -8782,10 +10912,10 @@ async function buildDeliverablePackage(params) {
       diagnostics: []
     };
   }
-  const buildId = crypto5.randomBytes(10).toString("hex");
-  const buildDir = path9.join(BUILDS_ROOT, buildId);
-  await fs8.mkdir(buildDir, { recursive: true });
-  const workTmp = await fs8.mkdtemp(path9.join(os5.tmpdir(), "hce-compile-"));
+  const buildId = crypto6.randomBytes(10).toString("hex");
+  const buildDir = path10.join(BUILDS_ROOT, buildId);
+  await fs9.mkdir(buildDir, { recursive: true });
+  const workTmp = await fs9.mkdtemp(path10.join(os8.tmpdir(), "hce-compile-"));
   try {
     const pyCheck = await validatePythonFiles(validatedFilesMap, workTmp);
     if (pyCheck.errors.length > 0) {
@@ -8831,8 +10961,8 @@ async function buildDeliverablePackage(params) {
       if (hasGradle && gradleResolved) {
         for (const [rel, content] of bundleMap.entries()) {
           const dest = resolveConfinedWorkspacePath(workTmp, rel);
-          await fs8.mkdir(path9.dirname(dest), { recursive: true });
-          await fs8.writeFile(dest, content, "utf8");
+          await fs9.mkdir(path10.dirname(dest), { recursive: true });
+          await fs9.writeFile(dest, content, "utf8");
         }
         try {
           const androidExtraEnv = {};
@@ -8843,18 +10973,18 @@ async function buildDeliverablePackage(params) {
             "assembleDebug",
             "--no-daemon"
           ]);
-          await execFileAsync6(gradleSpec.command, gradleSpec.args, {
+          await execFileAsync7(gradleSpec.command, gradleSpec.args, {
             cwd: workTmp,
             timeout: 12e4,
             windowsHide: true,
             windowsVerbatimArguments: gradleSpec.windowsVerbatimArguments,
             env: buildSanitizedChildEnv(workTmp, androidExtraEnv)
           });
-          const apkCandidate = path9.join(workTmp, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
-          const apkBytes = await fs8.readFile(apkCandidate);
+          const apkCandidate = path10.join(workTmp, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
+          const apkBytes = await fs9.readFile(apkCandidate);
           filename = `${appSlug}-debug.apk`;
-          const outFile2 = path9.join(buildDir, filename);
-          await fs8.writeFile(outFile2, apkBytes);
+          const outFile2 = path10.join(buildDir, filename);
+          await fs9.writeFile(outFile2, apkBytes);
           compiledBinary = true;
           summary = `Compiled native Android debug APK (${filename}) via Gradle.`;
           instructions = "Transfer app-debug.apk to an Android device (enable Install unknown apps) or drag onto an Android Emulator.";
@@ -8928,8 +11058,8 @@ async function buildDeliverablePackage(params) {
       zip.file(checkedEntry.path, content);
     }
     const zipBytes = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
-    const outFile = path9.join(buildDir, filename);
-    await fs8.writeFile(outFile, zipBytes);
+    const outFile = path10.join(buildDir, filename);
+    await fs9.writeFile(outFile, zipBytes);
     return {
       ok: true,
       errors: [],
@@ -8947,14 +11077,14 @@ async function buildDeliverablePackage(params) {
       }
     };
   } finally {
-    await fs8.rm(workTmp, { recursive: true, force: true }).catch(() => void 0);
+    await fs9.rm(workTmp, { recursive: true, force: true }).catch(() => void 0);
   }
 }
 async function buildHcePythonDesktopInstallerKit(appOrigin) {
   const safeOrigin = appOrigin && /^https?:\/\//i.test(appOrigin) ? appOrigin : "http://localhost:3000";
-  const buildId = crypto5.randomBytes(10).toString("hex");
-  const buildDir = path9.join(BUILDS_ROOT, buildId);
-  await fs8.mkdir(buildDir, { recursive: true });
+  const buildId = crypto6.randomBytes(10).toString("hex");
+  const buildDir = path10.join(BUILDS_ROOT, buildId);
+  await fs9.mkdir(buildDir, { recursive: true });
   const launcherPy = `#!/usr/bin/env python3
 """Hafiz Code Editor (HCE) \u2014 Python Desktop Application Launcher."""
 import os
@@ -9131,7 +11261,7 @@ Option 3 (Browser Direct Desktop Install):
   zip.file("README.txt", readme);
   const filename = "HafizCodeEditor-Desktop-Python-Kit.zip";
   const bytes = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
-  await fs8.writeFile(path9.join(buildDir, filename), bytes);
+  await fs9.writeFile(path10.join(buildDir, filename), bytes);
   return {
     id: `deliv-${buildId}`,
     buildId,
@@ -9164,17 +11294,24 @@ function classifyBuildModeCommand(params) {
       reason: params.reviewReason
     };
   }
-  const segments = parseCommandSegments(params.command);
-  for (const seg of segments) {
-    if (seg.cmd === "git") {
-      const sub = (seg.args[0] ?? "").toLowerCase();
-      if (sub === "push" || sub === "remote") {
-        return {
-          executeImmediately: false,
-          reason: `Git "${sub}" modifies remote repository settings or branches and still requires user permission.`
-        };
+  try {
+    const segments = parseCommandSegments(params.command);
+    for (const seg of segments) {
+      if (seg.cmd === "git") {
+        const sub = (seg.args[0] ?? "").toLowerCase();
+        if (sub === "push" || sub === "remote") {
+          return {
+            executeImmediately: false,
+            reason: `Git "${sub}" modifies remote repository settings or branches and still requires user permission.`
+          };
+        }
       }
     }
+  } catch (err) {
+    return {
+      executeImmediately: false,
+      reason: err instanceof Error ? err.message : "Unsupported command syntax in agent sandbox."
+    };
   }
   return {
     executeImmediately: true,
@@ -10398,7 +12535,7 @@ var HCE_TOOL_REGISTRY_BY_NAME = new Map(
 );
 
 // server/codeFormatter.ts
-import path10 from "node:path";
+import path11 from "node:path";
 import prettier from "prettier";
 import * as esbuild from "esbuild";
 var SKIP_PATH_PATTERNS = [
@@ -10462,14 +12599,14 @@ function getWorkspaceFileText(workspaceFiles, targetPath) {
   return void 0;
 }
 function getFileExtension(filePath) {
-  const base = path10.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const base = path11.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
   const idx = base.lastIndexOf(".");
   return idx !== -1 ? base.slice(idx + 1) : "";
 }
 function parseEditorConfigForFile(editorConfigText, filePath) {
   const result = {};
   const ext = getFileExtension(filePath);
-  const baseName = path10.posix.basename(filePath.replace(/\\/g, "/"));
+  const baseName = path11.posix.basename(filePath.replace(/\\/g, "/"));
   let activeMatches = false;
   const matchesSection = (pattern) => {
     const clean = pattern.trim();
@@ -11485,7 +13622,7 @@ function buildGroundedFallbackReply(params) {
 
 // server.ts
 var __filename = fileURLToPath2(import.meta.url);
-var __dirname = path11.dirname(__filename);
+var __dirname = path12.dirname(__filename);
 function createGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
   if (isPlaceholderOrEmptyApiKey(apiKey)) {
@@ -11583,22 +13720,26 @@ function getPreviewMimeType(cleanPath) {
   return "text/plain; charset=utf-8";
 }
 function isAllowedAutomatedTestCommand(cmd) {
-  const segments = parseCommandSegments(cmd);
-  if (segments.length !== 1) return false;
-  const seg = segments[0];
-  if (seg.redirectOut) return false;
-  if (seg.cmd === "node" && seg.args.includes("--test")) return true;
-  if ((seg.cmd === "python3" || seg.cmd === "python") && seg.args[0] === "-m" && (seg.args[1] === "unittest" || seg.args[1] === "pytest")) return true;
-  if (seg.cmd === "pytest") return true;
-  if (seg.cmd === "npm" && (seg.args[0] === "test" || seg.args[0] === "run" && seg.args[1] === "test")) return true;
-  if (seg.cmd === "npx" && seg.args[0] === "vitest" && seg.args[1] === "run") return true;
-  if (seg.cmd === "gradle" && seg.args.some((a) => a === "test" || a.includes("testDebugUnitTest"))) return true;
-  return false;
+  try {
+    const segments = parseCommandSegments(cmd);
+    if (segments.length !== 1) return false;
+    const seg = segments[0];
+    if (seg.redirectOut) return false;
+    if (seg.cmd === "node" && seg.args.includes("--test")) return true;
+    if ((seg.cmd === "python3" || seg.cmd === "python") && seg.args[0] === "-m" && (seg.args[1] === "unittest" || seg.args[1] === "pytest")) return true;
+    if (seg.cmd === "pytest") return true;
+    if (seg.cmd === "npm" && (seg.args[0] === "test" || seg.args[0] === "run" && seg.args[1] === "test")) return true;
+    if (seg.cmd === "npx" && seg.args[0] === "vitest" && seg.args[1] === "run") return true;
+    if (seg.cmd === "gradle" && seg.args.some((a) => a === "test" || a.includes("testDebugUnitTest"))) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 async function startServer(options = {}) {
-  const appRootDir = options.appRootDir ? path11.resolve(options.appRootDir) : resolveAppRootDir(import.meta.url, __dirname);
-  const userDataDir = options.userDataDir ? path11.resolve(options.userDataDir) : void 0;
-  const distDir = options.distDir ? path11.resolve(options.distDir) : path11.resolve(appRootDir, "dist");
+  const appRootDir = options.appRootDir ? path12.resolve(options.appRootDir) : resolveAppRootDir(import.meta.url, __dirname);
+  const userDataDir = options.userDataDir ? path12.resolve(options.userDataDir) : void 0;
+  const distDir = options.distDir ? path12.resolve(options.distDir) : path12.resolve(appRootDir, "dist");
   const envLoadSummary = loadHceEnv({ appRootDir, userDataDir, cwd: process.cwd() });
   const isProd = options.isProd !== void 0 ? options.isProd : process.env.NODE_ENV === "production";
   const desktopMode = Boolean(options.desktopMode);
@@ -11610,9 +13751,8 @@ async function startServer(options = {}) {
   const actualPortForTool = () => resolvedListenPort;
   const resolveAiClient = options.aiClientFactory ?? createGeminiClient;
   if (envLoadSummary.loadedFiles.length > 0) {
-    console.log(
-      `[HCE] Loaded .env configuration (${envLoadSummary.geminiConfigured ? "GEMINI_API_KEY ready" : "GEMINI_API_KEY not set"})`
-    );
+    const provList = envLoadSummary.configuredProviders.length > 0 ? envLoadSummary.configuredProviders.join(", ") : "none";
+    console.log(`[HCE] Loaded .env configuration (configured providers: ${provList})`);
   }
   const app = express();
   app.use(express.json({ limit: "50mb" }));
@@ -11624,6 +13764,22 @@ async function startServer(options = {}) {
   const buildRateLimiter = createRateLimiter({ windowMs: 6e4, max: 15, keyPrefix: "build" });
   const buildOwners = /* @__PURE__ */ new Map();
   const usedOAuthStateNonces = /* @__PURE__ */ new Map();
+  const localWorkspaceRootsBySid = /* @__PURE__ */ new Map();
+  const isLoopbackRequest = (req) => {
+    const xff = req.headers["x-forwarded-for"];
+    if (xff && String(xff).trim()) return false;
+    const remote = req.socket.remoteAddress || "";
+    return remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+  };
+  const canBindLocalWorkspace = (req) => desktopMode || isLoopbackRequest(req) || process.env.HCE_ALLOW_LOCAL_WORKSPACE === "true";
+  const resolveAuthorizedLocalRoot = (req, sid) => {
+    const sessionBound = localWorkspaceRootsBySid.get(sid);
+    if (sessionBound && canBindLocalWorkspace(req)) {
+      return sessionBound;
+    }
+    const envRoot = process.env.HCE_WORKSPACE_ROOT?.trim();
+    return envRoot || void 0;
+  };
   const previewSessions = /* @__PURE__ */ new Map();
   const PREVIEW_TTL_MS = 4 * 60 * 60 * 1e3;
   const MAX_PREVIEW_SESSIONS = 100;
@@ -11661,10 +13817,12 @@ async function startServer(options = {}) {
     };
   };
   app.get("/api/health", (_req, res) => {
+    const providerSnapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
     res.json({
       ok: true,
       service: "hafiz-code-editor",
-      geminiConfigured: !isPlaceholderOrEmptyApiKey(process.env.GEMINI_API_KEY)
+      geminiConfigured: !isPlaceholderOrEmptyApiKey(process.env.GEMINI_API_KEY),
+      configuredProviders: Object.values(providerSnapshot.providers).filter((p) => p.configured).map((p) => p.providerId)
     });
   });
   app.get("/api/auth/session/config", (_req, res) => {
@@ -11705,13 +13863,235 @@ async function startServer(options = {}) {
     const status = clearGeminiApiKeyFromEnv({ appRootDir, userDataDir, cwd: process.cwd() });
     res.json({ ok: true, ...status });
   });
-  app.get("/api/toolchain/status", requireApiSession, async (_req, res) => {
+  app.get("/api/config/providers", requireApiSession, (_req, res) => {
+    const snapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, ...snapshot });
+  });
+  app.post("/api/config/providers/:providerId", requireApiSession, authRateLimiter, (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unsupported AI provider: ${providerId}` });
+      return;
+    }
     try {
-      const report = await detectInstalledToolchains();
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const provider = saveAiProviderCredentials(providerId, body, {
+        appRootDir,
+        userDataDir,
+        cwd: process.cwd()
+      });
+      const snapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
+      res.json({ ok: true, provider, ...snapshot });
+    } catch (err) {
+      res.status(400).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : "Unable to save provider credentials."
+        )
+      });
+    }
+  });
+  app.delete("/api/config/providers/:providerId", requireApiSession, authRateLimiter, (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unsupported AI provider: ${providerId}` });
+      return;
+    }
+    const provider = clearAiProviderCredentials(providerId, {
+      appRootDir,
+      userDataDir,
+      cwd: process.cwd()
+    });
+    const snapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, provider, ...snapshot });
+  });
+  app.post("/api/config/providers/:providerId/test", requireApiSession, authRateLimiter, async (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unsupported AI provider: ${providerId}` });
+      return;
+    }
+    try {
+      const result = await testAiProviderConnection(providerId);
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(500).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : "Unable to test provider connection."
+        )
+      });
+    }
+  });
+  app.get("/api/toolchain/status", requireApiSession, async (req, res) => {
+    try {
+      const localRoot = req.hceSession ? resolveAuthorizedLocalRoot(req, req.hceSession.sid) : void 0;
+      const report = await detectInstalledToolchains(localRoot);
       res.json({ ok: true, ...report });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : "Failed to inspect installed toolchains."
+      });
+    }
+  });
+  app.get("/api/terminal/environment", requireApiSession, async (req, res) => {
+    try {
+      const sid = req.hceSession.sid;
+      const localWorkspaceRoot = resolveAuthorizedLocalRoot(req, sid);
+      const report = await detectInstalledToolchains(localWorkspaceRoot);
+      res.json({
+        ok: true,
+        platform: process.platform,
+        osLabel: getPlatformOsLabel(process.platform),
+        arch: process.arch,
+        hostname: os9.hostname(),
+        desktopMode,
+        allowLocalWorkspace: canBindLocalWorkspace(req),
+        executionMode: localWorkspaceRoot ? "local" : "cloud-sandbox",
+        localWorkspaceRoot: localWorkspaceRoot ?? null,
+        sandboxBaseDir: getSandboxBaseDir(),
+        defaultShellId: report.defaultShellId,
+        shells: report.shells,
+        venv: report.venv,
+        pythonDiagnostics: report.pythonDiagnostics,
+        toolchains: report.toolchains
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to inspect terminal environment."
+      });
+    }
+  });
+  app.post("/api/terminal/local-workspace", requireApiSession, execRateLimiter, async (req, res) => {
+    try {
+      if (!canBindLocalWorkspace(req)) {
+        res.status(403).json({
+          error: "Local filesystem workspace binding is only available on localhost/desktop sessions. Remote web sessions run in the isolated cloud sandbox."
+        });
+        return;
+      }
+      const sid = req.hceSession.sid;
+      const body = req.body;
+      const rawDir = typeof body?.directoryPath === "string" ? body.directoryPath.trim() : "";
+      if (!rawDir) {
+        localWorkspaceRootsBySid.delete(sid);
+        res.json({ ok: true, executionMode: "cloud-sandbox", localWorkspaceRoot: null });
+        return;
+      }
+      const resolved = path12.resolve(rawDir);
+      const st = await fs10.promises.stat(resolved).catch(() => null);
+      if (!st || !st.isDirectory()) {
+        res.status(400).json({ error: `Directory does not exist: ${resolved}` });
+        return;
+      }
+      const real = await fs10.promises.realpath(resolved);
+      localWorkspaceRootsBySid.set(sid, real);
+      res.json({
+        ok: true,
+        executionMode: "local",
+        localWorkspaceRoot: real
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to bind local workspace directory."
+      });
+    }
+  });
+  app.get("/api/terminal/sessions", requireApiSession, (req, res) => {
+    const sessions = terminalSessionManager.listSessions(req.hceSession.sid);
+    res.json({ ok: true, sessions });
+  });
+  app.post("/api/terminal/sessions", requireApiSession, execRateLimiter, async (req, res) => {
+    try {
+      const sid = req.hceSession.sid;
+      const body = req.body;
+      const filesList = [];
+      const rawFiles = body?.files;
+      const entries = Array.isArray(rawFiles) ? rawFiles : rawFiles && typeof rawFiles === "object" ? Object.values(rawFiles) : [];
+      for (const item of entries) {
+        if (item && typeof item === "object") {
+          const f = item;
+          if (typeof f.path === "string" && typeof f.content === "string") {
+            const checked = validateWorkspaceRelativePath(f.path);
+            if (!checked.ok) {
+              res.status(400).json({ error: `Invalid file path: ${checked.error}` });
+              return;
+            }
+            filesList.push({ path: checked.path, content: f.content });
+          }
+        }
+      }
+      const folders = [];
+      if (Array.isArray(body?.folders)) {
+        for (const f of body.folders) {
+          if (typeof f === "string") {
+            const checked = validateWorkspaceRelativePath(f, { allowEmpty: true });
+            if (checked.ok && checked.path) folders.push(checked.path);
+          }
+        }
+      }
+      const session = await terminalSessionManager.createSession({
+        ownerSid: sid,
+        workspaceSessionKey: typeof body?.workspaceSessionKey === "string" && body.workspaceSessionKey.trim() ? `${sid}:${body.workspaceSessionKey.trim()}` : `${sid}:interactive`,
+        workspaceName: typeof body?.workspaceName === "string" && body.workspaceName.trim() ? body.workspaceName.trim() : "workspace",
+        localWorkspaceRoot: resolveAuthorizedLocalRoot(req, sid),
+        shellId: typeof body?.shellId === "string" ? body.shellId : void 0,
+        title: typeof body?.title === "string" ? body.title : void 0,
+        initialRelCwd: typeof body?.initialRelCwd === "string" ? body.initialRelCwd : void 0,
+        cols: typeof body?.cols === "number" ? body.cols : void 0,
+        rows: typeof body?.rows === "number" ? body.rows : void 0,
+        files: filesList,
+        folders
+      });
+      res.json({ ok: true, session });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Failed to create interactive terminal session."
+      });
+    }
+  });
+  app.delete("/api/terminal/sessions/:id", requireApiSession, async (req, res) => {
+    const killed = await terminalSessionManager.killSession(req.params.id || "", req.hceSession.sid);
+    res.json({ ok: true, killed });
+  });
+  app.post("/api/terminal/sync", requireApiSession, execRateLimiter, async (req, res) => {
+    try {
+      const sid = req.hceSession.sid;
+      const body = req.body;
+      const sessionId = typeof body?.sessionId === "string" ? body.sessionId.trim() : "";
+      if (!sessionId) {
+        res.status(400).json({ error: "sessionId is required." });
+        return;
+      }
+      let filesList;
+      if (body?.files !== void 0) {
+        filesList = [];
+        const entries = Array.isArray(body.files) ? body.files : body.files && typeof body.files === "object" ? Object.values(body.files) : [];
+        for (const item of entries) {
+          if (item && typeof item === "object") {
+            const f = item;
+            if (typeof f.path === "string" && typeof f.content === "string") {
+              const checked = validateWorkspaceRelativePath(f.path);
+              if (checked.ok) {
+                filesList.push({ path: checked.path, content: f.content });
+              }
+            }
+          }
+        }
+      }
+      const folders = Array.isArray(body?.folders) ? body.folders.filter((f) => typeof f === "string").map((f) => validateWorkspaceRelativePath(f, { allowEmpty: true })).filter((r) => r.ok && Boolean(r.path)).map((r) => r.path) : void 0;
+      const synced = await terminalSessionManager.syncSessionFiles({
+        sessionId,
+        ownerSid: sid,
+        files: filesList,
+        folders
+      });
+      if (!synced) {
+        res.status(404).json({ error: "Interactive terminal session not found." });
+        return;
+      }
+      res.json({ ok: true, ...synced });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to sync terminal files."
       });
     }
   });
@@ -11817,16 +14197,16 @@ async function startServer(options = {}) {
       return;
     }
     const safePath = resolveSafeBuildArtifactPath(buildId, filename);
-    if (!safePath || !fs9.existsSync(safePath)) {
+    if (!safePath || !fs10.existsSync(safePath)) {
       res.status(404).json({ error: "Build artifact not found or expired." });
       return;
     }
-    res.download(safePath, path11.basename(safePath));
+    res.download(safePath, path12.basename(safePath));
   });
   app.get("/api/updates/check", async (_req, res) => {
     let currentVersion = "1.0.0";
     try {
-      const pkgRaw = fs9.readFileSync(path11.resolve(appRootDir, "package.json"), "utf8");
+      const pkgRaw = fs10.readFileSync(path12.resolve(appRootDir, "package.json"), "utf8");
       const pkg = JSON.parse(pkgRaw);
       if (pkg.version && pkg.version !== "0.0.0") {
         currentVersion = pkg.version;
@@ -11944,7 +14324,7 @@ async function startServer(options = {}) {
       {
         typ: "oauth_state",
         sid: req.hceSession.sid,
-        nonce: crypto6.randomBytes(12).toString("hex")
+        nonce: crypto7.randomBytes(12).toString("hex")
       },
       10 * 6e4
     );
@@ -12093,7 +14473,7 @@ async function startServer(options = {}) {
       const requestedId = typeof body?.previewId === "string" && /^[a-f0-9]{16,32}$/.test(body.previewId.trim()) ? body.previewId.trim() : "";
       const existingSess = requestedId ? previewSessions.get(requestedId) : void 0;
       const canReuse = Boolean(existingSess && existingSess.ownerSid === req.hceSession.sid);
-      const previewId = canReuse ? existingSess.id : crypto6.randomBytes(12).toString("hex");
+      const previewId = canReuse ? existingSess.id : crypto7.randomBytes(12).toString("hex");
       const session = canReuse && body?.replace !== false ? { id: previewId, ownerSid: req.hceSession.sid, files: /* @__PURE__ */ new Map(), updatedAt: Date.now() } : canReuse ? existingSess : { id: previewId, ownerSid: req.hceSession.sid, files: /* @__PURE__ */ new Map(), updatedAt: Date.now() };
       const entriesToSet = [];
       if (Array.isArray(body?.files)) {
@@ -12318,7 +14698,7 @@ async function startServer(options = {}) {
       return;
     }
     const fallbackHtml = session.files.get("index.html") ?? session.files.get("public/index.html");
-    if (fallbackHtml !== void 0 && (cleanPath === "index.html" || !path11.extname(cleanPath))) {
+    if (fallbackHtml !== void 0 && (cleanPath === "index.html" || !path12.extname(cleanPath))) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(fallbackHtml);
       return;
@@ -12543,6 +14923,9 @@ async function startServer(options = {}) {
         };
       }
       const timeoutMs = typeof body?.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : void 0;
+      const shellId = typeof body?.shellId === "string" ? body.shellId : void 0;
+      const requestedLocalRoot = typeof body?.localWorkspaceRoot === "string" && canBindLocalWorkspace(req) ? body.localWorkspaceRoot.trim() : void 0;
+      const effectiveLocalRoot = requestedLocalRoot || resolveAuthorizedLocalRoot(req, req.hceSession.sid);
       if (wantsStream) {
         res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -12558,6 +14941,8 @@ async function startServer(options = {}) {
         cwd,
         files: filesList,
         folders,
+        localWorkspaceRoot: effectiveLocalRoot,
+        shellId,
         timeoutMs,
         gitContext,
         callerContext: isAgentCall ? "agent" : "human",
@@ -12778,6 +15163,17 @@ async function startServer(options = {}) {
       const ledger = new AgentTaskLedger(prompt);
       let buildFailureLoops = 0;
       let suggestedWorkspaceName = "";
+      let workspaceRootAlias = "";
+      const stripRedundantRootPrefix = (cleanPath) => {
+        if (!workspaceRootAlias) return cleanPath;
+        if (cleanPath.startsWith(`${workspaceRootAlias}/`)) {
+          const stripped = cleanPath.slice(workspaceRootAlias.length + 1);
+          if (stripped && !fileMap.has(cleanPath)) {
+            return stripped;
+          }
+        }
+        return cleanPath;
+      };
       let lastVerifyPassed = false;
       let lastVerifyAfterFinalEdit = false;
       let lastLaunchedUrl = "";
@@ -13048,7 +15444,7 @@ ${preview}`);
           "   - After all tools complete, write a clear, accurate final response grounded strictly in actual tool results (what changed, tests/builds run and results, errors fixed, any remaining limitations). Never paste giant full-file dumps into the chat.",
           "3. CONVENTIONAL SOURCE FORMATTING: Write clean, idiomatic, properly indented multi-line source code across all languages (never compressed single-line CSS rules or cramped blocks).",
           "4. INSTANT WORKSPACE & SANDBOX SYNC: Every `propose_create_folder`, `write_file_content`, `patch_file_content`, `edit_file_lines`, `insert_code`, `replace_text`, `edit_symbol`, `rename_symbol`, `append_file_content`, `delete_file_or_folder`, and `rename_file_or_folder` executes immediately in your live workspace AND persists to your shared build sandbox!",
-          "5. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!).",
+          "5. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!). In agent sandbox tools (`run_shell_command`, `verify_workspace_project`, `run_automated_tests`), use simple commands or `;` / `&&` chaining only\u2014never pipes (`|`), `||`, or backticks (`search_codebase` handles code filtering without pipes).",
           "6. WRITE SUBSTANTIAL, PRODUCTION-GRADE CODE: Never build 30-line toy stubs for real projects. Write complete, richly detailed backend servers, models, routes, views, styling, and tests across clean modular files.",
           '7. HONEST VERIFICATION & VISUAL QA: Run actual syntax checks, build scripts, unit tests, and Playwright screenshot/vision verification (`launch_application`, `capture_responsive_screenshots`, `inspect_screenshot`). Never echo fake "done" messages.',
           "8. HOSTING & OS PACKAGING: Call `deploy_to_free_hosting` when asked to host/preview a site, and `build_deliverable_package` when asked to package for Windows/macOS/Linux/Android."
@@ -13249,1002 +15645,945 @@ ${ledger.toContextSnapshot()}`;
             message: liveToolMsg,
             step: step + 1
           });
-          let toolResult;
-          if (canonicalTool === "set_implementation_plan" && mode === "agent") {
-            hasPlan = true;
-            const summary = typeof args.architectureSummary === "string" ? args.architectureSummary.trim() : "";
-            const plannedFiles = Array.isArray(args.plannedFiles) ? args.plannedFiles.filter((f) => typeof f === "string") : [];
-            const plannedTasks = Array.isArray(args.plannedTasks) ? args.plannedTasks.filter((t) => typeof t === "string") : void 0;
-            const verificationStrategy = typeof args.verificationStrategy === "string" ? args.verificationStrategy.trim() : "";
-            const initRes = planManager.recordInitialPlan({
-              step,
-              architectureSummary: summary,
-              plannedFiles,
-              plannedTasks,
-              verificationStrategy
-            });
-            executionChecklist = planManager.getChecklistItems();
-            sendEvent({ type: "checklist", items: executionChecklist });
-            pushTrace(
-              "set_implementation_plan",
-              summary ? `Pass ${initRes.reviewPass}/5: ${summary} (${plannedFiles.length} files)` : `Pass ${initRes.reviewPass}/5: Initial plan (${plannedFiles.length} files)`
-            );
-            pushExecutionEvent({
-              category: "planning",
-              status: "success",
-              tool: "set_implementation_plan",
-              title: "Implementation plan drafted",
-              detail: summary || `${plannedFiles.length} planned files`
-            });
-            toolResult = {
-              status: "initial_plan_drafted",
-              architectureSummary: summary,
-              plannedFilesCount: plannedFiles.length,
-              verificationStrategy,
-              reviewPass: initRes.reviewPass,
-              requiredReviewPasses: initRes.requiredPasses,
-              remainingReviewPasses: initRes.remainingPasses,
-              message: `Initial plan drafted (Pass ${initRes.reviewPass}/5). Run review_implementation_plan in ${initRes.remainingPasses} more sequential review loop(s) comparing your plan against EVERY requirement in the user prompt before writing or editing files.`
-            };
-          } else if (canonicalTool === "review_implementation_plan" && mode === "agent") {
-            hasPlan = true;
-            const audit = typeof args.prompt_coverage_audit === "string" ? args.prompt_coverage_audit : "";
-            const gapsFound = Array.isArray(args.gaps_found) ? args.gaps_found.filter((g) => typeof g === "string") : [];
-            const refinedPlanItems = Array.isArray(args.refined_plan_items) ? args.refined_plan_items.filter((x) => typeof x === "string") : [];
-            const satisfied = Boolean(args.satisfied);
-            const reviewRes = planManager.recordPlanReview({
-              step,
-              promptCoverageAudit: audit,
-              gapsFound,
-              refinedPlanItems,
-              satisfied
-            });
-            executionChecklist = planManager.getChecklistItems();
-            sendEvent({ type: "checklist", items: executionChecklist });
-            pushTrace(
-              "review_implementation_plan",
-              reviewRes.accepted ? `Pass ${reviewRes.reviewPass}/5 approved (${reviewRes.plannedItems.length} plan items ready)` : `Pass ${reviewRes.reviewPass}/5 reviewed (${gapsFound.length} gap(s) flagged)`
-            );
-            pushExecutionEvent({
-              category: "planning",
-              status: reviewRes.accepted ? "success" : "running",
-              tool: "review_implementation_plan",
-              title: reviewRes.accepted ? `Plan approved (Pass ${reviewRes.reviewPass}/5)` : `Plan reviewed (Pass ${reviewRes.reviewPass}/5)`,
-              detail: gapsFound.length > 0 ? `${gapsFound.length} gap(s) flagged` : `${reviewRes.plannedItems.length} planned item(s)`
-            });
-            toolResult = reviewRes;
-          } else if (canonicalTool === "iterate_plan_item" && mode === "agent") {
-            const iterRes = planManager.recordItemIteration({
-              step,
-              itemId: typeof args.item_id === "string" ? args.item_id : void 0,
-              itemLabel: typeof args.item_label === "string" ? args.item_label : void 0,
-              actionSummary: typeof args.action_summary === "string" ? args.action_summary : "",
-              verificationEvidence: typeof args.verification_evidence === "string" ? args.verification_evidence : "",
-              issuesRemaining: Array.isArray(args.issues_remaining) ? args.issues_remaining.filter((x) => typeof x === "string") : [],
-              resolved: Boolean(args.resolved)
-            });
-            executionChecklist = planManager.getChecklistItems();
-            sendEvent({ type: "checklist", items: executionChecklist });
-            if (iterRes.ok) {
+          let toolResult = {};
+          try {
+            if (canonicalTool === "set_implementation_plan" && mode === "agent") {
+              hasPlan = true;
+              const summary = typeof args.architectureSummary === "string" ? args.architectureSummary.trim() : "";
+              const plannedFiles = Array.isArray(args.plannedFiles) ? args.plannedFiles.filter((f) => typeof f === "string") : [];
+              const plannedTasks = Array.isArray(args.plannedTasks) ? args.plannedTasks.filter((t) => typeof t === "string") : void 0;
+              const verificationStrategy = typeof args.verificationStrategy === "string" ? args.verificationStrategy.trim() : "";
+              const initRes = planManager.recordInitialPlan({
+                step,
+                architectureSummary: summary,
+                plannedFiles,
+                plannedTasks,
+                verificationStrategy
+              });
+              executionChecklist = planManager.getChecklistItems();
+              sendEvent({ type: "checklist", items: executionChecklist });
               pushTrace(
-                "iterate_plan_item",
-                `${iterRes.itemLabel} \u2014 Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? " (Resolved & verified)" : ""}`
+                "set_implementation_plan",
+                summary ? `Pass ${initRes.reviewPass}/5: ${summary} (${plannedFiles.length} files)` : `Pass ${initRes.reviewPass}/5: Initial plan (${plannedFiles.length} files)`
               );
               pushExecutionEvent({
                 category: "planning",
-                status: iterRes.resolved ? "success" : "running",
-                tool: "iterate_plan_item",
-                title: `Task update: ${iterRes.itemLabel}`,
-                detail: `Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? " \u2014 Resolved & verified" : ""}`
-              });
-            }
-            toolResult = iterRes;
-          } else if (canonicalTool === "propose_create_folder" && mode === "agent") {
-            const rawFolder = typeof args.folderPath === "string" ? args.folderPath : args.path;
-            const checkedFolder = validateWorkspaceRelativePath(rawFolder);
-            const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
-            if (!checkedFolder.ok) {
-              toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
-            } else {
-              const cleanFolder = checkedFolder.path;
-              const rationale = typeof args.rationale === "string" ? args.rationale : isWorkspaceRoot ? `Initialize workspace root folder "${cleanFolder}".` : `Create project subfolder "${cleanFolder}".`;
-              if (isWorkspaceRoot && !suggestedWorkspaceName) {
-                suggestedWorkspaceName = cleanFolder.split("/")[0];
-              }
-              const existingFolderIdx = proposals.findIndex(
-                (p) => p.action === "create_folder" && p.path === cleanFolder
-              );
-              const proposalId = existingFolderIdx !== -1 ? proposals[existingFolderIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
-              const nextProp = {
-                id: proposalId,
-                action: "create_folder",
-                path: cleanFolder,
-                isWorkspaceRoot,
-                rationale,
-                originalContent: "",
-                proposedContent: "",
-                status: "pending"
-              };
-              if (existingFolderIdx !== -1) {
-                proposals[existingFolderIdx] = nextProp;
-              } else {
-                proposals.push(nextProp);
-              }
-              ledger.recordFolderCreate(cleanFolder);
-              ledger.setStage("implement");
-              pushTrace(
-                "propose_create_folder",
-                isWorkspaceRoot ? `${buildMode ? "Initialized" : "Staged"} workspace root folder "${cleanFolder}"` : `${buildMode ? "Created" : "Staged"} folder "${cleanFolder}/"`
-              );
-              pushExecutionEvent({
-                category: "file",
-                status: buildMode ? "success" : "pending_approval",
-                tool: "propose_create_folder",
-                title: isWorkspaceRoot ? `Initialize workspace folder ${cleanFolder}/` : `Create folder ${cleanFolder}/`,
-                detail: rationale,
-                path: cleanFolder,
-                proposalId
+                status: "success",
+                tool: "set_implementation_plan",
+                title: "Implementation plan drafted",
+                detail: summary || `${plannedFiles.length} planned files`
               });
               toolResult = {
-                status: buildMode ? "applied" : "pending_user_permission",
-                proposalId,
-                folderPath: cleanFolder,
-                isWorkspaceRoot,
-                message: buildMode ? isWorkspaceRoot ? "Workspace root folder initialized in live build workspace." : "Project subfolder created in live build workspace." : isWorkspaceRoot ? "Workspace root folder staged for user approval." : "Project subfolder staged for user approval."
+                status: "initial_plan_drafted",
+                architectureSummary: summary,
+                plannedFilesCount: plannedFiles.length,
+                verificationStrategy,
+                reviewPass: initRes.reviewPass,
+                requiredReviewPasses: initRes.requiredPasses,
+                remainingReviewPasses: initRes.remainingPasses,
+                message: `Initial plan drafted (Pass ${initRes.reviewPass}/5). Run review_implementation_plan in ${initRes.remainingPasses} more sequential review loop(s) comparing your plan against EVERY requirement in the user prompt before writing or editing files.`
               };
-            }
-          } else if (canonicalTool === "verify_workspace_project" && mode === "agent") {
-            const verifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : void 0;
-            if (verifyCommand) {
-              const sens = classifyCommandSensitivity(verifyCommand);
-              const cmdDecision = classifyBuildModeCommand({
-                buildMode,
-                command: verifyCommand,
-                requiresApprovalInReviewMode: sens.requiresApproval,
-                reviewReason: sens.reason
+            } else if (canonicalTool === "review_implementation_plan" && mode === "agent") {
+              hasPlan = true;
+              const audit = typeof args.prompt_coverage_audit === "string" ? args.prompt_coverage_audit : "";
+              const gapsFound = Array.isArray(args.gaps_found) ? args.gaps_found.filter((g) => typeof g === "string") : [];
+              const refinedPlanItems = Array.isArray(args.refined_plan_items) ? args.refined_plan_items.filter((x) => typeof x === "string") : [];
+              const satisfied = Boolean(args.satisfied);
+              const reviewRes = planManager.recordPlanReview({
+                step,
+                promptCoverageAudit: audit,
+                gapsFound,
+                refinedPlanItems,
+                satisfied
               });
-              const allowedSingleScript = (() => {
-                try {
-                  const segs = parseCommandSegments(verifyCommand);
-                  if (segs.length !== 1 || segs[0].redirectOut) return false;
-                  const s = segs[0];
-                  validateArgsForSandbox(s.cmd, s.args, "/workspace", "/workspace");
-                  return isAllowedAutomatedTestCommand(verifyCommand) || cmdDecision.executeImmediately || (s.cmd === "node" || s.cmd === "python3" || s.cmd === "python") && s.args.length >= 1;
-                } catch {
-                  return false;
-                }
-              })();
-              if (sens.requiresApproval && !allowedSingleScript) {
-                toolResult = {
-                  passed: false,
-                  error: `verifyCommand "${verifyCommand}" requires explicit user approval via run_shell_command.`
-                };
-                functionResponseParts.push({
-                  functionResponse: { id: call.id, name: callName, response: toolResult }
-                });
-                continue;
-              }
-            }
-            const verifyRes = await verifyVirtualWorkspaceProject({
-              baseFiles: workspace.files,
-              proposals,
-              folders: workspace.folders,
-              workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
-              verifyCommand,
-              sandboxSessionId: getAgentSandboxSid()
-            });
-            lastVerifyPassed = verifyRes.passed;
-            lastVerifyAfterFinalEdit = true;
-            ledger.setStage("test");
-            if (!verifyRes.passed) {
-              buildFailureLoops++;
-              const errLog = [...verifyRes.errors, verifyRes.commandOutput || ""].filter(Boolean).join("\n");
-              recentBuildLogs.push(errLog);
-              latestDiagnostics = parseCompilerDiagnostics(errLog);
-              ledger.recordTestRun(
-                verifyCommand || "verify_workspace_project",
-                false,
-                errLog.slice(0, 600)
-              );
-            } else {
-              ledger.recordTestRun(
-                verifyCommand || "verify_workspace_project",
-                true,
-                `Verified ${verifyRes.checkedFiles} files (${(verifyRes.detectedStacks ?? []).join(", ") || "standard"})`
-              );
-            }
-            pushTrace(
-              "verify_workspace_project",
-              verifyRes.passed ? `Verified ${verifyRes.checkedFiles} files${verifyCommand ? ` & ran "${verifyCommand}"` : ""} \u2014 Passed` : `Verification found ${verifyRes.errors.length} issue(s)`
-            );
-            pushExecutionEvent({
-              category: "build",
-              status: verifyRes.passed ? "success" : "error",
-              tool: "verify_workspace_project",
-              title: verifyCommand ? `Verify project & run ${verifyCommand}` : `Verify project syntax & build (${verifyRes.checkedFiles} files)`,
-              detail: verifyRes.passed ? `Passed (${(verifyRes.detectedStacks ?? []).join(", ") || "standard"})` : `${verifyRes.errors.length} issue(s) found`,
-              command: verifyCommand,
-              exitCode: verifyRes.passed ? 0 : 1,
-              output: [...verifyRes.errors, verifyRes.commandOutput || ""].filter(Boolean).join("\n"),
-              diagnostics: latestDiagnostics
-            });
-            toolResult = verifyRes;
-          } else if (canonicalTool === "list_directory_tree") {
-            const targetPath = typeof args.path === "string" ? args.path : "";
-            const maxDepth = typeof args.max_depth === "number" ? args.max_depth : 6;
-            const mergedMap = getMergedWorkspaceMap();
-            const treeRes = listDirectoryTree(mergedMap, getMergedWorkspaceFolders(), targetPath, maxDepth);
-            ledger.setStage("inspect");
-            pushTrace("list_directory_tree", `Listed ${treeRes.entries.length} entries${targetPath ? ` in ${targetPath}` : ""}`);
-            pushExecutionEvent({
-              category: "inspection",
-              status: "success",
-              tool: "list_directory_tree",
-              title: targetPath ? `List directory ${targetPath}/` : "List workspace directory tree",
-              detail: `${treeRes.entries.length} entry(s)`,
-              path: targetPath || void 0
-            });
-            toolResult = treeRes;
-          } else if (canonicalTool === "inspect_project_structure") {
-            const structRes = inspectProjectStructure(getMergedWorkspaceMap(), getMergedWorkspaceFolders());
-            ledger.setStage("inspect");
-            pushTrace(
-              "inspect_project_structure",
-              `Detected ${structRes.totalFiles} files \xB7 Stacks: ${structRes.stacks.join(", ") || "general"}`
-            );
-            pushExecutionEvent({
-              category: "inspection",
-              status: "success",
-              tool: "inspect_project_structure",
-              title: "Inspect project structure",
-              detail: `${structRes.totalFiles} files \xB7 Stacks: ${structRes.stacks.join(", ") || "general"}`
-            });
-            toolResult = structRes;
-          } else if (canonicalTool === "search_codebase") {
-            const pattern = typeof args.regex_pattern === "string" ? args.regex_pattern : typeof args.query === "string" ? args.query : "";
-            const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
-            const searchRes = searchCodebaseRegex(getMergedWorkspaceMap(), pattern, extFilter);
-            ledger.setStage("inspect");
-            pushTrace("search_codebase", `Matched ${searchRes.matches.length} lines for /${pattern}/`);
-            pushExecutionEvent({
-              category: "inspection",
-              status: "success",
-              tool: "search_codebase",
-              title: `Search codebase for /${pattern}/`,
-              detail: `${searchRes.matches.length} match(es)`
-            });
-            toolResult = searchRes;
-          } else if (canonicalTool === "search_symbols") {
-            const query = typeof args.query === "string" ? args.query : "";
-            const fileExtFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
-            const symRes = searchSymbolsInWorkspace(getMergedWorkspaceMap(), query, fileExtFilter);
-            ledger.setStage("inspect");
-            pushTrace("search_symbols", `Found ${symRes.symbols.length} symbol(s)${query ? ` matching "${query}"` : ""}`);
-            pushExecutionEvent({
-              category: "inspection",
-              status: "success",
-              tool: "search_symbols",
-              title: query ? `Search symbols: ${query}` : "Search workspace symbols",
-              detail: `${symRes.symbols.length} symbol(s) found`
-            });
-            toolResult = symRes;
-          } else if (canonicalTool === "find_references") {
-            const symbol = typeof args.symbol === "string" ? args.symbol : "";
-            const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
-            const refRes = findSymbolReferences(getMergedWorkspaceMap(), symbol, extFilter);
-            ledger.setStage("inspect");
-            pushTrace("find_references", `Found ${refRes.references.length} reference(s) to "${symbol}"`);
-            pushExecutionEvent({
-              category: "inspection",
-              status: "success",
-              tool: "find_references",
-              title: `Find references: ${symbol}`,
-              detail: `${refRes.references.length} reference(s)`
-            });
-            toolResult = refRes;
-          } else if (canonicalTool === "get_file_metadata") {
-            const targetPath = typeof args.path === "string" ? args.path : "";
-            const metaRes = getFileMetadata(getMergedWorkspaceMap(), targetPath);
-            ledger.setStage("inspect");
-            if (metaRes.ok) {
-              pushTrace("get_file_metadata", `${metaRes.path}: ${metaRes.lineCount} lines, ${metaRes.symbolCount} symbols`);
-              pushExecutionEvent({
-                category: "inspection",
-                status: "success",
-                tool: "get_file_metadata",
-                title: `Inspect metadata: ${metaRes.path}`,
-                detail: `${metaRes.lineCount} lines, ${metaRes.symbolCount} symbol(s)`,
-                path: metaRes.path
-              });
-            }
-            toolResult = metaRes;
-          } else if (canonicalTool === "read_file") {
-            const targetPath = typeof args.path === "string" ? args.path : "";
-            const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : 1;
-            const endLine = typeof args.end_line === "number" ? Math.floor(args.end_line) : void 0;
-            const maxLines = endLine && endLine >= startLine ? endLine - startLine + 1 : 400;
-            const readRes = readFileWithChunking(getMergedWorkspaceMap(), targetPath, startLine, maxLines);
-            ledger.setStage("inspect");
-            if (readRes.ok && readRes.path) {
-              readFilesCount++;
-              ledger.recordFileRead(readRes.path);
-              pushTrace("read_file", `Read ${readRes.path} (${readRes.startLine}\u2013${readRes.endLine}/${readRes.totalLines})`);
-              pushExecutionEvent({
-                category: "inspection",
-                status: "success",
-                tool: "read_file",
-                title: `Read ${readRes.path}`,
-                detail: `Lines ${readRes.startLine}\u2013${readRes.endLine} of ${readRes.totalLines}`,
-                path: readRes.path
-              });
-            }
-            toolResult = readRes;
-          } else if (canonicalTool === "read_file_lines") {
-            const targetPath = typeof args.path === "string" ? args.path : "";
-            const startLine = typeof args.start_line === "number" ? args.start_line : 1;
-            const endLine = typeof args.end_line === "number" ? args.end_line : void 0;
-            const resWin = readFileLinesWindow(getMergedWorkspaceMap(), targetPath, startLine, endLine);
-            ledger.setStage("inspect");
-            if (resWin.ok) {
-              readFilesCount++;
-              ledger.recordFileRead(resWin.path);
-              pushTrace("read_file_lines", `Read ${resWin.path} (${resWin.startLine}\u2013${resWin.endLine}/${resWin.totalLines})`);
-              pushExecutionEvent({
-                category: "inspection",
-                status: "success",
-                tool: "read_file_lines",
-                title: `Read ${resWin.path}`,
-                detail: `Lines ${resWin.startLine}\u2013${resWin.endLine} of ${resWin.totalLines}`,
-                path: resWin.path
-              });
-            }
-            toolResult = resWin;
-          } else if (canonicalTool === "write_file_content") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            const content = typeof args.content === "string" ? args.content : "";
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-            } else {
-              const filePath = checkedPath.path;
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Write ${filePath}`;
-              const existedBefore = getMergedWorkspaceMap().has(filePath);
-              const written = await formatAndUpsertFileProposal({
-                filePath,
-                content,
-                rationale,
-                isSurgicalEdit: false
-              });
-              ledger.setStage("implement");
+              executionChecklist = planManager.getChecklistItems();
+              sendEvent({ type: "checklist", items: executionChecklist });
               pushTrace(
-                "write_file_content",
-                `${buildMode ? existedBefore ? "Updated" : "Created" : existedBefore ? "Staged update to" : "Staged new file"} ${filePath}`
+                "review_implementation_plan",
+                reviewRes.accepted ? `Pass ${reviewRes.reviewPass}/5 approved (${reviewRes.plannedItems.length} plan items ready)` : `Pass ${reviewRes.reviewPass}/5 reviewed (${gapsFound.length} gap(s) flagged)`
               );
               pushExecutionEvent({
-                category: "file",
-                status: buildMode ? "success" : "pending_approval",
-                tool: "write_file_content",
-                title: `${existedBefore ? "Modify" : "Create"} ${filePath}`,
-                detail: rationale,
-                path: filePath,
-                proposalId: written.proposalId,
-                additions: written.additions,
-                deletions: written.deletions,
-                formatterUsed: written.formatterUsed
+                category: "planning",
+                status: reviewRes.accepted ? "success" : "running",
+                tool: "review_implementation_plan",
+                title: reviewRes.accepted ? `Plan approved (Pass ${reviewRes.reviewPass}/5)` : `Plan reviewed (Pass ${reviewRes.reviewPass}/5)`,
+                detail: gapsFound.length > 0 ? `${gapsFound.length} gap(s) flagged` : `${reviewRes.plannedItems.length} planned item(s)`
               });
-              lastVerifyAfterFinalEdit = false;
-              toolResult = {
-                status: buildMode ? "applied" : "pending_user_permission",
-                path: filePath,
-                lineCount: written.formattedContent.split("\n").length,
-                formatterUsed: written.formatterUsed,
-                message: buildMode ? "File written to live build workspace and synced for commands." : "File staged for user approval and active in virtual workspace."
-              };
-            }
-          } else if (canonicalTool === "patch_file_content") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            const targetBlock = typeof args.target_block === "string" ? args.target_block : "";
-            const replacementBlock = typeof args.replacement_block === "string" ? args.replacement_block : "";
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-            } else {
-              const filePath = checkedPath.path;
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Patch ${filePath}`;
-              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-              if (currentVirtualContent === void 0) {
-                toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
-              } else {
-                const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
-                if (!patched.ok) {
-                  toolResult = { error: patched.error };
-                } else {
-                  const written = await formatAndUpsertFileProposal({
-                    filePath,
-                    content: patched.updatedContent,
-                    rationale,
-                    isSurgicalEdit: true
-                  });
-                  ledger.setStage("implement");
-                  lastVerifyAfterFinalEdit = false;
-                  pushTrace("patch_file_content", `Patched ${filePath}`);
-                  pushExecutionEvent({
-                    category: "file",
-                    status: buildMode ? "success" : "pending_approval",
-                    tool: "patch_file_content",
-                    title: `Modify ${filePath}`,
-                    detail: rationale,
-                    path: filePath,
-                    proposalId: written.proposalId,
-                    additions: written.additions,
-                    deletions: written.deletions,
-                    formatterUsed: written.formatterUsed
-                  });
-                  toolResult = {
-                    status: buildMode ? "applied" : "pending_user_permission",
-                    path: filePath,
-                    formatterUsed: written.formatterUsed,
-                    message: buildMode ? "Patch applied to live build workspace and synced for commands." : "Patch staged for user approval and applied in virtual workspace."
-                  };
-                }
-              }
-            }
-          } else if (canonicalTool === "insert_code") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            const codeToInsert = typeof args.code_to_insert === "string" ? args.code_to_insert : "";
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-            } else {
-              const filePath = checkedPath.path;
-              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-              if (currentVirtualContent === void 0) {
-                toolResult = { error: `Cannot insert into non-existent file: ${filePath}` };
-              } else {
-                const ins = insertCodeAtLocation(currentVirtualContent, codeToInsert, {
-                  lineNumber: typeof args.line_number === "number" ? args.line_number : void 0,
-                  anchorText: typeof args.anchor_text === "string" ? args.anchor_text : void 0,
-                  position: args.position === "before" || args.position === "after" ? args.position : void 0
+              toolResult = reviewRes;
+            } else if (canonicalTool === "iterate_plan_item" && mode === "agent") {
+              const iterRes = planManager.recordItemIteration({
+                step,
+                itemId: typeof args.item_id === "string" ? args.item_id : void 0,
+                itemLabel: typeof args.item_label === "string" ? args.item_label : void 0,
+                actionSummary: typeof args.action_summary === "string" ? args.action_summary : "",
+                verificationEvidence: typeof args.verification_evidence === "string" ? args.verification_evidence : "",
+                issuesRemaining: Array.isArray(args.issues_remaining) ? args.issues_remaining.filter((x) => typeof x === "string") : [],
+                resolved: Boolean(args.resolved)
+              });
+              executionChecklist = planManager.getChecklistItems();
+              sendEvent({ type: "checklist", items: executionChecklist });
+              if (iterRes.ok) {
+                pushTrace(
+                  "iterate_plan_item",
+                  `${iterRes.itemLabel} \u2014 Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? " (Resolved & verified)" : ""}`
+                );
+                pushExecutionEvent({
+                  category: "planning",
+                  status: iterRes.resolved ? "success" : "running",
+                  tool: "iterate_plan_item",
+                  title: `Task update: ${iterRes.itemLabel}`,
+                  detail: `Loop ${iterRes.attempt}/${iterRes.maxAttempts}${iterRes.resolved ? " \u2014 Resolved & verified" : ""}`
                 });
-                if (!ins.ok) {
-                  toolResult = { error: ins.error };
-                } else {
-                  const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Insert code at line ${ins.insertedAtLine} in ${filePath}`;
-                  const written = await formatAndUpsertFileProposal({
-                    filePath,
-                    content: ins.updatedContent,
-                    rationale,
-                    isSurgicalEdit: true
-                  });
-                  ledger.setStage("implement");
-                  lastVerifyAfterFinalEdit = false;
-                  pushTrace("insert_code", `Inserted code at line ${ins.insertedAtLine} in ${filePath}`);
-                  pushExecutionEvent({
-                    category: "file",
-                    status: buildMode ? "success" : "pending_approval",
-                    tool: "insert_code",
-                    title: `Modify ${filePath}`,
-                    detail: rationale,
-                    path: filePath,
-                    proposalId: written.proposalId,
-                    additions: written.additions,
-                    deletions: written.deletions,
-                    formatterUsed: written.formatterUsed
-                  });
-                  toolResult = {
-                    ok: true,
-                    status: buildMode ? "applied" : "pending_user_permission",
-                    path: filePath,
-                    insertedAtLine: ins.insertedAtLine,
-                    formatterUsed: written.formatterUsed
-                  };
-                }
               }
-            }
-          } else if (canonicalTool === "replace_text") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            const oldText = typeof args.old_text === "string" ? args.old_text : "";
-            const newText = typeof args.new_text === "string" ? args.new_text : "";
-            const replaceAll = Boolean(args.replace_all);
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-            } else {
-              const filePath = checkedPath.path;
-              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-              if (currentVirtualContent === void 0) {
-                toolResult = { error: `Cannot replace text in non-existent file: ${filePath}` };
+              toolResult = iterRes;
+            } else if (canonicalTool === "propose_create_folder" && mode === "agent") {
+              const rawFolder = typeof args.folderPath === "string" ? args.folderPath : args.path;
+              const checkedFolder = validateWorkspaceRelativePath(rawFolder);
+              const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
+              if (!checkedFolder.ok) {
+                toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
               } else {
-                const rep = replaceTextScoped(currentVirtualContent, oldText, newText, replaceAll);
-                if (!rep.ok) {
-                  toolResult = { error: rep.error };
-                } else {
-                  const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Replace ${rep.replacements} occurrence(s) in ${filePath}`;
-                  const written = await formatAndUpsertFileProposal({
-                    filePath,
-                    content: rep.updatedContent,
-                    rationale,
-                    isSurgicalEdit: true
-                  });
-                  ledger.setStage("implement");
-                  lastVerifyAfterFinalEdit = false;
-                  pushTrace("replace_text", `Replaced ${rep.replacements} match(es) in ${filePath}`);
-                  pushExecutionEvent({
-                    category: "file",
-                    status: buildMode ? "success" : "pending_approval",
-                    tool: "replace_text",
-                    title: `Modify ${filePath}`,
-                    detail: rationale,
-                    path: filePath,
-                    proposalId: written.proposalId,
-                    additions: written.additions,
-                    deletions: written.deletions,
-                    formatterUsed: written.formatterUsed
-                  });
-                  toolResult = {
-                    ok: true,
-                    status: buildMode ? "applied" : "pending_user_permission",
-                    path: filePath,
-                    replacementsCount: rep.replacements,
-                    formatterUsed: written.formatterUsed
-                  };
+                const rawCleanFolder = checkedFolder.path;
+                const isWorkspaceRoot2 = Boolean(args.isWorkspaceRoot);
+                const cleanFolder = isWorkspaceRoot2 ? rawCleanFolder : stripRedundantRootPrefix(rawCleanFolder);
+                const rationale = typeof args.rationale === "string" ? args.rationale : isWorkspaceRoot2 ? `Initialize workspace root folder "${cleanFolder}".` : `Create project subfolder "${cleanFolder}".`;
+                if (isWorkspaceRoot2) {
+                  const rootName = cleanFolder.split("/")[0];
+                  if (!suggestedWorkspaceName) {
+                    suggestedWorkspaceName = rootName;
+                  }
+                  if (!workspaceRootAlias && (startedWithEmptyWorkspace || !workspace.name || workspace.name === rootName)) {
+                    workspaceRootAlias = rootName;
+                  }
                 }
-              }
-            }
-          } else if (canonicalTool === "edit_symbol") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            const symbolName = typeof args.symbol_name === "string" ? args.symbol_name.trim() : "";
-            const replacementCode = typeof args.replacement_code === "string" ? args.replacement_code : "";
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-            } else {
-              const filePath = checkedPath.path;
-              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-              if (currentVirtualContent === void 0) {
-                toolResult = { error: `File does not exist: ${filePath}` };
-              } else {
-                const symEdit = editSymbolBlock(currentVirtualContent, filePath, symbolName, replacementCode);
-                if (!symEdit.ok) {
-                  toolResult = { error: symEdit.error };
-                } else {
-                  const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Update symbol "${symbolName}" in ${filePath}`;
-                  const written = await formatAndUpsertFileProposal({
-                    filePath,
-                    content: symEdit.updatedContent,
-                    rationale,
-                    isSurgicalEdit: true
-                  });
-                  ledger.setStage("implement");
-                  lastVerifyAfterFinalEdit = false;
-                  pushTrace(
-                    "edit_symbol",
-                    `Edited "${symbolName}" in ${filePath} (lines ${symEdit.startLine}\u2013${symEdit.endLine})`
-                  );
-                  pushExecutionEvent({
-                    category: "file",
-                    status: buildMode ? "success" : "pending_approval",
-                    tool: "edit_symbol",
-                    title: `Modify ${filePath} (${symbolName})`,
-                    detail: rationale,
-                    path: filePath,
-                    proposalId: written.proposalId,
-                    additions: written.additions,
-                    deletions: written.deletions,
-                    formatterUsed: written.formatterUsed
-                  });
-                  toolResult = {
-                    ok: true,
-                    status: buildMode ? "applied" : "pending_user_permission",
-                    path: filePath,
-                    symbolName,
-                    startLine: symEdit.startLine,
-                    endLine: symEdit.endLine,
-                    formatterUsed: written.formatterUsed
-                  };
-                }
-              }
-            }
-          } else if (canonicalTool === "rename_symbol") {
-            const oldName = typeof args.old_name === "string" ? args.old_name.trim() : "";
-            const newName = typeof args.new_name === "string" ? args.new_name.trim() : "";
-            const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : "";
-            const extSet = extFilter ? new Set(
-              extFilter.split(",").map((s) => s.trim().toLowerCase().replace(/^\*/, "").replace(/^\./, "")).filter(Boolean)
-            ) : null;
-            const mergedNow = getMergedWorkspaceMap();
-            const targetPathsArr = extSet ? Array.from(mergedNow.keys()).filter((p) => {
-              const ext = p.includes(".") ? p.split(".").pop()?.toLowerCase() ?? "" : "";
-              return extSet.has(ext);
-            }) : void 0;
-            const ren = renameSymbolAcrossWorkspace(mergedNow, oldName, newName, targetPathsArr);
-            if (!ren.ok) {
-              toolResult = { error: ren.error || `Failed to rename symbol "${oldName}".` };
-            } else {
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Rename symbol "${oldName}" to "${newName}" across ${ren.updates.length} file(s)`;
-              for (const ed of ren.updates) {
-                const written = await formatAndUpsertFileProposal({
-                  filePath: ed.path,
-                  content: ed.updatedContent,
+                const existingFolderIdx = proposals.findIndex(
+                  (p) => p.action === "create_folder" && p.path === cleanFolder
+                );
+                const proposalId = existingFolderIdx !== -1 ? proposals[existingFolderIdx].id : `prop-${Date.now()}-${proposals.length + 1}`;
+                const nextProp = {
+                  id: proposalId,
+                  action: "create_folder",
+                  path: cleanFolder,
+                  isWorkspaceRoot: isWorkspaceRoot2,
                   rationale,
-                  isSurgicalEdit: true
-                });
+                  originalContent: "",
+                  proposedContent: "",
+                  status: "pending"
+                };
+                if (existingFolderIdx !== -1) {
+                  proposals[existingFolderIdx] = nextProp;
+                } else {
+                  proposals.push(nextProp);
+                }
+                ledger.recordFolderCreate(cleanFolder);
+                ledger.setStage("implement");
+                pushTrace(
+                  "propose_create_folder",
+                  isWorkspaceRoot2 ? `${buildMode ? "Initialized" : "Staged"} workspace root folder "${cleanFolder}"` : `${buildMode ? "Created" : "Staged"} folder "${cleanFolder}/"`
+                );
                 pushExecutionEvent({
                   category: "file",
                   status: buildMode ? "success" : "pending_approval",
-                  tool: "rename_symbol",
-                  title: `Modify ${ed.path}`,
+                  tool: "propose_create_folder",
+                  title: isWorkspaceRoot2 ? `Initialize workspace folder ${cleanFolder}/` : `Create folder ${cleanFolder}/`,
                   detail: rationale,
-                  path: ed.path,
+                  path: cleanFolder,
+                  proposalId
+                });
+                toolResult = {
+                  status: buildMode ? "applied" : "pending_user_permission",
+                  proposalId,
+                  folderPath: cleanFolder,
+                  isWorkspaceRoot: isWorkspaceRoot2,
+                  message: buildMode ? isWorkspaceRoot2 ? "Workspace root folder initialized in live build workspace." : "Project subfolder created in live build workspace." : isWorkspaceRoot2 ? "Workspace root folder staged for user approval." : "Project subfolder staged for user approval."
+                };
+              }
+            } else if (canonicalTool === "verify_workspace_project" && mode === "agent") {
+              const verifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : void 0;
+              if (verifyCommand) {
+                let sens;
+                try {
+                  sens = classifyCommandSensitivity(verifyCommand);
+                } catch (cmdParseErr) {
+                  const errMsg = cmdParseErr instanceof Error ? cmdParseErr.message : String(cmdParseErr);
+                  toolResult = {
+                    passed: false,
+                    error: `${errMsg} Run simple commands or ";" / "&&" chains without pipes ("|") or backticks.`
+                  };
+                  functionResponseParts.push({
+                    functionResponse: { id: call.id, name: callName, response: toolResult }
+                  });
+                  continue;
+                }
+                const cmdDecision = classifyBuildModeCommand({
+                  buildMode,
+                  command: verifyCommand,
+                  requiresApprovalInReviewMode: sens.requiresApproval,
+                  reviewReason: sens.reason
+                });
+                const allowedSingleScript = (() => {
+                  try {
+                    const segs = parseCommandSegments(verifyCommand);
+                    if (segs.length !== 1 || segs[0].redirectOut) return false;
+                    const s = segs[0];
+                    validateArgsForSandbox(s.cmd, s.args, "/workspace", "/workspace");
+                    return isAllowedAutomatedTestCommand(verifyCommand) || cmdDecision.executeImmediately || (s.cmd === "node" || s.cmd === "python3" || s.cmd === "python") && s.args.length >= 1;
+                  } catch {
+                    return false;
+                  }
+                })();
+                if (sens.requiresApproval && !allowedSingleScript) {
+                  toolResult = {
+                    passed: false,
+                    error: `verifyCommand "${verifyCommand}" requires explicit user approval via run_shell_command.`
+                  };
+                  functionResponseParts.push({
+                    functionResponse: { id: call.id, name: callName, response: toolResult }
+                  });
+                  continue;
+                }
+              }
+              const verifyRes = await verifyVirtualWorkspaceProject({
+                baseFiles: workspace.files,
+                proposals,
+                folders: workspace.folders,
+                workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
+                verifyCommand,
+                sandboxSessionId: getAgentSandboxSid()
+              });
+              lastVerifyPassed = verifyRes.passed;
+              lastVerifyAfterFinalEdit = true;
+              ledger.setStage("test");
+              if (!verifyRes.passed) {
+                buildFailureLoops++;
+                const errLog = [...verifyRes.errors, verifyRes.commandOutput || ""].filter(Boolean).join("\n");
+                recentBuildLogs.push(errLog);
+                latestDiagnostics = parseCompilerDiagnostics(errLog);
+                ledger.recordTestRun(
+                  verifyCommand || "verify_workspace_project",
+                  false,
+                  errLog.slice(0, 600)
+                );
+              } else {
+                ledger.recordTestRun(
+                  verifyCommand || "verify_workspace_project",
+                  true,
+                  `Verified ${verifyRes.checkedFiles} files (${(verifyRes.detectedStacks ?? []).join(", ") || "standard"})`
+                );
+              }
+              pushTrace(
+                "verify_workspace_project",
+                verifyRes.passed ? `Verified ${verifyRes.checkedFiles} files${verifyCommand ? ` & ran "${verifyCommand}"` : ""} \u2014 Passed` : `Verification found ${verifyRes.errors.length} issue(s)`
+              );
+              pushExecutionEvent({
+                category: "build",
+                status: verifyRes.passed ? "success" : "error",
+                tool: "verify_workspace_project",
+                title: verifyCommand ? `Verify project & run ${verifyCommand}` : `Verify project syntax & build (${verifyRes.checkedFiles} files)`,
+                detail: verifyRes.passed ? `Passed (${(verifyRes.detectedStacks ?? []).join(", ") || "standard"})` : `${verifyRes.errors.length} issue(s) found`,
+                command: verifyCommand,
+                exitCode: verifyRes.passed ? 0 : 1,
+                output: [...verifyRes.errors, verifyRes.commandOutput || ""].filter(Boolean).join("\n"),
+                diagnostics: latestDiagnostics
+              });
+              toolResult = verifyRes;
+            } else if (canonicalTool === "list_directory_tree") {
+              const targetPath = typeof args.path === "string" ? args.path : "";
+              const maxDepth = typeof args.max_depth === "number" ? args.max_depth : 6;
+              const mergedMap = getMergedWorkspaceMap();
+              const treeRes = listDirectoryTree(mergedMap, getMergedWorkspaceFolders(), targetPath, maxDepth);
+              ledger.setStage("inspect");
+              pushTrace("list_directory_tree", `Listed ${treeRes.entries.length} entries${targetPath ? ` in ${targetPath}` : ""}`);
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "list_directory_tree",
+                title: targetPath ? `List directory ${targetPath}/` : "List workspace directory tree",
+                detail: `${treeRes.entries.length} entry(s)`,
+                path: targetPath || void 0
+              });
+              toolResult = treeRes;
+            } else if (canonicalTool === "inspect_project_structure") {
+              const structRes = inspectProjectStructure(getMergedWorkspaceMap(), getMergedWorkspaceFolders());
+              ledger.setStage("inspect");
+              pushTrace(
+                "inspect_project_structure",
+                `Detected ${structRes.totalFiles} files \xB7 Stacks: ${structRes.stacks.join(", ") || "general"}`
+              );
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "inspect_project_structure",
+                title: "Inspect project structure",
+                detail: `${structRes.totalFiles} files \xB7 Stacks: ${structRes.stacks.join(", ") || "general"}`
+              });
+              toolResult = structRes;
+            } else if (canonicalTool === "search_codebase") {
+              const pattern = typeof args.regex_pattern === "string" ? args.regex_pattern : typeof args.query === "string" ? args.query : "";
+              const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
+              const searchRes = searchCodebaseRegex(getMergedWorkspaceMap(), pattern, extFilter);
+              ledger.setStage("inspect");
+              pushTrace("search_codebase", `Matched ${searchRes.matches.length} lines for /${pattern}/`);
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "search_codebase",
+                title: `Search codebase for /${pattern}/`,
+                detail: `${searchRes.matches.length} match(es)`
+              });
+              toolResult = searchRes;
+            } else if (canonicalTool === "search_symbols") {
+              const query = typeof args.query === "string" ? args.query : "";
+              const fileExtFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
+              const symRes = searchSymbolsInWorkspace(getMergedWorkspaceMap(), query, fileExtFilter);
+              ledger.setStage("inspect");
+              pushTrace("search_symbols", `Found ${symRes.symbols.length} symbol(s)${query ? ` matching "${query}"` : ""}`);
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "search_symbols",
+                title: query ? `Search symbols: ${query}` : "Search workspace symbols",
+                detail: `${symRes.symbols.length} symbol(s) found`
+              });
+              toolResult = symRes;
+            } else if (canonicalTool === "find_references") {
+              const symbol = typeof args.symbol === "string" ? args.symbol : "";
+              const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : void 0;
+              const refRes = findSymbolReferences(getMergedWorkspaceMap(), symbol, extFilter);
+              ledger.setStage("inspect");
+              pushTrace("find_references", `Found ${refRes.references.length} reference(s) to "${symbol}"`);
+              pushExecutionEvent({
+                category: "inspection",
+                status: "success",
+                tool: "find_references",
+                title: `Find references: ${symbol}`,
+                detail: `${refRes.references.length} reference(s)`
+              });
+              toolResult = refRes;
+            } else if (canonicalTool === "get_file_metadata") {
+              const targetPath = typeof args.path === "string" ? args.path : "";
+              const metaRes = getFileMetadata(getMergedWorkspaceMap(), targetPath);
+              ledger.setStage("inspect");
+              if (metaRes.ok) {
+                pushTrace("get_file_metadata", `${metaRes.path}: ${metaRes.lineCount} lines, ${metaRes.symbolCount} symbols`);
+                pushExecutionEvent({
+                  category: "inspection",
+                  status: "success",
+                  tool: "get_file_metadata",
+                  title: `Inspect metadata: ${metaRes.path}`,
+                  detail: `${metaRes.lineCount} lines, ${metaRes.symbolCount} symbol(s)`,
+                  path: metaRes.path
+                });
+              }
+              toolResult = metaRes;
+            } else if (canonicalTool === "read_file") {
+              const targetPath = typeof args.path === "string" ? args.path : "";
+              const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : 1;
+              const endLine = typeof args.end_line === "number" ? Math.floor(args.end_line) : void 0;
+              const maxLines = endLine && endLine >= startLine ? endLine - startLine + 1 : 400;
+              const readRes = readFileWithChunking(getMergedWorkspaceMap(), targetPath, startLine, maxLines);
+              ledger.setStage("inspect");
+              if (readRes.ok && readRes.path) {
+                readFilesCount++;
+                ledger.recordFileRead(readRes.path);
+                pushTrace("read_file", `Read ${readRes.path} (${readRes.startLine}\u2013${readRes.endLine}/${readRes.totalLines})`);
+                pushExecutionEvent({
+                  category: "inspection",
+                  status: "success",
+                  tool: "read_file",
+                  title: `Read ${readRes.path}`,
+                  detail: `Lines ${readRes.startLine}\u2013${readRes.endLine} of ${readRes.totalLines}`,
+                  path: readRes.path
+                });
+              }
+              toolResult = readRes;
+            } else if (canonicalTool === "read_file_lines") {
+              const targetPath = typeof args.path === "string" ? args.path : "";
+              const startLine = typeof args.start_line === "number" ? args.start_line : 1;
+              const endLine = typeof args.end_line === "number" ? args.end_line : void 0;
+              const resWin = readFileLinesWindow(getMergedWorkspaceMap(), targetPath, startLine, endLine);
+              ledger.setStage("inspect");
+              if (resWin.ok) {
+                readFilesCount++;
+                ledger.recordFileRead(resWin.path);
+                pushTrace("read_file_lines", `Read ${resWin.path} (${resWin.startLine}\u2013${resWin.endLine}/${resWin.totalLines})`);
+                pushExecutionEvent({
+                  category: "inspection",
+                  status: "success",
+                  tool: "read_file_lines",
+                  title: `Read ${resWin.path}`,
+                  detail: `Lines ${resWin.startLine}\u2013${resWin.endLine} of ${resWin.totalLines}`,
+                  path: resWin.path
+                });
+              }
+              toolResult = resWin;
+            } else if (canonicalTool === "write_file_content") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const content = typeof args.content === "string" ? args.content : "";
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              } else {
+                const filePath = stripRedundantRootPrefix(checkedPath.path);
+                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Write ${filePath}`;
+                const existedBefore = getMergedWorkspaceMap().has(filePath);
+                const written = await formatAndUpsertFileProposal({
+                  filePath,
+                  content,
+                  rationale,
+                  isSurgicalEdit: false
+                });
+                ledger.setStage("implement");
+                pushTrace(
+                  "write_file_content",
+                  `${buildMode ? existedBefore ? "Updated" : "Created" : existedBefore ? "Staged update to" : "Staged new file"} ${filePath}`
+                );
+                pushExecutionEvent({
+                  category: "file",
+                  status: buildMode ? "success" : "pending_approval",
+                  tool: "write_file_content",
+                  title: `${existedBefore ? "Modify" : "Create"} ${filePath}`,
+                  detail: rationale,
+                  path: filePath,
                   proposalId: written.proposalId,
                   additions: written.additions,
                   deletions: written.deletions,
                   formatterUsed: written.formatterUsed
                 });
+                lastVerifyAfterFinalEdit = false;
+                toolResult = {
+                  status: buildMode ? "applied" : "pending_user_permission",
+                  path: filePath,
+                  lineCount: written.formattedContent.split("\n").length,
+                  formatterUsed: written.formatterUsed,
+                  message: buildMode ? "File written to live build workspace and synced for commands." : "File staged for user approval and active in virtual workspace."
+                };
               }
-              ledger.setStage("implement");
-              lastVerifyAfterFinalEdit = false;
-              pushTrace("rename_symbol", `Renamed "${oldName}" \u2192 "${newName}" in ${ren.updates.length} file(s) (${ren.totalReplacements} usages)`);
-              toolResult = {
-                ok: true,
-                status: buildMode ? "applied" : "pending_user_permission",
-                oldName,
-                newName,
-                filesChanged: ren.updates.map((e) => e.path),
-                totalReplacements: ren.totalReplacements
-              };
-            }
-          } else if (canonicalTool === "edit_file_lines") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : 1;
-            const endLine = typeof args.end_line === "number" ? Math.max(startLine, Math.floor(args.end_line)) : startLine;
-            const replacementLines = typeof args.replacement_content === "string" ? args.replacement_content : typeof args.replacement_lines === "string" ? args.replacement_lines : "";
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-            } else {
-              const filePath = checkedPath.path;
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Edit lines ${startLine}\u2013${endLine} in ${filePath}`;
-              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-              if (currentVirtualContent === void 0) {
-                toolResult = { error: `Cannot edit non-existent file: ${filePath}. Create it first with write_file_content.` };
+            } else if (canonicalTool === "patch_file_content") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const targetBlock = typeof args.target_block === "string" ? args.target_block : "";
+              const replacementBlock = typeof args.replacement_block === "string" ? args.replacement_block : "";
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
               } else {
-                const editRes = editFileLines(currentVirtualContent, startLine, endLine, replacementLines);
-                if (!editRes.ok) {
-                  toolResult = { error: editRes.error };
+                const filePath = stripRedundantRootPrefix(checkedPath.path);
+                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Patch ${filePath}`;
+                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+                if (currentVirtualContent === void 0) {
+                  toolResult = { error: `Cannot patch non-existent file: ${filePath}` };
                 } else {
+                  const patched = applyContiguousPatch(currentVirtualContent, targetBlock, replacementBlock);
+                  if (!patched.ok) {
+                    toolResult = { error: patched.error };
+                  } else {
+                    const written = await formatAndUpsertFileProposal({
+                      filePath,
+                      content: patched.updatedContent,
+                      rationale,
+                      isSurgicalEdit: true
+                    });
+                    ledger.setStage("implement");
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace("patch_file_content", `Patched ${filePath}`);
+                    pushExecutionEvent({
+                      category: "file",
+                      status: buildMode ? "success" : "pending_approval",
+                      tool: "patch_file_content",
+                      title: `Modify ${filePath}`,
+                      detail: rationale,
+                      path: filePath,
+                      proposalId: written.proposalId,
+                      additions: written.additions,
+                      deletions: written.deletions,
+                      formatterUsed: written.formatterUsed
+                    });
+                    toolResult = {
+                      status: buildMode ? "applied" : "pending_user_permission",
+                      path: filePath,
+                      formatterUsed: written.formatterUsed,
+                      message: buildMode ? "Patch applied to live build workspace and synced for commands." : "Patch staged for user approval and applied in virtual workspace."
+                    };
+                  }
+                }
+              }
+            } else if (canonicalTool === "insert_code") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const codeToInsert = typeof args.code_to_insert === "string" ? args.code_to_insert : "";
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              } else {
+                const filePath = stripRedundantRootPrefix(checkedPath.path);
+                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+                if (currentVirtualContent === void 0) {
+                  toolResult = { error: `Cannot insert into non-existent file: ${filePath}` };
+                } else {
+                  const ins = insertCodeAtLocation(currentVirtualContent, codeToInsert, {
+                    lineNumber: typeof args.line_number === "number" ? args.line_number : void 0,
+                    anchorText: typeof args.anchor_text === "string" ? args.anchor_text : void 0,
+                    position: args.position === "before" || args.position === "after" ? args.position : void 0
+                  });
+                  if (!ins.ok) {
+                    toolResult = { error: ins.error };
+                  } else {
+                    const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Insert code at line ${ins.insertedAtLine} in ${filePath}`;
+                    const written = await formatAndUpsertFileProposal({
+                      filePath,
+                      content: ins.updatedContent,
+                      rationale,
+                      isSurgicalEdit: true
+                    });
+                    ledger.setStage("implement");
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace("insert_code", `Inserted code at line ${ins.insertedAtLine} in ${filePath}`);
+                    pushExecutionEvent({
+                      category: "file",
+                      status: buildMode ? "success" : "pending_approval",
+                      tool: "insert_code",
+                      title: `Modify ${filePath}`,
+                      detail: rationale,
+                      path: filePath,
+                      proposalId: written.proposalId,
+                      additions: written.additions,
+                      deletions: written.deletions,
+                      formatterUsed: written.formatterUsed
+                    });
+                    toolResult = {
+                      ok: true,
+                      status: buildMode ? "applied" : "pending_user_permission",
+                      path: filePath,
+                      insertedAtLine: ins.insertedAtLine,
+                      formatterUsed: written.formatterUsed
+                    };
+                  }
+                }
+              }
+            } else if (canonicalTool === "replace_text") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const oldText = typeof args.old_text === "string" ? args.old_text : "";
+              const newText = typeof args.new_text === "string" ? args.new_text : "";
+              const replaceAll = Boolean(args.replace_all);
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              } else {
+                const filePath = stripRedundantRootPrefix(checkedPath.path);
+                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+                if (currentVirtualContent === void 0) {
+                  toolResult = { error: `Cannot replace text in non-existent file: ${filePath}` };
+                } else {
+                  const rep = replaceTextScoped(currentVirtualContent, oldText, newText, replaceAll);
+                  if (!rep.ok) {
+                    toolResult = { error: rep.error };
+                  } else {
+                    const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Replace ${rep.replacements} occurrence(s) in ${filePath}`;
+                    const written = await formatAndUpsertFileProposal({
+                      filePath,
+                      content: rep.updatedContent,
+                      rationale,
+                      isSurgicalEdit: true
+                    });
+                    ledger.setStage("implement");
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace("replace_text", `Replaced ${rep.replacements} match(es) in ${filePath}`);
+                    pushExecutionEvent({
+                      category: "file",
+                      status: buildMode ? "success" : "pending_approval",
+                      tool: "replace_text",
+                      title: `Modify ${filePath}`,
+                      detail: rationale,
+                      path: filePath,
+                      proposalId: written.proposalId,
+                      additions: written.additions,
+                      deletions: written.deletions,
+                      formatterUsed: written.formatterUsed
+                    });
+                    toolResult = {
+                      ok: true,
+                      status: buildMode ? "applied" : "pending_user_permission",
+                      path: filePath,
+                      replacementsCount: rep.replacements,
+                      formatterUsed: written.formatterUsed
+                    };
+                  }
+                }
+              }
+            } else if (canonicalTool === "edit_symbol") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const symbolName = typeof args.symbol_name === "string" ? args.symbol_name.trim() : "";
+              const replacementCode = typeof args.replacement_code === "string" ? args.replacement_code : "";
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              } else {
+                const filePath = stripRedundantRootPrefix(checkedPath.path);
+                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+                if (currentVirtualContent === void 0) {
+                  toolResult = { error: `File does not exist: ${filePath}` };
+                } else {
+                  const symEdit = editSymbolBlock(currentVirtualContent, filePath, symbolName, replacementCode);
+                  if (!symEdit.ok) {
+                    toolResult = { error: symEdit.error };
+                  } else {
+                    const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Update symbol "${symbolName}" in ${filePath}`;
+                    const written = await formatAndUpsertFileProposal({
+                      filePath,
+                      content: symEdit.updatedContent,
+                      rationale,
+                      isSurgicalEdit: true
+                    });
+                    ledger.setStage("implement");
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace(
+                      "edit_symbol",
+                      `Edited "${symbolName}" in ${filePath} (lines ${symEdit.startLine}\u2013${symEdit.endLine})`
+                    );
+                    pushExecutionEvent({
+                      category: "file",
+                      status: buildMode ? "success" : "pending_approval",
+                      tool: "edit_symbol",
+                      title: `Modify ${filePath} (${symbolName})`,
+                      detail: rationale,
+                      path: filePath,
+                      proposalId: written.proposalId,
+                      additions: written.additions,
+                      deletions: written.deletions,
+                      formatterUsed: written.formatterUsed
+                    });
+                    toolResult = {
+                      ok: true,
+                      status: buildMode ? "applied" : "pending_user_permission",
+                      path: filePath,
+                      symbolName,
+                      startLine: symEdit.startLine,
+                      endLine: symEdit.endLine,
+                      formatterUsed: written.formatterUsed
+                    };
+                  }
+                }
+              }
+            } else if (canonicalTool === "rename_symbol") {
+              const oldName = typeof args.old_name === "string" ? args.old_name.trim() : "";
+              const newName = typeof args.new_name === "string" ? args.new_name.trim() : "";
+              const extFilter = typeof args.file_extension_filter === "string" ? args.file_extension_filter : "";
+              const extSet = extFilter ? new Set(
+                extFilter.split(",").map((s) => s.trim().toLowerCase().replace(/^\*/, "").replace(/^\./, "")).filter(Boolean)
+              ) : null;
+              const mergedNow = getMergedWorkspaceMap();
+              const targetPathsArr = extSet ? Array.from(mergedNow.keys()).filter((p) => {
+                const ext = p.includes(".") ? p.split(".").pop()?.toLowerCase() ?? "" : "";
+                return extSet.has(ext);
+              }) : void 0;
+              const ren = renameSymbolAcrossWorkspace(mergedNow, oldName, newName, targetPathsArr);
+              if (!ren.ok) {
+                toolResult = { error: ren.error || `Failed to rename symbol "${oldName}".` };
+              } else {
+                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Rename symbol "${oldName}" to "${newName}" across ${ren.updates.length} file(s)`;
+                for (const ed of ren.updates) {
                   const written = await formatAndUpsertFileProposal({
-                    filePath,
-                    content: editRes.updatedContent,
+                    filePath: ed.path,
+                    content: ed.updatedContent,
                     rationale,
                     isSurgicalEdit: true
                   });
-                  ledger.setStage("implement");
-                  lastVerifyAfterFinalEdit = false;
-                  pushTrace("edit_file_lines", `Edited ${filePath} (lines ${startLine}\u2013${endLine})`);
                   pushExecutionEvent({
                     category: "file",
                     status: buildMode ? "success" : "pending_approval",
-                    tool: "edit_file_lines",
-                    title: `Modify ${filePath}`,
+                    tool: "rename_symbol",
+                    title: `Modify ${ed.path}`,
                     detail: rationale,
-                    path: filePath,
+                    path: ed.path,
                     proposalId: written.proposalId,
                     additions: written.additions,
                     deletions: written.deletions,
                     formatterUsed: written.formatterUsed
                   });
-                  toolResult = {
-                    ok: true,
-                    status: buildMode ? "applied" : "pending_user_permission",
-                    path: filePath,
-                    linesReplaced: editRes.linesReplaced,
-                    formatterUsed: written.formatterUsed,
-                    message: buildMode ? `Lines ${startLine}\u2013${endLine} updated in live build workspace.` : `Lines ${startLine}\u2013${endLine} updated in virtual workspace and staged for user approval.`
-                  };
                 }
+                ledger.setStage("implement");
+                lastVerifyAfterFinalEdit = false;
+                pushTrace("rename_symbol", `Renamed "${oldName}" \u2192 "${newName}" in ${ren.updates.length} file(s) (${ren.totalReplacements} usages)`);
+                toolResult = {
+                  ok: true,
+                  status: buildMode ? "applied" : "pending_user_permission",
+                  oldName,
+                  newName,
+                  filesChanged: ren.updates.map((e) => e.path),
+                  totalReplacements: ren.totalReplacements
+                };
               }
-            }
-          } else if (canonicalTool === "append_file_content") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            const contentToAppend = typeof args.content === "string" ? args.content : "";
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid file path: ${checkedPath.error}` };
-            } else {
-              const filePath = checkedPath.path;
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Append content to ${filePath}`;
-              const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
-              const appendRes = appendFileContent(currentVirtualContent, contentToAppend);
-              const written = await formatAndUpsertFileProposal({
-                filePath,
-                content: appendRes.updatedContent,
-                rationale,
-                isSurgicalEdit: false
-              });
-              ledger.setStage("implement");
-              pushTrace(
-                "append_file_content",
-                currentVirtualContent === void 0 ? `Created & appended initial content to ${filePath}` : `Appended ${appendRes.appendedLines} line(s) to ${filePath}`
-              );
-              pushExecutionEvent({
-                category: "file",
-                status: buildMode ? "success" : "pending_approval",
-                tool: "append_file_content",
-                title: currentVirtualContent === void 0 ? `Create ${filePath}` : `Append ${filePath}`,
-                detail: rationale,
-                path: filePath,
-                proposalId: written.proposalId,
-                additions: written.additions,
-                deletions: written.deletions,
-                formatterUsed: written.formatterUsed
-              });
-              lastVerifyAfterFinalEdit = false;
-              toolResult = {
-                ok: true,
-                status: buildMode ? "applied" : "pending_user_permission",
-                path: filePath,
-                appendedLines: appendRes.appendedLines,
-                totalLines: written.formattedContent.split("\n").length,
-                formatterUsed: written.formatterUsed,
-                message: `Appended ${appendRes.appendedLines} line(s) to ${filePath} (${written.formattedContent.split("\n").length} lines total).`
-              };
-            }
-          } else if (canonicalTool === "delete_file_or_folder") {
-            const checkedPath = validateWorkspaceRelativePath(args.path);
-            if (!checkedPath.ok) {
-              toolResult = { error: `Invalid path: ${checkedPath.error}` };
-            } else {
-              const rawPath = checkedPath.path;
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Delete ${rawPath}`;
-              const existing = fileMap.get(rawPath);
-              const mergedMapNow = getMergedWorkspaceMap();
-              if (existing) {
-                for (let i = proposals.length - 1; i >= 0; i--) {
-                  if ((proposals[i].action === "edit" || proposals[i].action === "delete") && proposals[i].path === rawPath) {
-                    proposals.splice(i, 1);
+            } else if (canonicalTool === "edit_file_lines") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : 1;
+              const endLine = typeof args.end_line === "number" ? Math.max(startLine, Math.floor(args.end_line)) : startLine;
+              const replacementLines = typeof args.replacement_content === "string" ? args.replacement_content : typeof args.replacement_lines === "string" ? args.replacement_lines : "";
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              } else {
+                const filePath = stripRedundantRootPrefix(checkedPath.path);
+                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Edit lines ${startLine}\u2013${endLine} in ${filePath}`;
+                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+                if (currentVirtualContent === void 0) {
+                  toolResult = { error: `Cannot edit non-existent file: ${filePath}. Create it first with write_file_content.` };
+                } else {
+                  const editRes = editFileLines(currentVirtualContent, startLine, endLine, replacementLines);
+                  if (!editRes.ok) {
+                    toolResult = { error: editRes.error };
+                  } else {
+                    const written = await formatAndUpsertFileProposal({
+                      filePath,
+                      content: editRes.updatedContent,
+                      rationale,
+                      isSurgicalEdit: true
+                    });
+                    ledger.setStage("implement");
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace("edit_file_lines", `Edited ${filePath} (lines ${startLine}\u2013${endLine})`);
+                    pushExecutionEvent({
+                      category: "file",
+                      status: buildMode ? "success" : "pending_approval",
+                      tool: "edit_file_lines",
+                      title: `Modify ${filePath}`,
+                      detail: rationale,
+                      path: filePath,
+                      proposalId: written.proposalId,
+                      additions: written.additions,
+                      deletions: written.deletions,
+                      formatterUsed: written.formatterUsed
+                    });
+                    toolResult = {
+                      ok: true,
+                      status: buildMode ? "applied" : "pending_user_permission",
+                      path: filePath,
+                      linesReplaced: editRes.linesReplaced,
+                      formatterUsed: written.formatterUsed,
+                      message: buildMode ? `Lines ${startLine}\u2013${endLine} updated in live build workspace.` : `Lines ${startLine}\u2013${endLine} updated in virtual workspace and staged for user approval.`
+                    };
                   }
                 }
-                const proposalId = nextProposalId();
-                proposals.push({
-                  id: proposalId,
-                  action: "delete",
-                  path: rawPath,
+              }
+            } else if (canonicalTool === "append_file_content") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              const contentToAppend = typeof args.content === "string" ? args.content : "";
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid file path: ${checkedPath.error}` };
+              } else {
+                const filePath = stripRedundantRootPrefix(checkedPath.path);
+                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Append content to ${filePath}`;
+                const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
+                const appendRes = appendFileContent(currentVirtualContent, contentToAppend);
+                const written = await formatAndUpsertFileProposal({
+                  filePath,
+                  content: appendRes.updatedContent,
                   rationale,
-                  originalContent: existing.content,
-                  proposedContent: "",
-                  status: "pending"
+                  isSurgicalEdit: false
                 });
-                ledger.recordFileDelete(rawPath, rationale);
-                lastVerifyAfterFinalEdit = false;
-                pushTrace("delete_file_or_folder", `${buildMode ? "Deleted" : "Staged deletion"} ${rawPath}`);
+                ledger.setStage("implement");
+                pushTrace(
+                  "append_file_content",
+                  currentVirtualContent === void 0 ? `Created & appended initial content to ${filePath}` : `Appended ${appendRes.appendedLines} line(s) to ${filePath}`
+                );
                 pushExecutionEvent({
                   category: "file",
                   status: buildMode ? "success" : "pending_approval",
-                  tool: "delete_file_or_folder",
-                  title: `Delete ${rawPath}`,
+                  tool: "append_file_content",
+                  title: currentVirtualContent === void 0 ? `Create ${filePath}` : `Append ${filePath}`,
                   detail: rationale,
-                  path: rawPath,
-                  proposalId,
-                  deletions: existing.content.split("\n").length
+                  path: filePath,
+                  proposalId: written.proposalId,
+                  additions: written.additions,
+                  deletions: written.deletions,
+                  formatterUsed: written.formatterUsed
                 });
-                toolResult = { status: buildMode ? "applied" : "pending_user_permission", proposalId, path: rawPath };
-              } else if (mergedMapNow.has(rawPath)) {
-                const filtered = proposals.filter((p) => !(p.action === "create" && p.path === rawPath));
-                proposals.splice(0, proposals.length, ...filtered);
-                ledger.recordFileDelete(rawPath, rationale);
                 lastVerifyAfterFinalEdit = false;
-                pushTrace("delete_file_or_folder", `Removed ${rawPath} from build workspace`);
-                pushExecutionEvent({
-                  category: "file",
-                  status: "success",
-                  tool: "delete_file_or_folder",
-                  title: `Delete ${rawPath}`,
-                  detail: rationale,
-                  path: rawPath
-                });
-                toolResult = { status: buildMode ? "applied" : "removed_staged_file", path: rawPath };
+                toolResult = {
+                  ok: true,
+                  status: buildMode ? "applied" : "pending_user_permission",
+                  path: filePath,
+                  appendedLines: appendRes.appendedLines,
+                  totalLines: written.formattedContent.split("\n").length,
+                  formatterUsed: written.formatterUsed,
+                  message: `Appended ${appendRes.appendedLines} line(s) to ${filePath} (${written.formattedContent.split("\n").length} lines total).`
+                };
+              }
+            } else if (canonicalTool === "delete_file_or_folder") {
+              const checkedPath = validateWorkspaceRelativePath(args.path);
+              if (!checkedPath.ok) {
+                toolResult = { error: `Invalid path: ${checkedPath.error}` };
               } else {
-                const folderFiles = Array.from(mergedMapNow.keys()).filter(
-                  (p) => p === rawPath || p.startsWith(`${rawPath}/`)
-                );
-                const folderMatch = getMergedWorkspaceFolders().some(
-                  (fld) => fld === rawPath || fld.startsWith(`${rawPath}/`)
-                );
-                if (folderFiles.length === 0 && !folderMatch) {
-                  toolResult = { error: `No file or folder found matching "${rawPath}".` };
-                } else {
+                const rawPath = checkedPath.path;
+                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Delete ${rawPath}`;
+                const existing = fileMap.get(rawPath);
+                const mergedMapNow = getMergedWorkspaceMap();
+                if (existing) {
+                  for (let i = proposals.length - 1; i >= 0; i--) {
+                    if ((proposals[i].action === "edit" || proposals[i].action === "delete") && proposals[i].path === rawPath) {
+                      proposals.splice(i, 1);
+                    }
+                  }
                   const proposalId = nextProposalId();
                   proposals.push({
                     id: proposalId,
-                    action: "delete_bulk",
+                    action: "delete",
                     path: rawPath,
-                    deleteScope: "folder",
-                    affectedCount: folderFiles.length,
                     rationale,
-                    originalContent: folderFiles.slice(0, 30).join("\n"),
+                    originalContent: existing.content,
                     proposedContent: "",
                     status: "pending"
                   });
-                  for (const df of folderFiles) {
-                    ledger.recordFileDelete(df, rationale);
-                  }
+                  ledger.recordFileDelete(rawPath, rationale);
                   lastVerifyAfterFinalEdit = false;
-                  pushTrace("delete_file_or_folder", `${buildMode ? "Deleted" : "Staged deletion"} ${rawPath}/ (${folderFiles.length} files)`);
+                  pushTrace("delete_file_or_folder", `${buildMode ? "Deleted" : "Staged deletion"} ${rawPath}`);
                   pushExecutionEvent({
                     category: "file",
                     status: buildMode ? "success" : "pending_approval",
                     tool: "delete_file_or_folder",
-                    title: `Delete folder ${rawPath}/ (${folderFiles.length} files)`,
+                    title: `Delete ${rawPath}`,
                     detail: rationale,
                     path: rawPath,
-                    proposalId
-                  });
-                  toolResult = {
-                    status: buildMode ? "applied" : "pending_user_permission",
                     proposalId,
-                    path: rawPath,
-                    affectedFiles: folderFiles.length
-                  };
-                }
-              }
-            }
-          } else if (canonicalTool === "rename_file_or_folder") {
-            const checkedOld = validateWorkspaceRelativePath(args.path);
-            const checkedNew = validateWorkspaceRelativePath(args.new_name);
-            if (!checkedOld.ok) {
-              toolResult = { error: `Invalid path: ${checkedOld.error}` };
-            } else if (!checkedNew.ok) {
-              toolResult = { error: `Invalid new_name: ${checkedNew.error}` };
-            } else {
-              const oldPath = checkedOld.path;
-              const newRaw = checkedNew.path;
-              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Rename ${oldPath} to ${newRaw}`;
-              const mergedNow = getMergedWorkspaceMap();
-              const hasExact = mergedNow.has(oldPath);
-              const hasPrefix = Array.from(mergedNow.keys()).some((k) => k.startsWith(`${oldPath}/`));
-              if (!hasExact && !hasPrefix) {
-                toolResult = { error: `Cannot rename missing file or folder: "${oldPath}".` };
-              } else {
-                const targetNewPath = !newRaw.includes("/") && oldPath.includes("/") ? `${oldPath.slice(0, oldPath.lastIndexOf("/"))}/${newRaw}` : newRaw;
-                const checkedTargetNew = validateWorkspaceRelativePath(targetNewPath);
-                if (!checkedTargetNew.ok) {
-                  toolResult = { error: `Invalid target path: ${checkedTargetNew.error}` };
-                } else {
-                  const proposalId = nextProposalId();
-                  proposals.push({
-                    id: proposalId,
-                    action: "rename",
-                    path: oldPath,
-                    newPath: checkedTargetNew.path,
-                    rationale,
-                    originalContent: oldPath,
-                    proposedContent: checkedTargetNew.path,
-                    status: "pending"
+                    deletions: existing.content.split("\n").length
                   });
-                  ledger.recordFileModify(checkedTargetNew.path, `Renamed from ${oldPath}`);
+                  toolResult = { status: buildMode ? "applied" : "pending_user_permission", proposalId, path: rawPath };
+                } else if (mergedMapNow.has(rawPath)) {
+                  const filtered = proposals.filter((p) => !(p.action === "create" && p.path === rawPath));
+                  proposals.splice(0, proposals.length, ...filtered);
+                  ledger.recordFileDelete(rawPath, rationale);
                   lastVerifyAfterFinalEdit = false;
-                  pushTrace("rename_file_or_folder", `${buildMode ? "Renamed" : "Staged rename"} ${oldPath} \u2192 ${checkedTargetNew.path}`);
+                  pushTrace("delete_file_or_folder", `Removed ${rawPath} from build workspace`);
                   pushExecutionEvent({
                     category: "file",
-                    status: buildMode ? "success" : "pending_approval",
-                    tool: "rename_file_or_folder",
-                    title: `Rename ${oldPath} -> ${checkedTargetNew.path}`,
+                    status: "success",
+                    tool: "delete_file_or_folder",
+                    title: `Delete ${rawPath}`,
                     detail: rationale,
-                    path: oldPath,
-                    newPath: checkedTargetNew.path,
-                    proposalId
+                    path: rawPath
                   });
-                  toolResult = {
-                    status: buildMode ? "applied" : "pending_user_permission",
-                    proposalId,
-                    oldPath,
-                    newPath: checkedTargetNew.path
-                  };
+                  toolResult = { status: buildMode ? "applied" : "removed_staged_file", path: rawPath };
+                } else {
+                  const folderFiles = Array.from(mergedMapNow.keys()).filter(
+                    (p) => p === rawPath || p.startsWith(`${rawPath}/`)
+                  );
+                  const folderMatch = getMergedWorkspaceFolders().some(
+                    (fld) => fld === rawPath || fld.startsWith(`${rawPath}/`)
+                  );
+                  if (folderFiles.length === 0 && !folderMatch) {
+                    toolResult = { error: `No file or folder found matching "${rawPath}".` };
+                  } else {
+                    const proposalId = nextProposalId();
+                    proposals.push({
+                      id: proposalId,
+                      action: "delete_bulk",
+                      path: rawPath,
+                      deleteScope: "folder",
+                      affectedCount: folderFiles.length,
+                      rationale,
+                      originalContent: folderFiles.slice(0, 30).join("\n"),
+                      proposedContent: "",
+                      status: "pending"
+                    });
+                    for (const df of folderFiles) {
+                      ledger.recordFileDelete(df, rationale);
+                    }
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace("delete_file_or_folder", `${buildMode ? "Deleted" : "Staged deletion"} ${rawPath}/ (${folderFiles.length} files)`);
+                    pushExecutionEvent({
+                      category: "file",
+                      status: buildMode ? "success" : "pending_approval",
+                      tool: "delete_file_or_folder",
+                      title: `Delete folder ${rawPath}/ (${folderFiles.length} files)`,
+                      detail: rationale,
+                      path: rawPath,
+                      proposalId
+                    });
+                    toolResult = {
+                      status: buildMode ? "applied" : "pending_user_permission",
+                      proposalId,
+                      path: rawPath,
+                      affectedFiles: folderFiles.length
+                    };
+                  }
                 }
               }
-            }
-          } else if (canonicalTool === "run_shell_command") {
-            const command = typeof args.command === "string" ? args.command.trim() : "";
-            const rawCwd = typeof args.working_directory === "string" ? args.working_directory.trim() : "";
-            const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : "";
-            const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : 25e3;
-            const checkedCwd = validateWorkspaceRelativePath(rawCwd, { allowEmpty: true, allowDotDir: true });
-            if (!command) {
-              toolResult = { error: "command cannot be empty." };
-            } else if (!checkedCwd.ok) {
-              toolResult = { error: `Invalid working_directory: ${checkedCwd.error}` };
-            } else {
-              const safeCwd = checkedCwd.path;
-              try {
-                const segments = parseCommandSegments(command);
-                const cwdAbs = safeCwd ? resolveConfinedWorkspacePath("/workspace", safeCwd) : "/workspace";
-                for (const seg of segments) {
-                  validateArgsForSandbox(seg.cmd, seg.args, "/workspace", cwdAbs);
-                }
-                const sensitivity = classifyCommandSensitivity(command);
-                const cmdDecision = classifyBuildModeCommand({
-                  buildMode,
-                  command,
-                  requiresApprovalInReviewMode: sensitivity.requiresApproval,
-                  reviewReason: sensitivity.reason
-                });
-                if (!cmdDecision.executeImmediately) {
-                  const proposalId = nextProposalId();
-                  proposals.push({
-                    id: proposalId,
-                    action: "command",
-                    path: safeCwd || workspace.name || ".",
-                    command,
-                    cwd: safeCwd,
-                    rationale: rationale || cmdDecision.reason,
-                    originalContent: "",
-                    proposedContent: command,
-                    status: "pending"
-                  });
-                  pushTrace("run_shell_command", `Staged command "${command}" for explicit user approval`);
-                  pushExecutionEvent({
-                    category: "command",
-                    status: "pending_approval",
-                    tool: "run_shell_command",
-                    title: `Command pending approval: ${command}`,
-                    detail: rationale || cmdDecision.reason,
-                    command,
-                    cwd: safeCwd || ".",
-                    proposalId
-                  });
-                  toolResult = {
-                    status: "pending_user_permission",
-                    proposalId,
-                    command,
-                    cwd: safeCwd || ".",
-                    requiresApproval: true,
-                    reason: cmdDecision.reason,
-                    message: "Command staged for explicit user approval before execution."
-                  };
+            } else if (canonicalTool === "rename_file_or_folder") {
+              const checkedOld = validateWorkspaceRelativePath(args.path);
+              const checkedNew = validateWorkspaceRelativePath(args.new_name);
+              if (!checkedOld.ok) {
+                toolResult = { error: `Invalid path: ${checkedOld.error}` };
+              } else if (!checkedNew.ok) {
+                toolResult = { error: `Invalid new_name: ${checkedNew.error}` };
+              } else {
+                const oldPath = checkedOld.path;
+                const newRaw = checkedNew.path;
+                const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Rename ${oldPath} to ${newRaw}`;
+                const mergedNow = getMergedWorkspaceMap();
+                const hasExact = mergedNow.has(oldPath);
+                const hasPrefix = Array.from(mergedNow.keys()).some((k) => k.startsWith(`${oldPath}/`));
+                if (!hasExact && !hasPrefix) {
+                  toolResult = { error: `Cannot rename missing file or folder: "${oldPath}".` };
                 } else {
-                  const mergedMap = getMergedWorkspaceMap();
-                  const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
-                  const execRes = await runWorkspaceCommand({
-                    sessionId: getAgentSandboxSid(),
-                    workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
-                    command,
-                    cwd: safeCwd,
-                    files: filesForRunner,
-                    folders: getMergedWorkspaceFolders(),
-                    timeoutMs
-                  });
-                  const combinedLog = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
-                  if (combinedLog) recentBuildLogs.push(combinedLog);
-                  latestDiagnostics = parseCompilerDiagnostics(combinedLog);
-                  const syncedProposals = syncSandboxCommandChangesToProposals({
-                    proposals,
-                    baseFilesMap: fileMap,
-                    updatedFiles: execRes.updatedFiles,
-                    deletedPaths: execRes.deletedPaths,
-                    createdFolders: execRes.createdFolders,
-                    buildMode: false,
-                    createProposalId: () => nextProposalId()
-                  });
-                  proposals.splice(0, proposals.length, ...syncedProposals);
-                  ledger.setStage("build");
-                  ledger.recordCommandRun(
-                    command,
-                    safeCwd || ".",
-                    execRes.exitCode,
-                    combinedLog ? combinedLog.slice(0, 200) : `Exit code ${execRes.exitCode}`
-                  );
-                  const isTestCmd = /\b(test|vitest|jest|unittest|pytest|node\s+--test)\b/i.test(command);
-                  const isBuildCmd = /\b(build|tsc|eslint|lint|node\s+-c|py_compile|vite|javac|gcc|g\+\+)\b/i.test(
-                    command
-                  );
-                  if (execRes.exitCode !== 0) {
-                    buildFailureLoops++;
-                    lastVerifyPassed = false;
+                  const targetNewPath = !newRaw.includes("/") && oldPath.includes("/") ? `${oldPath.slice(0, oldPath.lastIndexOf("/"))}/${newRaw}` : newRaw;
+                  const checkedTargetNew = validateWorkspaceRelativePath(targetNewPath);
+                  if (!checkedTargetNew.ok) {
+                    toolResult = { error: `Invalid target path: ${checkedTargetNew.error}` };
                   } else {
-                    if (sensitivity.requiresApproval && (isTestCmd || isBuildCmd)) {
-                      lastVerifyPassed = true;
-                      lastVerifyAfterFinalEdit = true;
-                    }
-                  }
-                  let cmdProposalId;
-                  if (sensitivity.requiresApproval) {
-                    cmdProposalId = nextProposalId();
+                    const proposalId = nextProposalId();
                     proposals.push({
-                      id: cmdProposalId,
+                      id: proposalId,
+                      action: "rename",
+                      path: oldPath,
+                      newPath: checkedTargetNew.path,
+                      rationale,
+                      originalContent: oldPath,
+                      proposedContent: checkedTargetNew.path,
+                      status: "pending"
+                    });
+                    ledger.recordFileModify(checkedTargetNew.path, `Renamed from ${oldPath}`);
+                    lastVerifyAfterFinalEdit = false;
+                    pushTrace("rename_file_or_folder", `${buildMode ? "Renamed" : "Staged rename"} ${oldPath} \u2192 ${checkedTargetNew.path}`);
+                    pushExecutionEvent({
+                      category: "file",
+                      status: buildMode ? "success" : "pending_approval",
+                      tool: "rename_file_or_folder",
+                      title: `Rename ${oldPath} -> ${checkedTargetNew.path}`,
+                      detail: rationale,
+                      path: oldPath,
+                      newPath: checkedTargetNew.path,
+                      proposalId
+                    });
+                    toolResult = {
+                      status: buildMode ? "applied" : "pending_user_permission",
+                      proposalId,
+                      oldPath,
+                      newPath: checkedTargetNew.path
+                    };
+                  }
+                }
+              }
+            } else if (canonicalTool === "run_shell_command") {
+              const command = typeof args.command === "string" ? args.command.trim() : "";
+              const rawCwd = typeof args.working_directory === "string" ? args.working_directory.trim() : "";
+              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : "";
+              const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : 25e3;
+              const checkedCwd = validateWorkspaceRelativePath(rawCwd, { allowEmpty: true, allowDotDir: true });
+              if (!command) {
+                toolResult = { error: "command cannot be empty." };
+              } else if (!checkedCwd.ok) {
+                toolResult = { error: `Invalid working_directory: ${checkedCwd.error}` };
+              } else {
+                const safeCwd = checkedCwd.path;
+                try {
+                  const segments = parseCommandSegments(command);
+                  const cwdAbs = safeCwd ? resolveConfinedWorkspacePath("/workspace", safeCwd) : "/workspace";
+                  for (const seg of segments) {
+                    validateArgsForSandbox(seg.cmd, seg.args, "/workspace", cwdAbs);
+                  }
+                  const sensitivity = classifyCommandSensitivity(command);
+                  const cmdDecision = classifyBuildModeCommand({
+                    buildMode,
+                    command,
+                    requiresApprovalInReviewMode: sensitivity.requiresApproval,
+                    reviewReason: sensitivity.reason
+                  });
+                  if (!cmdDecision.executeImmediately) {
+                    const proposalId = nextProposalId();
+                    proposals.push({
+                      id: proposalId,
                       action: "command",
                       path: safeCwd || workspace.name || ".",
                       command,
@@ -14252,158 +16591,181 @@ ${ledger.toContextSnapshot()}`;
                       rationale: rationale || cmdDecision.reason,
                       originalContent: "",
                       proposedContent: command,
-                      commandOutput: combinedLog || `(exit code ${execRes.exitCode})`,
-                      commandExitCode: execRes.exitCode,
-                      status: "approved"
+                      status: "pending"
                     });
+                    pushTrace("run_shell_command", `Staged command "${command}" for explicit user approval`);
+                    pushExecutionEvent({
+                      category: "command",
+                      status: "pending_approval",
+                      tool: "run_shell_command",
+                      title: `Command pending approval: ${command}`,
+                      detail: rationale || cmdDecision.reason,
+                      command,
+                      cwd: safeCwd || ".",
+                      proposalId
+                    });
+                    toolResult = {
+                      status: "pending_user_permission",
+                      proposalId,
+                      command,
+                      cwd: safeCwd || ".",
+                      requiresApproval: true,
+                      reason: cmdDecision.reason,
+                      message: "Command staged for explicit user approval before execution."
+                    };
+                  } else {
+                    const mergedMap = getMergedWorkspaceMap();
+                    const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
+                    const execRes = await runWorkspaceCommand({
+                      sessionId: getAgentSandboxSid(),
+                      workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
+                      command,
+                      cwd: safeCwd,
+                      files: filesForRunner,
+                      folders: getMergedWorkspaceFolders(),
+                      timeoutMs
+                    });
+                    const combinedLog = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
+                    if (combinedLog) recentBuildLogs.push(combinedLog);
+                    latestDiagnostics = parseCompilerDiagnostics(combinedLog);
+                    const syncedProposals = syncSandboxCommandChangesToProposals({
+                      proposals,
+                      baseFilesMap: fileMap,
+                      updatedFiles: execRes.updatedFiles,
+                      deletedPaths: execRes.deletedPaths,
+                      createdFolders: execRes.createdFolders,
+                      buildMode: false,
+                      createProposalId: () => nextProposalId()
+                    });
+                    proposals.splice(0, proposals.length, ...syncedProposals);
+                    ledger.setStage("build");
+                    ledger.recordCommandRun(
+                      command,
+                      safeCwd || ".",
+                      execRes.exitCode,
+                      combinedLog ? combinedLog.slice(0, 200) : `Exit code ${execRes.exitCode}`
+                    );
+                    const isTestCmd = /\b(test|vitest|jest|unittest|pytest|node\s+--test)\b/i.test(command);
+                    const isBuildCmd = /\b(build|tsc|eslint|lint|node\s+-c|py_compile|vite|javac|gcc|g\+\+)\b/i.test(
+                      command
+                    );
+                    if (execRes.exitCode !== 0) {
+                      buildFailureLoops++;
+                      lastVerifyPassed = false;
+                    } else {
+                      if (sensitivity.requiresApproval && (isTestCmd || isBuildCmd)) {
+                        lastVerifyPassed = true;
+                        lastVerifyAfterFinalEdit = true;
+                      }
+                    }
+                    let cmdProposalId;
+                    if (sensitivity.requiresApproval) {
+                      cmdProposalId = nextProposalId();
+                      proposals.push({
+                        id: cmdProposalId,
+                        action: "command",
+                        path: safeCwd || workspace.name || ".",
+                        command,
+                        cwd: safeCwd,
+                        rationale: rationale || cmdDecision.reason,
+                        originalContent: "",
+                        proposedContent: command,
+                        commandOutput: combinedLog || `(exit code ${execRes.exitCode})`,
+                        commandExitCode: execRes.exitCode,
+                        status: "approved"
+                      });
+                    }
+                    pushTrace(
+                      "run_shell_command",
+                      `Ran "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? "" : " \u2014 failed"}`
+                    );
+                    const errDiag = execRes.exitCode !== 0 ? classifyExecutionError(combinedLog, command) : null;
+                    pushExecutionEvent({
+                      category: isTestCmd ? "test" : isBuildCmd ? "build" : "command",
+                      status: execRes.exitCode === 0 ? "success" : "error",
+                      tool: "run_shell_command",
+                      title: command,
+                      detail: execRes.exitCode === 0 ? `Exited cleanly (0)` : errDiag?.recoveryHint || `Failed with exit code ${execRes.exitCode}`,
+                      command,
+                      cwd: safeCwd || ".",
+                      exitCode: execRes.exitCode,
+                      output: combinedLog || `(exit code ${execRes.exitCode})`,
+                      diagnostics: latestDiagnostics,
+                      proposalId: cmdProposalId
+                    });
+                    toolResult = {
+                      exitCode: execRes.exitCode,
+                      stdout: execRes.stdout,
+                      stderr: execRes.stderr,
+                      updatedFilesCount: execRes.updatedFiles.length,
+                      createdFoldersCount: execRes.createdFolders.length,
+                      diagnosticsCount: latestDiagnostics.length,
+                      errorDiagnosis: errDiag,
+                      retryAttemptsRemaining: Math.max(0, 5 - buildFailureLoops)
+                    };
                   }
-                  pushTrace(
-                    "run_shell_command",
-                    `Ran "${command}" (exit ${execRes.exitCode})${execRes.exitCode === 0 ? "" : " \u2014 failed"}`
-                  );
-                  const errDiag = execRes.exitCode !== 0 ? classifyExecutionError(combinedLog, command) : null;
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  recentBuildLogs.push(msg);
+                  latestDiagnostics = parseCompilerDiagnostics(msg);
+                  buildFailureLoops++;
+                  ledger.recordCommandRun(command, safeCwd || ".", 1, msg);
                   pushExecutionEvent({
-                    category: isTestCmd ? "test" : isBuildCmd ? "build" : "command",
-                    status: execRes.exitCode === 0 ? "success" : "error",
+                    category: "command",
+                    status: "error",
                     tool: "run_shell_command",
                     title: command,
-                    detail: execRes.exitCode === 0 ? `Exited cleanly (0)` : errDiag?.recoveryHint || `Failed with exit code ${execRes.exitCode}`,
+                    detail: msg,
                     command,
                     cwd: safeCwd || ".",
-                    exitCode: execRes.exitCode,
-                    output: combinedLog || `(exit code ${execRes.exitCode})`,
-                    diagnostics: latestDiagnostics,
-                    proposalId: cmdProposalId
+                    exitCode: 1,
+                    output: msg,
+                    diagnostics: latestDiagnostics
                   });
                   toolResult = {
-                    exitCode: execRes.exitCode,
-                    stdout: execRes.stdout,
-                    stderr: execRes.stderr,
-                    updatedFilesCount: execRes.updatedFiles.length,
-                    createdFoldersCount: execRes.createdFolders.length,
-                    diagnosticsCount: latestDiagnostics.length,
-                    errorDiagnosis: errDiag,
-                    retryAttemptsRemaining: Math.max(0, 5 - buildFailureLoops)
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: msg,
+                    error: msg,
+                    errorDiagnosis: classifyExecutionError(msg, command)
                   };
                 }
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                recentBuildLogs.push(msg);
-                latestDiagnostics = parseCompilerDiagnostics(msg);
-                buildFailureLoops++;
-                ledger.recordCommandRun(command, safeCwd || ".", 1, msg);
-                pushExecutionEvent({
-                  category: "command",
-                  status: "error",
-                  tool: "run_shell_command",
-                  title: command,
-                  detail: msg,
-                  command,
-                  cwd: safeCwd || ".",
-                  exitCode: 1,
-                  output: msg,
-                  diagnostics: latestDiagnostics
-                });
-                toolResult = {
-                  exitCode: 1,
-                  stdout: "",
-                  stderr: msg,
-                  error: msg,
-                  errorDiagnosis: classifyExecutionError(msg, command)
-                };
               }
-            }
-          } else if (canonicalTool === "get_compiler_diagnostics") {
-            const joinedLogs = recentBuildLogs.slice(-5).join("\n");
-            latestDiagnostics = parseCompilerDiagnostics(joinedLogs);
-            pushTrace("get_compiler_diagnostics", `Parsed ${latestDiagnostics.length} compiler diagnostic(s)`);
-            pushExecutionEvent({
-              category: "diagnostic",
-              status: latestDiagnostics.length > 0 ? "error" : "success",
-              tool: "get_compiler_diagnostics",
-              title: `Compiler & build diagnostics (${latestDiagnostics.length})`,
-              detail: latestDiagnostics.length > 0 ? latestDiagnostics[0].error_message : "No compiler errors found in recent logs",
-              output: joinedLogs.slice(-2500),
-              diagnostics: latestDiagnostics
-            });
-            toolResult = {
-              diagnostics: latestDiagnostics,
-              recentLogTail: joinedLogs.slice(-2500),
-              retryAttemptsUsed: buildFailureLoops,
-              maxRetries: 5
-            };
-          } else if (canonicalTool === "run_automated_tests") {
-            const mergedMap = getMergedWorkspaceMap();
-            const explicitCmd = typeof args.test_command === "string" ? args.test_command.trim() : "";
-            const hasPyTests = Array.from(mergedMap.keys()).some((k) => /test.*\.py$/i.test(k));
-            const inferredCmd = explicitCmd || (hasPyTests ? "python3 -m unittest" : "node --test");
-            const cmdSens = explicitCmd ? classifyCommandSensitivity(explicitCmd) : { requiresApproval: false, reason: "" };
-            const buildTestAllowed = !explicitCmd || isAllowedAutomatedTestCommand(explicitCmd) || buildMode && classifyBuildModeCommand({
-              buildMode,
-              command: explicitCmd,
-              requiresApprovalInReviewMode: cmdSens.requiresApproval,
-              reviewReason: cmdSens.reason
-            }).executeImmediately;
-            if (!buildTestAllowed) {
+            } else if (canonicalTool === "get_compiler_diagnostics") {
+              const joinedLogs = recentBuildLogs.slice(-5).join("\n");
+              latestDiagnostics = parseCompilerDiagnostics(joinedLogs);
+              pushTrace("get_compiler_diagnostics", `Parsed ${latestDiagnostics.length} compiler diagnostic(s)`);
+              pushExecutionEvent({
+                category: "diagnostic",
+                status: latestDiagnostics.length > 0 ? "error" : "success",
+                tool: "get_compiler_diagnostics",
+                title: `Compiler & build diagnostics (${latestDiagnostics.length})`,
+                detail: latestDiagnostics.length > 0 ? latestDiagnostics[0].error_message : "No compiler errors found in recent logs",
+                output: joinedLogs.slice(-2500),
+                diagnostics: latestDiagnostics
+              });
               toolResult = {
-                passed: false,
-                command: explicitCmd,
-                exitCode: 1,
-                output: "Custom shell commands are not permitted in run_automated_tests. Stage custom commands with run_shell_command for user approval."
+                diagnostics: latestDiagnostics,
+                recentLogTail: joinedLogs.slice(-2500),
+                retryAttemptsUsed: buildFailureLoops,
+                maxRetries: 5
               };
-            } else {
-              const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
-              try {
-                const execRes = await runWorkspaceCommand({
-                  sessionId: getAgentSandboxSid(),
-                  workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
-                  command: inferredCmd,
-                  cwd: "",
-                  files: filesForRunner,
-                  folders: getMergedWorkspaceFolders(),
-                  timeoutMs: 3e4
-                });
-                const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
-                if (combined) recentBuildLogs.push(combined);
-                latestDiagnostics = parseCompilerDiagnostics(combined);
-                ledger.setStage("test");
-                ledger.recordTestRun(
-                  inferredCmd,
-                  execRes.exitCode === 0,
-                  combined.slice(0, 240) || `Exit code ${execRes.exitCode}`
-                );
-                if (execRes.exitCode !== 0) {
-                  buildFailureLoops++;
-                  lastVerifyPassed = false;
-                } else {
-                  lastVerifyPassed = true;
-                  lastVerifyAfterFinalEdit = true;
+            } else if (canonicalTool === "run_automated_tests") {
+              const mergedMap = getMergedWorkspaceMap();
+              const explicitCmd = typeof args.test_command === "string" ? args.test_command.trim() : "";
+              const hasPyTests = Array.from(mergedMap.keys()).some((k) => /test.*\.py$/i.test(k));
+              const inferredCmd = explicitCmd || (hasPyTests ? "python3 -m unittest" : "node --test");
+              let cmdSens = { requiresApproval: false, reason: "" };
+              let cmdParseError = null;
+              if (explicitCmd) {
+                try {
+                  cmdSens = classifyCommandSensitivity(explicitCmd);
+                } catch (err) {
+                  cmdParseError = err instanceof Error ? err.message : String(err);
                 }
-                pushTrace(
-                  "run_automated_tests",
-                  `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? "passed" : `failed (exit ${execRes.exitCode})`}`
-                );
-                pushExecutionEvent({
-                  category: "test",
-                  status: execRes.exitCode === 0 ? "success" : "error",
-                  tool: "run_automated_tests",
-                  title: `Run tests: ${inferredCmd}`,
-                  detail: execRes.exitCode === 0 ? "All tests passed" : `Tests failed (exit ${execRes.exitCode})`,
-                  command: inferredCmd,
-                  cwd: ".",
-                  exitCode: execRes.exitCode,
-                  output: combined || `(exit code ${execRes.exitCode})`,
-                  diagnostics: latestDiagnostics
-                });
-                toolResult = {
-                  passed: execRes.exitCode === 0,
-                  command: inferredCmd,
-                  exitCode: execRes.exitCode,
-                  output: combined,
-                  diagnostics: latestDiagnostics
-                };
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
+              }
+              if (cmdParseError) {
+                const msg = `${cmdParseError} Use a simple test command or ";" / "&&" chaining without "|" or backticks.`;
                 buildFailureLoops++;
                 lastVerifyPassed = false;
                 ledger.recordTestRun(inferredCmd, false, msg);
@@ -14418,454 +16780,458 @@ ${ledger.toContextSnapshot()}`;
                   exitCode: 1,
                   output: msg
                 });
-                toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
+                toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg, error: msg };
+              } else {
+                const buildTestAllowed = !explicitCmd || isAllowedAutomatedTestCommand(explicitCmd) || buildMode && classifyBuildModeCommand({
+                  buildMode,
+                  command: explicitCmd,
+                  requiresApprovalInReviewMode: cmdSens.requiresApproval,
+                  reviewReason: cmdSens.reason
+                }).executeImmediately;
+                if (!buildTestAllowed) {
+                  toolResult = {
+                    passed: false,
+                    command: explicitCmd,
+                    exitCode: 1,
+                    output: "Custom shell commands are not permitted in run_automated_tests. Stage custom commands with run_shell_command for user approval."
+                  };
+                } else {
+                  const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
+                  try {
+                    const execRes = await runWorkspaceCommand({
+                      sessionId: getAgentSandboxSid(),
+                      workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
+                      command: inferredCmd,
+                      cwd: "",
+                      files: filesForRunner,
+                      folders: getMergedWorkspaceFolders(),
+                      timeoutMs: 3e4
+                    });
+                    const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
+                    if (combined) recentBuildLogs.push(combined);
+                    latestDiagnostics = parseCompilerDiagnostics(combined);
+                    ledger.setStage("test");
+                    ledger.recordTestRun(
+                      inferredCmd,
+                      execRes.exitCode === 0,
+                      combined.slice(0, 240) || `Exit code ${execRes.exitCode}`
+                    );
+                    if (execRes.exitCode !== 0) {
+                      buildFailureLoops++;
+                      lastVerifyPassed = false;
+                    } else {
+                      lastVerifyPassed = true;
+                      lastVerifyAfterFinalEdit = true;
+                    }
+                    pushTrace(
+                      "run_automated_tests",
+                      `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? "passed" : `failed (exit ${execRes.exitCode})`}`
+                    );
+                    pushExecutionEvent({
+                      category: "test",
+                      status: execRes.exitCode === 0 ? "success" : "error",
+                      tool: "run_automated_tests",
+                      title: `Run tests: ${inferredCmd}`,
+                      detail: execRes.exitCode === 0 ? "All tests passed" : `Tests failed (exit ${execRes.exitCode})`,
+                      command: inferredCmd,
+                      cwd: ".",
+                      exitCode: execRes.exitCode,
+                      output: combined || `(exit code ${execRes.exitCode})`,
+                      diagnostics: latestDiagnostics
+                    });
+                    toolResult = {
+                      passed: execRes.exitCode === 0,
+                      command: inferredCmd,
+                      exitCode: execRes.exitCode,
+                      output: combined,
+                      diagnostics: latestDiagnostics
+                    };
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    buildFailureLoops++;
+                    lastVerifyPassed = false;
+                    ledger.recordTestRun(inferredCmd, false, msg);
+                    pushExecutionEvent({
+                      category: "test",
+                      status: "error",
+                      tool: "run_automated_tests",
+                      title: `Run tests: ${inferredCmd}`,
+                      detail: msg,
+                      command: inferredCmd,
+                      cwd: ".",
+                      exitCode: 1,
+                      output: msg
+                    });
+                    toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
+                  }
+                }
               }
-            }
-          } else if (canonicalTool === "launch_application") {
-            const startCommand = typeof args.start_command === "string" ? args.start_command : void 0;
-            const entryHtmlPath = typeof args.entry_html_path === "string" ? args.entry_html_path : void 0;
-            const healthPath = typeof args.health_path === "string" ? args.health_path : void 0;
-            const launchRes = await launchWorkspaceApplication({
-              ownerSid: req.hceSession.sid,
-              sandboxSessionId: getAgentSandboxSid(),
-              workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
-              filesMap: getMergedWorkspaceMap(),
-              folders: getMergedWorkspaceFolders(),
-              startCommand,
-              entryHtmlPath,
-              healthPath
-            });
-            ledger.setStage("visual_inspect");
-            if (launchRes.ok && launchRes.url) {
-              lastLaunchedUrl = launchRes.url;
-              ledger.markCompletionFlag("launched");
-              ledger.recordCommandRun(
-                `launch_application (${launchRes.commandLabel})`,
-                ".",
-                0,
-                `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`
-              );
-              pushTrace("launch_application", `App running at ${launchRes.url} (${launchRes.commandLabel})`);
-              pushExecutionEvent({
-                category: "build",
-                status: "success",
-                tool: "launch_application",
-                title: `Launch application (${launchRes.commandLabel})`,
-                detail: `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`,
-                command: launchRes.commandLabel
-              });
-            } else {
-              ledger.recordError("runtime_error", launchRes.error || "App launch failed");
-              pushTrace("launch_application", `App launch failed: ${launchRes.error}`);
-              pushExecutionEvent({
-                category: "build",
-                status: "error",
-                tool: "launch_application",
-                title: "Launch application failed",
-                detail: launchRes.error || "App launch failed",
-                output: launchRes.error
-              });
-            }
-            toolResult = launchRes;
-          } else if (canonicalTool === "open_application_preview") {
-            const merged = getMergedWorkspaceMap();
-            const requestedEntry = typeof args.entry_path === "string" ? args.entry_path.replace(/^\/+/, "") : "";
-            const entryPath = (requestedEntry && merged.has(requestedEntry) ? requestedEntry : "") || ["dist/index.html", "index.html", "public/index.html", "web/index.html"].find((p) => merged.has(p)) || Array.from(merged.keys()).find((p) => p.toLowerCase().endsWith(".html")) || "";
-            if (!entryPath) {
-              toolResult = { ok: false, error: "No HTML entry file found in workspace to open preview." };
-            } else {
-              prunePreviewSessions();
-              const previewId = crypto6.randomBytes(12).toString("hex");
-              previewSessions.set(previewId, {
-                id: previewId,
+            } else if (canonicalTool === "launch_application") {
+              const startCommand = typeof args.start_command === "string" ? args.start_command : void 0;
+              const entryHtmlPath = typeof args.entry_html_path === "string" ? args.entry_html_path : void 0;
+              const healthPath = typeof args.health_path === "string" ? args.health_path : void 0;
+              const launchRes = await launchWorkspaceApplication({
                 ownerSid: req.hceSession.sid,
-                files: new Map(merged),
-                updatedAt: Date.now()
+                sandboxSessionId: getAgentSandboxSid(),
+                workspaceName: suggestedWorkspaceName || workspace.name || "workspace",
+                filesMap: getMergedWorkspaceMap(),
+                folders: getMergedWorkspaceFolders(),
+                startCommand,
+                entryHtmlPath,
+                healthPath
               });
-              const pt = issueScopedToken({
-                typ: "preview",
-                sid: req.hceSession.sid,
-                previewId
-              });
-              const previewUrl = `/api/preview/s/${previewId}/${entryPath.split("/").map(encodeURIComponent).join("/")}?pt=${encodeURIComponent(pt)}`;
-              const fullLocalUrl = `http://127.0.0.1:${actualPortForTool()}${previewUrl}`;
-              lastLaunchedUrl = fullLocalUrl;
               ledger.setStage("visual_inspect");
-              pushTrace("open_application_preview", `Synced ${merged.size} files to live preview (${entryPath})`);
-              pushExecutionEvent({
-                category: "build",
-                status: "success",
-                tool: "open_application_preview",
-                title: `Open live preview (${entryPath})`,
-                detail: `Synced ${merged.size} workspace files`,
-                path: entryPath
-              });
-              toolResult = {
-                ok: true,
-                previewId,
+              if (launchRes.ok && launchRes.url) {
+                lastLaunchedUrl = launchRes.url;
+                ledger.markCompletionFlag("launched");
+                ledger.recordCommandRun(
+                  `launch_application (${launchRes.commandLabel})`,
+                  ".",
+                  0,
+                  `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`
+                );
+                pushTrace("launch_application", `App running at ${launchRes.url} (${launchRes.commandLabel})`);
+                pushExecutionEvent({
+                  category: "build",
+                  status: "success",
+                  tool: "launch_application",
+                  title: `Launch application (${launchRes.commandLabel})`,
+                  detail: `HTTP ${launchRes.httpStatus ?? 200} ready at ${launchRes.url}`,
+                  command: launchRes.commandLabel
+                });
+              } else {
+                ledger.recordError("runtime_error", launchRes.error || "App launch failed");
+                pushTrace("launch_application", `App launch failed: ${launchRes.error}`);
+                pushExecutionEvent({
+                  category: "build",
+                  status: "error",
+                  tool: "launch_application",
+                  title: "Launch application failed",
+                  detail: launchRes.error || "App launch failed",
+                  output: launchRes.error
+                });
+              }
+              toolResult = launchRes;
+            } else if (canonicalTool === "open_application_preview") {
+              const merged = getMergedWorkspaceMap();
+              const requestedEntry = typeof args.entry_path === "string" ? args.entry_path.replace(/^\/+/, "") : "";
+              const entryPath = (requestedEntry && merged.has(requestedEntry) ? requestedEntry : "") || ["dist/index.html", "index.html", "public/index.html", "web/index.html"].find((p) => merged.has(p)) || Array.from(merged.keys()).find((p) => p.toLowerCase().endsWith(".html")) || "";
+              if (!entryPath) {
+                toolResult = { ok: false, error: "No HTML entry file found in workspace to open preview." };
+              } else {
+                prunePreviewSessions();
+                const previewId = crypto7.randomBytes(12).toString("hex");
+                previewSessions.set(previewId, {
+                  id: previewId,
+                  ownerSid: req.hceSession.sid,
+                  files: new Map(merged),
+                  updatedAt: Date.now()
+                });
+                const pt = issueScopedToken({
+                  typ: "preview",
+                  sid: req.hceSession.sid,
+                  previewId
+                });
+                const previewUrl = `/api/preview/s/${previewId}/${entryPath.split("/").map(encodeURIComponent).join("/")}?pt=${encodeURIComponent(pt)}`;
+                const fullLocalUrl = `http://127.0.0.1:${actualPortForTool()}${previewUrl}`;
+                lastLaunchedUrl = fullLocalUrl;
+                ledger.setStage("visual_inspect");
+                pushTrace("open_application_preview", `Synced ${merged.size} files to live preview (${entryPath})`);
+                pushExecutionEvent({
+                  category: "build",
+                  status: "success",
+                  tool: "open_application_preview",
+                  title: `Open live preview (${entryPath})`,
+                  detail: `Synced ${merged.size} workspace files`,
+                  path: entryPath
+                });
+                toolResult = {
+                  ok: true,
+                  previewId,
+                  entryPath,
+                  previewUrl,
+                  localUrl: fullLocalUrl,
+                  fileCount: merged.size
+                };
+              }
+            } else if (canonicalTool === "capture_viewport_screenshot" || canonicalTool === "capture_full_page_screenshot" || canonicalTool === "capture_ui_screenshot") {
+              const fullPage = canonicalTool === "capture_full_page_screenshot";
+              const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
+              const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
+              const vw = typeof args.viewport_width === "number" ? args.viewport_width : fullPage ? 1440 : 1280;
+              const vh = typeof args.viewport_height === "number" ? args.viewport_height : fullPage ? 900 : 800;
+              const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : `${fullPage ? "Full page" : "Viewport"} (${vw}x${vh})`;
+              const waitForSelector = typeof args.wait_for_selector === "string" ? args.wait_for_selector.trim() : void 0;
+              const cap = await captureApplicationScreenshot({
+                ownerSid: req.hceSession.sid,
+                targetUrl,
+                filesMap: getMergedWorkspaceMap(),
                 entryPath,
-                previewUrl,
-                localUrl: fullLocalUrl,
-                fileCount: merged.size
-              };
-            }
-          } else if (canonicalTool === "capture_viewport_screenshot" || canonicalTool === "capture_full_page_screenshot" || canonicalTool === "capture_ui_screenshot") {
-            const fullPage = canonicalTool === "capture_full_page_screenshot";
-            const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
-            const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
-            const vw = typeof args.viewport_width === "number" ? args.viewport_width : fullPage ? 1440 : 1280;
-            const vh = typeof args.viewport_height === "number" ? args.viewport_height : fullPage ? 900 : 800;
-            const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : `${fullPage ? "Full page" : "Viewport"} (${vw}x${vh})`;
-            const waitForSelector = typeof args.wait_for_selector === "string" ? args.wait_for_selector.trim() : void 0;
-            const cap = await captureApplicationScreenshot({
-              ownerSid: req.hceSession.sid,
-              targetUrl,
-              filesMap: getMergedWorkspaceMap(),
-              entryPath,
-              serverPort: actualPortForTool(),
-              viewportWidth: vw,
-              viewportHeight: vh,
-              fullPage,
-              label,
-              waitForSelector
-            });
-            ledger.setStage("visual_inspect");
-            if (cap.captured && cap.artifact && cap.pngBuffer) {
-              recordScreenshotArtifact(cap.artifact);
-              multimodalFollowUpParts.push({
-                inlineData: { mimeType: "image/png", data: cap.pngBuffer.toString("base64") }
+                serverPort: actualPortForTool(),
+                viewportWidth: vw,
+                viewportHeight: vh,
+                fullPage,
+                label,
+                waitForSelector
               });
-              multimodalFollowUpParts.push({
-                text: `Captured screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}, ${cap.entryPath}). Call inspect_screenshot(shot_id="${cap.artifact.shotId}") to verify visual quality and resolve any defects.`
-              });
-            }
-            const telemetryDefects = deriveTelemetryDefects(cap.telemetry);
-            pushTrace(
-              canonicalTool,
-              cap.captured && cap.artifact ? `Captured ${cap.width}x${cap.height} (${cap.artifact.shotId})${telemetryDefects.length > 0 ? ` \u2014 ${telemetryDefects.length} DOM defect(s)` : ""}` : `Capture failed (${cap.error || "browser unavailable"})`
-            );
-            pushExecutionEvent({
-              category: "screenshot",
-              status: cap.captured ? "success" : "error",
-              tool: canonicalTool,
-              title: cap.captured ? `Screenshot ${label}` : `Screenshot capture failed`,
-              detail: cap.captured ? `${cap.width}x${cap.height} \xB7 ${telemetryDefects.length} DOM issue(s)` : cap.error || "Browser unavailable"
-            });
-            toolResult = {
-              captured: cap.captured,
-              shotId: cap.artifact?.shotId,
-              screenshotUrl: cap.artifact?.url,
-              entryPath: cap.entryPath,
-              width: cap.width,
-              height: cap.height,
-              fullPage,
-              telemetry: cap.telemetry,
-              telemetryDefects,
-              layoutAudit: cap.layoutAudit,
-              error: cap.error
-            };
-          } else if (canonicalTool === "capture_responsive_screenshots") {
-            const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
-            const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
-            const fullPage = args.full_page !== false;
-            const labelPrefix = typeof args.label_prefix === "string" ? args.label_prefix.trim() : void 0;
-            const suite = await captureResponsiveSuite({
-              ownerSid: req.hceSession.sid,
-              targetUrl,
-              filesMap: getMergedWorkspaceMap(),
-              entryPath,
-              serverPort: actualPortForTool(),
-              fullPage,
-              labelPrefix
-            });
-            ledger.setStage("visual_inspect");
-            const shotSummaries = [];
-            for (const cap of suite.captures) {
+              ledger.setStage("visual_inspect");
               if (cap.captured && cap.artifact && cap.pngBuffer) {
                 recordScreenshotArtifact(cap.artifact);
                 multimodalFollowUpParts.push({
                   inlineData: { mimeType: "image/png", data: cap.pngBuffer.toString("base64") }
                 });
                 multimodalFollowUpParts.push({
-                  text: `Responsive ${cap.artifact.viewportLabel} screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}).`
-                });
-                shotSummaries.push({
-                  shotId: cap.artifact.shotId,
-                  viewport: cap.artifact.viewportLabel,
-                  width: cap.width,
-                  height: cap.height,
-                  url: cap.artifact.url,
-                  defects: deriveTelemetryDefects(cap.telemetry)
+                  text: `Captured screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}, ${cap.entryPath}). Call inspect_screenshot(shot_id="${cap.artifact.shotId}") to verify visual quality and resolve any defects.`
                 });
               }
-            }
-            pushTrace(
-              "capture_responsive_screenshots",
-              suite.ok ? `Captured ${shotSummaries.length} responsive screenshots (desktop, tablet, mobile)` : `Responsive capture failed: ${suite.error || "browser unavailable"}`
-            );
-            pushExecutionEvent({
-              category: "screenshot",
-              status: suite.ok ? "success" : "error",
-              tool: "capture_responsive_screenshots",
-              title: `Responsive screenshots (${shotSummaries.length})`,
-              detail: suite.ok ? "Desktop, tablet, and mobile captured" : suite.error || "Capture failed"
-            });
-            toolResult = {
-              ok: suite.ok,
-              shots: shotSummaries,
-              error: suite.error
-            };
-          } else if (canonicalTool === "inspect_screenshot") {
-            const shotId = typeof args.shot_id === "string" ? args.shot_id.trim() : "";
-            const question = typeof args.question === "string" ? args.question.trim() : void 0;
-            const visRes = await inspectScreenshotWithVision({
-              shotId,
-              ownerSid: req.hceSession.sid,
-              question,
-              aiClient: ai
-            });
-            ledger.setStage("visual_inspect");
-            if (visRes.artifact) {
-              const latestArt = getCapturedScreenshot(shotId);
-              if (latestArt) recordScreenshotArtifact(latestArt);
-            }
-            if (visRes.pngBuffer) {
-              multimodalFollowUpParts.push({
-                inlineData: { mimeType: "image/png", data: visRes.pngBuffer.toString("base64") }
-              });
-              multimodalFollowUpParts.push({
-                text: `Visual inspection of ${shotId}: verdict=${visRes.inspection.verdict}. ${visRes.inspection.summary}`
-              });
-            }
-            if (visRes.inspection.verdict !== "inspection_unavailable") {
-              ledger.recordVisionInspection(
-                shotId,
-                visRes.inspection.summary,
-                visRes.inspection.defects,
-                visRes.inspection.verdict === "passed" ? "pass" : "needs_fix"
+              const telemetryDefects = deriveTelemetryDefects(cap.telemetry);
+              pushTrace(
+                canonicalTool,
+                cap.captured && cap.artifact ? `Captured ${cap.width}x${cap.height} (${cap.artifact.shotId})${telemetryDefects.length > 0 ? ` \u2014 ${telemetryDefects.length} DOM defect(s)` : ""}` : `Capture failed (${cap.error || "browser unavailable"})`
               );
-            } else if (visRes.inspection.defects.length > 0) {
-              ledger.recordError("visual_defect", `${shotId}: ${visRes.inspection.defects.join("; ")}`);
-            }
-            pushTrace(
-              "inspect_screenshot",
-              `Inspected ${shotId}: ${visRes.inspection.verdict} (${visRes.inspection.defects.length} defect(s))`
-            );
-            pushExecutionEvent({
-              category: "screenshot",
-              status: visRes.inspection.verdict === "defects_found" ? "error" : "success",
-              tool: "inspect_screenshot",
-              title: `Vision QA: ${visRes.inspection.verdict}`,
-              detail: visRes.inspection.summary
-            });
-            toolResult = {
-              ok: visRes.ok,
-              shotId,
-              inspection: visRes.inspection,
-              artifact: visRes.artifact
-            };
-          } else if (canonicalTool === "compare_screenshots") {
-            const beforeShotId = typeof args.before_shot_id === "string" ? args.before_shot_id.trim() : "";
-            const afterShotId = typeof args.after_shot_id === "string" ? args.after_shot_id.trim() : "";
-            const goal = typeof args.goal === "string" ? args.goal.trim() : void 0;
-            const cmpRes = await compareScreenshotsWithVision({
-              beforeShotId,
-              afterShotId,
-              ownerSid: req.hceSession.sid,
-              goal,
-              aiClient: ai
-            });
-            ledger.setStage("visual_inspect");
-            const afterArt = getCapturedScreenshot(afterShotId);
-            if (afterArt) {
-              recordScreenshotArtifact(afterArt);
-            }
-            if (cmpRes.improved && cmpRes.remainingDefects.length === 0) {
-              hasInspectedScreenshot = true;
-              unresolvedVisualDefects = 0;
-              ledger.recordVisionInspection(afterShotId, cmpRes.summary, [], "pass");
-            }
-            pushTrace(
-              "compare_screenshots",
-              `Compared ${beforeShotId} \u2192 ${afterShotId}: ${cmpRes.improved ? "Improved" : "Needs refinement"} (${cmpRes.remainingDefects.length} remaining)`
-            );
-            pushExecutionEvent({
-              category: "screenshot",
-              status: cmpRes.remainingDefects.length > 0 ? "error" : "success",
-              tool: "compare_screenshots",
-              title: `Compare screenshots (${beforeShotId} \u2192 ${afterShotId})`,
-              detail: cmpRes.summary
-            });
-            toolResult = cmpRes;
-          } else if (canonicalTool === "inspect_element") {
-            const selector = typeof args.selector === "string" ? args.selector.trim() : "";
-            const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
-            const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
-            const vw = typeof args.viewport_width === "number" ? args.viewport_width : 1280;
-            const vh = typeof args.viewport_height === "number" ? args.viewport_height : 800;
-            const elemRes = await inspectPageElement({
-              selector,
-              targetUrl,
-              filesMap: getMergedWorkspaceMap(),
-              entryPath,
-              serverPort: actualPortForTool(),
-              viewportWidth: vw,
-              viewportHeight: vh
-            });
-            pushTrace(
-              "inspect_element",
-              elemRes.ok ? `Inspected "${selector}": ${elemRes.info?.foundCount ?? 0} match(es)` : `Element inspection failed (${elemRes.error})`
-            );
-            pushExecutionEvent({
-              category: "screenshot",
-              status: elemRes.ok ? "success" : "error",
-              tool: "inspect_element",
-              title: `Inspect DOM element "${selector}"`,
-              detail: elemRes.ok ? `${elemRes.info?.foundCount ?? 0} match(es)` : elemRes.error || "Inspection failed"
-            });
-            toolResult = elemRes;
-          } else if (canonicalTool === "update_task_ledger") {
-            const reqs = Array.isArray(args.requirements) ? args.requirements.filter((r) => typeof r === "string" && r.trim().length > 0) : [];
-            if (reqs.length > 0) {
-              ledger.upsertRequirements(
-                reqs.map((label, idx) => ({
-                  id: `req-${idx + 1}`,
-                  label: label.trim(),
-                  status: "pending"
-                }))
-              );
-            }
-            const completedReq = typeof args.completed_requirement === "string" ? args.completed_requirement.trim() : "";
-            if (completedReq) {
-              ledger.upsertRequirements([
-                {
-                  id: `req-${completedReq.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24)}`,
-                  label: completedReq,
-                  status: "completed",
-                  evidence: typeof args.summary === "string" ? args.summary : void 0
-                }
-              ]);
-            }
-            const stageRaw = typeof args.stage === "string" ? args.stage.trim().toLowerCase() : "";
-            const stageAliases = {
-              intake: "understand",
-              understand: "understand",
-              inspecting: "inspect",
-              inspect: "inspect",
-              planning: "plan",
-              plan: "plan",
-              implementing: "implement",
-              implement: "implement",
-              building: "build",
-              build: "build",
-              testing: "test",
-              test: "test",
-              visual_qa: "visual_inspect",
-              visual_inspect: "visual_inspect",
-              recover: "recover",
-              verified: "verify",
-              verify: "verify",
-              reporting: "report",
-              report: "report"
-            };
-            const mappedStage = stageAliases[stageRaw];
-            if (mappedStage) {
-              ledger.setStage(mappedStage);
-            }
-            pushTrace("update_task_ledger", `Updated task ledger (stage: ${ledger.currentStage})`);
-            toolResult = {
-              ok: true,
-              stage: ledger.currentStage,
-              snapshot: ledger.toContextSnapshot()
-            };
-          } else if (canonicalTool === "search_package_registry") {
-            const ecosystem = typeof args.ecosystem === "string" ? args.ecosystem : "npm";
-            const query = typeof args.query === "string" ? args.query : "";
-            const pkgRes = await searchPackageRegistry(ecosystem, query);
-            pushTrace("search_package_registry", `Found ${pkgRes.packages.length} ${pkgRes.ecosystem} package(s) for "${pkgRes.query}"`);
-            toolResult = pkgRes;
-          } else if (canonicalTool === "update_execution_checklist") {
-            const rawItems = Array.isArray(args.items) ? args.items : [];
-            const normalized = rawItems.filter((x) => Boolean(x && typeof x === "object")).slice(0, 8).map((item, idx) => {
-              const rawStatus = String(item.status || "pending").toLowerCase();
-              const status = rawStatus === "completed" || rawStatus === "done" ? "completed" : rawStatus === "in_progress" || rawStatus === "active" ? "in_progress" : rawStatus === "failed" || rawStatus === "error" ? "failed" : "pending";
-              return {
-                id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : `step-${idx + 1}`,
-                label: typeof item.label === "string" ? item.label.trim() : `Step ${idx + 1}`,
-                status
-              };
-            });
-            if (normalized.length > 0) {
-              executionChecklist = normalized;
-              sendEvent({ type: "checklist", items: executionChecklist });
-              pushTrace("update_execution_checklist", `Updated ${executionChecklist.length}-step progress checklist`);
-            }
-            toolResult = { ok: true, count: executionChecklist.length };
-          } else if (canonicalTool === "build_deliverable_package") {
-            const rawTarget = typeof args.target === "string" ? args.target.trim() : "";
-            const validTargets = [
-              "android-apk",
-              "windows-exe",
-              "desktop-python",
-              "macos-dmg",
-              "linux-appimage",
-              "source-zip"
-            ];
-            if (!validTargets.includes(rawTarget)) {
+              pushExecutionEvent({
+                category: "screenshot",
+                status: cap.captured ? "success" : "error",
+                tool: canonicalTool,
+                title: cap.captured ? `Screenshot ${label}` : `Screenshot capture failed`,
+                detail: cap.captured ? `${cap.width}x${cap.height} \xB7 ${telemetryDefects.length} DOM issue(s)` : cap.error || "Browser unavailable"
+              });
               toolResult = {
-                ok: false,
-                errors: [`Unsupported build target "${rawTarget}". Valid targets: ${validTargets.join(", ")}.`]
+                captured: cap.captured,
+                shotId: cap.artifact?.shotId,
+                screenshotUrl: cap.artifact?.url,
+                entryPath: cap.entryPath,
+                width: cap.width,
+                height: cap.height,
+                fullPage,
+                telemetry: cap.telemetry,
+                telemetryDefects,
+                layoutAudit: cap.layoutAudit,
+                error: cap.error
               };
-            } else {
-              const target = rawTarget;
-              const buildRes = await buildDeliverablePackage({
+            } else if (canonicalTool === "capture_responsive_screenshots") {
+              const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
+              const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
+              const fullPage = args.full_page !== false;
+              const labelPrefix = typeof args.label_prefix === "string" ? args.label_prefix.trim() : void 0;
+              const suite = await captureResponsiveSuite({
+                ownerSid: req.hceSession.sid,
+                targetUrl,
                 filesMap: getMergedWorkspaceMap(),
-                target,
-                appName: typeof args.app_name === "string" && args.app_name.trim() || suggestedWorkspaceName || workspace.name || "HCE App",
-                packageId: typeof args.package_id === "string" ? args.package_id : void 0,
-                entryPath: typeof args.entry_path === "string" ? args.entry_path : void 0
+                entryPath,
+                serverPort: actualPortForTool(),
+                fullPage,
+                labelPrefix
               });
-              if (buildRes.ok && buildRes.deliverable) {
-                buildRes.deliverable = attachDownloadToken(buildRes.deliverable, req.hceSession.sid);
-                deliverables.push(buildRes.deliverable);
-                sendEvent({ type: "deliverables", items: deliverables });
-                lastVerifyPassed = true;
-                lastVerifyAfterFinalEdit = true;
-                pushTrace("build_deliverable_package", `Packaged ${buildRes.deliverable.filename}`);
-                pushExecutionEvent({
-                  category: "build",
-                  status: "success",
-                  tool: "build_deliverable_package",
-                  title: `Package deliverable: ${buildRes.deliverable.filename}`,
-                  detail: buildRes.deliverable.summary,
-                  output: buildRes.commandOutput
+              ledger.setStage("visual_inspect");
+              const shotSummaries = [];
+              for (const cap of suite.captures) {
+                if (cap.captured && cap.artifact && cap.pngBuffer) {
+                  recordScreenshotArtifact(cap.artifact);
+                  multimodalFollowUpParts.push({
+                    inlineData: { mimeType: "image/png", data: cap.pngBuffer.toString("base64") }
+                  });
+                  multimodalFollowUpParts.push({
+                    text: `Responsive ${cap.artifact.viewportLabel} screenshot ${cap.artifact.shotId} (${cap.width}x${cap.height}).`
+                  });
+                  shotSummaries.push({
+                    shotId: cap.artifact.shotId,
+                    viewport: cap.artifact.viewportLabel,
+                    width: cap.width,
+                    height: cap.height,
+                    url: cap.artifact.url,
+                    defects: deriveTelemetryDefects(cap.telemetry)
+                  });
+                }
+              }
+              pushTrace(
+                "capture_responsive_screenshots",
+                suite.ok ? `Captured ${shotSummaries.length} responsive screenshots (desktop, tablet, mobile)` : `Responsive capture failed: ${suite.error || "browser unavailable"}`
+              );
+              pushExecutionEvent({
+                category: "screenshot",
+                status: suite.ok ? "success" : "error",
+                tool: "capture_responsive_screenshots",
+                title: `Responsive screenshots (${shotSummaries.length})`,
+                detail: suite.ok ? "Desktop, tablet, and mobile captured" : suite.error || "Capture failed"
+              });
+              toolResult = {
+                ok: suite.ok,
+                shots: shotSummaries,
+                error: suite.error
+              };
+            } else if (canonicalTool === "inspect_screenshot") {
+              const shotId = typeof args.shot_id === "string" ? args.shot_id.trim() : "";
+              const question = typeof args.question === "string" ? args.question.trim() : void 0;
+              const visRes = await inspectScreenshotWithVision({
+                shotId,
+                ownerSid: req.hceSession.sid,
+                question,
+                aiClient: ai
+              });
+              ledger.setStage("visual_inspect");
+              if (visRes.artifact) {
+                const latestArt = getCapturedScreenshot(shotId);
+                if (latestArt) recordScreenshotArtifact(latestArt);
+              }
+              if (visRes.pngBuffer) {
+                multimodalFollowUpParts.push({
+                  inlineData: { mimeType: "image/png", data: visRes.pngBuffer.toString("base64") }
                 });
-              } else {
-                buildFailureLoops++;
-                if (buildRes.commandOutput) recentBuildLogs.push(buildRes.commandOutput);
-                latestDiagnostics = buildRes.diagnostics;
-                pushTrace("build_deliverable_package", `Packaging failed (${buildRes.errors.length} error(s))`);
-                pushExecutionEvent({
-                  category: "build",
-                  status: "error",
-                  tool: "build_deliverable_package",
-                  title: `Package deliverable (${target}) failed`,
-                  detail: buildRes.errors[0] || `${buildRes.errors.length} error(s)`,
-                  output: [buildRes.errors.join("\n"), buildRes.commandOutput || ""].filter(Boolean).join("\n"),
-                  diagnostics: latestDiagnostics
+                multimodalFollowUpParts.push({
+                  text: `Visual inspection of ${shotId}: verdict=${visRes.inspection.verdict}. ${visRes.inspection.summary}`
                 });
               }
-              toolResult = buildRes;
-            }
-          } else if (canonicalTool === "replan_task") {
-            hasPlan = true;
-            const goal = typeof args.goal === "string" ? args.goal.trim() : "";
-            const rootCause = typeof args.root_cause === "string" ? args.root_cause.trim() : "";
-            const nextPart = typeof args.next_part_to_execute === "string" ? args.next_part_to_execute.trim() : "";
-            const parts = Array.isArray(args.divide_and_conquer_parts) ? args.divide_and_conquer_parts.filter((x) => typeof x === "string" && x.trim().length > 0) : [];
-            const rawUpdatedChecklist = Array.isArray(args.updated_checklist) ? args.updated_checklist : [];
-            if (rawUpdatedChecklist.length > 0) {
-              executionChecklist = rawUpdatedChecklist.filter((x) => Boolean(x && typeof x === "object")).slice(0, 8).map((item, idx) => {
+              if (visRes.inspection.verdict !== "inspection_unavailable") {
+                ledger.recordVisionInspection(
+                  shotId,
+                  visRes.inspection.summary,
+                  visRes.inspection.defects,
+                  visRes.inspection.verdict === "passed" ? "pass" : "needs_fix"
+                );
+              } else if (visRes.inspection.defects.length > 0) {
+                ledger.recordError("visual_defect", `${shotId}: ${visRes.inspection.defects.join("; ")}`);
+              }
+              pushTrace(
+                "inspect_screenshot",
+                `Inspected ${shotId}: ${visRes.inspection.verdict} (${visRes.inspection.defects.length} defect(s))`
+              );
+              pushExecutionEvent({
+                category: "screenshot",
+                status: visRes.inspection.verdict === "defects_found" ? "error" : "success",
+                tool: "inspect_screenshot",
+                title: `Vision QA: ${visRes.inspection.verdict}`,
+                detail: visRes.inspection.summary
+              });
+              toolResult = {
+                ok: visRes.ok,
+                shotId,
+                inspection: visRes.inspection,
+                artifact: visRes.artifact
+              };
+            } else if (canonicalTool === "compare_screenshots") {
+              const beforeShotId = typeof args.before_shot_id === "string" ? args.before_shot_id.trim() : "";
+              const afterShotId = typeof args.after_shot_id === "string" ? args.after_shot_id.trim() : "";
+              const goal = typeof args.goal === "string" ? args.goal.trim() : void 0;
+              const cmpRes = await compareScreenshotsWithVision({
+                beforeShotId,
+                afterShotId,
+                ownerSid: req.hceSession.sid,
+                goal,
+                aiClient: ai
+              });
+              ledger.setStage("visual_inspect");
+              const afterArt = getCapturedScreenshot(afterShotId);
+              if (afterArt) {
+                recordScreenshotArtifact(afterArt);
+              }
+              if (cmpRes.improved && cmpRes.remainingDefects.length === 0) {
+                hasInspectedScreenshot = true;
+                unresolvedVisualDefects = 0;
+                ledger.recordVisionInspection(afterShotId, cmpRes.summary, [], "pass");
+              }
+              pushTrace(
+                "compare_screenshots",
+                `Compared ${beforeShotId} \u2192 ${afterShotId}: ${cmpRes.improved ? "Improved" : "Needs refinement"} (${cmpRes.remainingDefects.length} remaining)`
+              );
+              pushExecutionEvent({
+                category: "screenshot",
+                status: cmpRes.remainingDefects.length > 0 ? "error" : "success",
+                tool: "compare_screenshots",
+                title: `Compare screenshots (${beforeShotId} \u2192 ${afterShotId})`,
+                detail: cmpRes.summary
+              });
+              toolResult = cmpRes;
+            } else if (canonicalTool === "inspect_element") {
+              const selector = typeof args.selector === "string" ? args.selector.trim() : "";
+              const targetUrl = typeof args.target_url === "string" && args.target_url.trim() ? args.target_url.trim() : lastLaunchedUrl || void 0;
+              const entryPath = typeof args.entry_path === "string" ? args.entry_path : void 0;
+              const vw = typeof args.viewport_width === "number" ? args.viewport_width : 1280;
+              const vh = typeof args.viewport_height === "number" ? args.viewport_height : 800;
+              const elemRes = await inspectPageElement({
+                selector,
+                targetUrl,
+                filesMap: getMergedWorkspaceMap(),
+                entryPath,
+                serverPort: actualPortForTool(),
+                viewportWidth: vw,
+                viewportHeight: vh
+              });
+              pushTrace(
+                "inspect_element",
+                elemRes.ok ? `Inspected "${selector}": ${elemRes.info?.foundCount ?? 0} match(es)` : `Element inspection failed (${elemRes.error})`
+              );
+              pushExecutionEvent({
+                category: "screenshot",
+                status: elemRes.ok ? "success" : "error",
+                tool: "inspect_element",
+                title: `Inspect DOM element "${selector}"`,
+                detail: elemRes.ok ? `${elemRes.info?.foundCount ?? 0} match(es)` : elemRes.error || "Inspection failed"
+              });
+              toolResult = elemRes;
+            } else if (canonicalTool === "update_task_ledger") {
+              const reqs = Array.isArray(args.requirements) ? args.requirements.filter((r) => typeof r === "string" && r.trim().length > 0) : [];
+              if (reqs.length > 0) {
+                ledger.upsertRequirements(
+                  reqs.map((label, idx) => ({
+                    id: `req-${idx + 1}`,
+                    label: label.trim(),
+                    status: "pending"
+                  }))
+                );
+              }
+              const completedReq = typeof args.completed_requirement === "string" ? args.completed_requirement.trim() : "";
+              if (completedReq) {
+                ledger.upsertRequirements([
+                  {
+                    id: `req-${completedReq.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24)}`,
+                    label: completedReq,
+                    status: "completed",
+                    evidence: typeof args.summary === "string" ? args.summary : void 0
+                  }
+                ]);
+              }
+              const stageRaw = typeof args.stage === "string" ? args.stage.trim().toLowerCase() : "";
+              const stageAliases = {
+                intake: "understand",
+                understand: "understand",
+                inspecting: "inspect",
+                inspect: "inspect",
+                planning: "plan",
+                plan: "plan",
+                implementing: "implement",
+                implement: "implement",
+                building: "build",
+                build: "build",
+                testing: "test",
+                test: "test",
+                visual_qa: "visual_inspect",
+                visual_inspect: "visual_inspect",
+                recover: "recover",
+                verified: "verify",
+                verify: "verify",
+                reporting: "report",
+                report: "report"
+              };
+              const mappedStage = stageAliases[stageRaw];
+              if (mappedStage) {
+                ledger.setStage(mappedStage);
+              }
+              pushTrace("update_task_ledger", `Updated task ledger (stage: ${ledger.currentStage})`);
+              toolResult = {
+                ok: true,
+                stage: ledger.currentStage,
+                snapshot: ledger.toContextSnapshot()
+              };
+            } else if (canonicalTool === "search_package_registry") {
+              const ecosystem = typeof args.ecosystem === "string" ? args.ecosystem : "npm";
+              const query = typeof args.query === "string" ? args.query : "";
+              const pkgRes = await searchPackageRegistry(ecosystem, query);
+              pushTrace("search_package_registry", `Found ${pkgRes.packages.length} ${pkgRes.ecosystem} package(s) for "${pkgRes.query}"`);
+              toolResult = pkgRes;
+            } else if (canonicalTool === "update_execution_checklist") {
+              const rawItems = Array.isArray(args.items) ? args.items : [];
+              const normalized = rawItems.filter((x) => Boolean(x && typeof x === "object")).slice(0, 8).map((item, idx) => {
                 const rawStatus = String(item.status || "pending").toLowerCase();
                 const status = rawStatus === "completed" || rawStatus === "done" ? "completed" : rawStatus === "in_progress" || rawStatus === "active" ? "in_progress" : rawStatus === "failed" || rawStatus === "error" ? "failed" : "pending";
                 return {
@@ -14874,202 +17240,295 @@ ${ledger.toContextSnapshot()}`;
                   status
                 };
               });
-              sendEvent({ type: "checklist", items: executionChecklist });
-            } else if (parts.length > 0) {
-              executionChecklist = parts.slice(0, 8).map((label, idx) => ({
-                id: `part-${idx + 1}`,
-                label: label.trim(),
-                status: idx === 0 ? "in_progress" : "pending"
-              }));
-              sendEvent({ type: "checklist", items: executionChecklist });
-            }
-            if (parts.length > 0 && !planManager.planSatisfied) {
-              planManager.recordPlanReview({
-                step,
-                promptCoverageAudit: rootCause || goal || "Divide-and-conquer replan",
-                gapsFound: [],
-                refinedPlanItems: parts,
-                satisfied: planManager.planReviewCount + 1 >= planManager.requiredReviewLoops
-              });
-              executionChecklist = planManager.getChecklistItems();
-              sendEvent({ type: "checklist", items: executionChecklist });
-            }
-            pushTrace(
-              "replan_task",
-              `${rootCause ? `Root cause: ${rootCause} \xB7 ` : ""}Next: ${nextPart || goal || "Updated divide-and-conquer plan"} (${parts.length} sub-parts)`
-            );
-            pushExecutionEvent({
-              category: "planning",
-              status: "running",
-              tool: "replan_task",
-              title: "Replanned task breakdown",
-              detail: rootCause ? `Root cause: ${rootCause}` : nextPart || goal || `${parts.length} sub-part(s)`
-            });
-            toolResult = {
-              ok: true,
-              goal,
-              rootCause,
-              subPartsCount: parts.length,
-              nextPartToExecute: nextPart
-            };
-          } else if (canonicalTool === "propose_firebase_setup" && mode === "agent") {
-            const rawProjectId = typeof args.project_id === "string" ? args.project_id.trim().toLowerCase() : "";
-            const projectId = rawProjectId.replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "hce-firebase-app";
-            const projectName = typeof args.project_name === "string" && args.project_name.trim() ? args.project_name.trim() : projectId;
-            const rawPlatform = typeof args.platform === "string" ? args.platform.trim().toLowerCase() : "web";
-            const platform = rawPlatform === "android" || rawPlatform === "python" || rawPlatform === "fullstack" ? rawPlatform : "web";
-            const databaseId = typeof args.database_id === "string" && args.database_id.trim() ? args.database_id.trim() : "(default)";
-            const firestoreRules = typeof args.firestore_rules === "string" ? args.firestore_rules.trim() : "";
-            const blueprintJson = typeof args.blueprint_json === "string" ? args.blueprint_json.trim() : void 0;
-            const firebaseJson = typeof args.firebase_json === "string" && args.firebase_json.trim() ? args.firebase_json.trim() : JSON.stringify(
-              {
-                firestore: {
-                  rules: "firestore.rules",
-                  indexes: "firestore.indexes.json"
+              if (normalized.length > 0) {
+                executionChecklist = normalized;
+                sendEvent({ type: "checklist", items: executionChecklist });
+                pushTrace("update_execution_checklist", `Updated ${executionChecklist.length}-step progress checklist`);
+              }
+              toolResult = { ok: true, count: executionChecklist.length };
+            } else if (canonicalTool === "build_deliverable_package") {
+              const rawTarget = typeof args.target === "string" ? args.target.trim() : "";
+              const validTargets = [
+                "android-apk",
+                "windows-exe",
+                "desktop-python",
+                "macos-dmg",
+                "linux-appimage",
+                "source-zip"
+              ];
+              if (!validTargets.includes(rawTarget)) {
+                toolResult = {
+                  ok: false,
+                  errors: [`Unsupported build target "${rawTarget}". Valid targets: ${validTargets.join(", ")}.`]
+                };
+              } else {
+                const target = rawTarget;
+                const buildRes = await buildDeliverablePackage({
+                  filesMap: getMergedWorkspaceMap(),
+                  target,
+                  appName: typeof args.app_name === "string" && args.app_name.trim() || suggestedWorkspaceName || workspace.name || "HCE App",
+                  packageId: typeof args.package_id === "string" ? args.package_id : void 0,
+                  entryPath: typeof args.entry_path === "string" ? args.entry_path : void 0
+                });
+                if (buildRes.ok && buildRes.deliverable) {
+                  buildRes.deliverable = attachDownloadToken(buildRes.deliverable, req.hceSession.sid);
+                  deliverables.push(buildRes.deliverable);
+                  sendEvent({ type: "deliverables", items: deliverables });
+                  lastVerifyPassed = true;
+                  lastVerifyAfterFinalEdit = true;
+                  pushTrace("build_deliverable_package", `Packaged ${buildRes.deliverable.filename}`);
+                  pushExecutionEvent({
+                    category: "build",
+                    status: "success",
+                    tool: "build_deliverable_package",
+                    title: `Package deliverable: ${buildRes.deliverable.filename}`,
+                    detail: buildRes.deliverable.summary,
+                    output: buildRes.commandOutput
+                  });
+                } else {
+                  buildFailureLoops++;
+                  if (buildRes.commandOutput) recentBuildLogs.push(buildRes.commandOutput);
+                  latestDiagnostics = buildRes.diagnostics;
+                  pushTrace("build_deliverable_package", `Packaging failed (${buildRes.errors.length} error(s))`);
+                  pushExecutionEvent({
+                    category: "build",
+                    status: "error",
+                    tool: "build_deliverable_package",
+                    title: `Package deliverable (${target}) failed`,
+                    detail: buildRes.errors[0] || `${buildRes.errors.length} error(s)`,
+                    output: [buildRes.errors.join("\n"), buildRes.commandOutput || ""].filter(Boolean).join("\n"),
+                    diagnostics: latestDiagnostics
+                  });
                 }
-              },
-              null,
-              2
-            );
-            const firebasercJson = JSON.stringify({ projects: { default: projectId } }, null, 2);
-            let sdkInitPath;
-            if (typeof args.sdk_init_path === "string" && args.sdk_init_path.trim()) {
-              const checkedSdk = validateWorkspaceRelativePath(args.sdk_init_path);
-              if (!checkedSdk.ok) {
-                toolResult = { error: `Invalid sdk_init_path: ${checkedSdk.error}` };
+                toolResult = buildRes;
+              }
+            } else if (canonicalTool === "replan_task") {
+              hasPlan = true;
+              const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+              const rootCause = typeof args.root_cause === "string" ? args.root_cause.trim() : "";
+              const nextPart = typeof args.next_part_to_execute === "string" ? args.next_part_to_execute.trim() : "";
+              const parts = Array.isArray(args.divide_and_conquer_parts) ? args.divide_and_conquer_parts.filter((x) => typeof x === "string" && x.trim().length > 0) : [];
+              const rawUpdatedChecklist = Array.isArray(args.updated_checklist) ? args.updated_checklist : [];
+              if (rawUpdatedChecklist.length > 0) {
+                executionChecklist = rawUpdatedChecklist.filter((x) => Boolean(x && typeof x === "object")).slice(0, 8).map((item, idx) => {
+                  const rawStatus = String(item.status || "pending").toLowerCase();
+                  const status = rawStatus === "completed" || rawStatus === "done" ? "completed" : rawStatus === "in_progress" || rawStatus === "active" ? "in_progress" : rawStatus === "failed" || rawStatus === "error" ? "failed" : "pending";
+                  return {
+                    id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : `step-${idx + 1}`,
+                    label: typeof item.label === "string" ? item.label.trim() : `Step ${idx + 1}`,
+                    status
+                  };
+                });
+                sendEvent({ type: "checklist", items: executionChecklist });
+              } else if (parts.length > 0) {
+                executionChecklist = parts.slice(0, 8).map((label, idx) => ({
+                  id: `part-${idx + 1}`,
+                  label: label.trim(),
+                  status: idx === 0 ? "in_progress" : "pending"
+                }));
+                sendEvent({ type: "checklist", items: executionChecklist });
+              }
+              if (parts.length > 0 && !planManager.planSatisfied) {
+                planManager.recordPlanReview({
+                  step,
+                  promptCoverageAudit: rootCause || goal || "Divide-and-conquer replan",
+                  gapsFound: [],
+                  refinedPlanItems: parts,
+                  satisfied: planManager.planReviewCount + 1 >= planManager.requiredReviewLoops
+                });
+                executionChecklist = planManager.getChecklistItems();
+                sendEvent({ type: "checklist", items: executionChecklist });
+              }
+              pushTrace(
+                "replan_task",
+                `${rootCause ? `Root cause: ${rootCause} \xB7 ` : ""}Next: ${nextPart || goal || "Updated divide-and-conquer plan"} (${parts.length} sub-parts)`
+              );
+              pushExecutionEvent({
+                category: "planning",
+                status: "running",
+                tool: "replan_task",
+                title: "Replanned task breakdown",
+                detail: rootCause ? `Root cause: ${rootCause}` : nextPart || goal || `${parts.length} sub-part(s)`
+              });
+              toolResult = {
+                ok: true,
+                goal,
+                rootCause,
+                subPartsCount: parts.length,
+                nextPartToExecute: nextPart
+              };
+            } else if (canonicalTool === "propose_firebase_setup" && mode === "agent") {
+              const rawProjectId = typeof args.project_id === "string" ? args.project_id.trim().toLowerCase() : "";
+              const projectId = rawProjectId.replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "hce-firebase-app";
+              const projectName = typeof args.project_name === "string" && args.project_name.trim() ? args.project_name.trim() : projectId;
+              const rawPlatform = typeof args.platform === "string" ? args.platform.trim().toLowerCase() : "web";
+              const platform = rawPlatform === "android" || rawPlatform === "python" || rawPlatform === "fullstack" ? rawPlatform : "web";
+              const databaseId = typeof args.database_id === "string" && args.database_id.trim() ? args.database_id.trim() : "(default)";
+              const firestoreRules = typeof args.firestore_rules === "string" ? args.firestore_rules.trim() : "";
+              const blueprintJson = typeof args.blueprint_json === "string" ? args.blueprint_json.trim() : void 0;
+              const firebaseJson = typeof args.firebase_json === "string" && args.firebase_json.trim() ? args.firebase_json.trim() : JSON.stringify(
+                {
+                  firestore: {
+                    rules: "firestore.rules",
+                    indexes: "firestore.indexes.json"
+                  }
+                },
+                null,
+                2
+              );
+              const firebasercJson = JSON.stringify({ projects: { default: projectId } }, null, 2);
+              let sdkInitPath;
+              if (typeof args.sdk_init_path === "string" && args.sdk_init_path.trim()) {
+                const checkedSdk = validateWorkspaceRelativePath(args.sdk_init_path);
+                if (!checkedSdk.ok) {
+                  toolResult = { error: `Invalid sdk_init_path: ${checkedSdk.error}` };
+                  functionResponseParts.push({
+                    functionResponse: { id: call.id, name: callName, response: toolResult }
+                  });
+                  continue;
+                }
+                sdkInitPath = checkedSdk.path;
+              }
+              const sdkInitContent = typeof args.sdk_init_content === "string" ? args.sdk_init_content : void 0;
+              const rawCfgPath = typeof args.config_file_path === "string" && args.config_file_path.trim() ? args.config_file_path : "firebase-applet-config.json";
+              const checkedCfg = validateWorkspaceRelativePath(rawCfgPath);
+              if (!checkedCfg.ok) {
+                toolResult = { error: `Invalid config_file_path: ${checkedCfg.error}` };
                 functionResponseParts.push({
                   functionResponse: { id: call.id, name: callName, response: toolResult }
                 });
                 continue;
               }
-              sdkInitPath = checkedSdk.path;
-            }
-            const sdkInitContent = typeof args.sdk_init_content === "string" ? args.sdk_init_content : void 0;
-            const rawCfgPath = typeof args.config_file_path === "string" && args.config_file_path.trim() ? args.config_file_path : "firebase-applet-config.json";
-            const checkedCfg = validateWorkspaceRelativePath(rawCfgPath);
-            if (!checkedCfg.ok) {
-              toolResult = { error: `Invalid config_file_path: ${checkedCfg.error}` };
-              functionResponseParts.push({
-                functionResponse: { id: call.id, name: callName, response: toolResult }
-              });
-              continue;
-            }
-            const configFilePath = checkedCfg.path;
-            const configFileContent = typeof args.config_file_content === "string" && args.config_file_content.trim() ? args.config_file_content.trim() : JSON.stringify(
-              {
-                projectId,
-                appId: `1:000000000000:${platform}:${projectId}`,
-                apiKey: "",
-                authDomain: `${projectId}.firebaseapp.com`,
-                firestoreDatabaseId: databaseId,
-                storageBucket: `${projectId}.firebasestorage.app`
-              },
-              null,
-              2
-            );
-            const cliCommands = Array.isArray(args.cli_commands) ? args.cli_commands.filter((c) => typeof c === "string" && c.trim().length > 0) : [
-              "npx firebase-tools login",
-              `npx firebase-tools projects:create ${projectId} --display-name "${projectName}"`,
-              `npx firebase-tools use ${projectId}`,
-              "npx firebase-tools deploy --only firestore:rules"
-            ];
-            const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Configure Firebase project "${projectId}" and deploy Firestore Security Rules with explicit user agreement.`;
-            if (!firestoreRules) {
-              toolResult = { error: "firestore_rules is required so the user can review and agree to the security rules before connecting." };
-            } else {
-              const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
-              proposals.push({
-                id: proposalId,
-                action: "firebase_setup",
-                path: projectId,
-                firebaseConfig: {
+              const configFilePath = checkedCfg.path;
+              const configFileContent = typeof args.config_file_content === "string" && args.config_file_content.trim() ? args.config_file_content.trim() : JSON.stringify(
+                {
                   projectId,
-                  projectName,
-                  platform,
-                  databaseId,
-                  firestoreRules,
-                  blueprintJson,
-                  firebaseJson,
-                  firebasercJson,
-                  sdkInitPath,
-                  sdkInitContent,
-                  configFilePath,
-                  configFileContent,
-                  cliCommands
+                  appId: `1:000000000000:${platform}:${projectId}`,
+                  apiKey: "",
+                  authDomain: `${projectId}.firebaseapp.com`,
+                  firestoreDatabaseId: databaseId,
+                  storageBucket: `${projectId}.firebasestorage.app`
                 },
-                rationale,
-                originalContent: "",
-                proposedContent: firestoreRules,
-                status: "pending"
-              });
-              lastVerifyAfterFinalEdit = false;
-              pushTrace("propose_firebase_setup", `Staged Firebase project "${projectId}" & Firestore Rules for user agreement`);
-              pushExecutionEvent({
-                category: "planning",
-                status: "pending_approval",
-                tool: "propose_firebase_setup",
-                title: `Stage Firebase setup (${projectId})`,
-                detail: "Awaiting explicit user agreement for Firestore security rules",
-                proposalId
-              });
-              toolResult = {
-                status: "pending_user_permission",
-                proposalId,
-                projectId,
-                message: "Firebase project configuration and firestore.rules staged for explicit user agreement before creating/writing config files."
-              };
-            }
-          } else if (canonicalTool === "deploy_to_free_hosting") {
-            const provider = typeof args.provider === "string" ? args.provider.trim().toLowerCase() : "hce-live-preview";
-            const projectName = typeof args.project_name === "string" && args.project_name.trim() ? args.project_name.trim() : suggestedWorkspaceName || workspace.name || "my-project";
-            const repoUrl = typeof args.repo_url === "string" ? args.repo_url.trim() : void 0;
-            const entryHtmlPath = typeof args.entry_html_path === "string" ? args.entry_html_path.trim() : void 0;
-            const buildOutputDir = typeof args.build_output_dir === "string" ? args.build_output_dir.trim() : void 0;
-            const deployRes = stageFreeHostingDeployment({
-              provider,
-              projectName,
-              repoUrl,
-              entryHtmlPath,
-              buildOutputDir
-            });
-            for (const fileToStage of deployRes.filesToCreate) {
-              const checked = validateWorkspaceRelativePath(fileToStage.path);
-              if (checked.ok) {
-                const filePath = checked.path;
-                const written = await formatAndUpsertFileProposal({
-                  filePath,
-                  content: fileToStage.content,
-                  rationale: fileToStage.rationale,
-                  isSurgicalEdit: false
+                null,
+                2
+              );
+              const cliCommands = Array.isArray(args.cli_commands) ? args.cli_commands.filter((c) => typeof c === "string" && c.trim().length > 0) : [
+                "npx firebase-tools login",
+                `npx firebase-tools projects:create ${projectId} --display-name "${projectName}"`,
+                `npx firebase-tools use ${projectId}`,
+                "npx firebase-tools deploy --only firestore:rules"
+              ];
+              const rationale = typeof args.rationale === "string" && args.rationale.trim() ? args.rationale.trim() : `Configure Firebase project "${projectId}" and deploy Firestore Security Rules with explicit user agreement.`;
+              if (!firestoreRules) {
+                toolResult = { error: "firestore_rules is required so the user can review and agree to the security rules before connecting." };
+              } else {
+                const proposalId = `prop-${Date.now()}-${proposals.length + 1}`;
+                proposals.push({
+                  id: proposalId,
+                  action: "firebase_setup",
+                  path: projectId,
+                  firebaseConfig: {
+                    projectId,
+                    projectName,
+                    platform,
+                    databaseId,
+                    firestoreRules,
+                    blueprintJson,
+                    firebaseJson,
+                    firebasercJson,
+                    sdkInitPath,
+                    sdkInitContent,
+                    configFilePath,
+                    configFileContent,
+                    cliCommands
+                  },
+                  rationale,
+                  originalContent: "",
+                  proposedContent: firestoreRules,
+                  status: "pending"
                 });
+                lastVerifyAfterFinalEdit = false;
+                pushTrace("propose_firebase_setup", `Staged Firebase project "${projectId}" & Firestore Rules for user agreement`);
                 pushExecutionEvent({
-                  category: "file",
-                  status: buildMode ? "success" : "pending_approval",
-                  tool: "deploy_to_free_hosting",
-                  title: `Configure ${filePath}`,
-                  detail: fileToStage.rationale,
-                  path: filePath,
-                  proposalId: written.proposalId,
-                  additions: written.additions,
-                  deletions: written.deletions,
-                  formatterUsed: written.formatterUsed
+                  category: "planning",
+                  status: "pending_approval",
+                  tool: "propose_firebase_setup",
+                  title: `Stage Firebase setup (${projectId})`,
+                  detail: "Awaiting explicit user agreement for Firestore security rules",
+                  proposalId
                 });
+                toolResult = {
+                  status: "pending_user_permission",
+                  proposalId,
+                  projectId,
+                  message: "Firebase project configuration and firestore.rules staged for explicit user agreement before creating/writing config files."
+                };
               }
+            } else if (canonicalTool === "deploy_to_free_hosting") {
+              const provider = typeof args.provider === "string" ? args.provider.trim().toLowerCase() : "hce-live-preview";
+              const projectName = typeof args.project_name === "string" && args.project_name.trim() ? args.project_name.trim() : suggestedWorkspaceName || workspace.name || "my-project";
+              const repoUrl = typeof args.repo_url === "string" ? args.repo_url.trim() : void 0;
+              const entryHtmlPath = typeof args.entry_html_path === "string" ? args.entry_html_path.trim() : void 0;
+              const buildOutputDir = typeof args.build_output_dir === "string" ? args.build_output_dir.trim() : void 0;
+              const deployRes = stageFreeHostingDeployment({
+                provider,
+                projectName,
+                repoUrl,
+                entryHtmlPath,
+                buildOutputDir
+              });
+              for (const fileToStage of deployRes.filesToCreate) {
+                const checked = validateWorkspaceRelativePath(fileToStage.path);
+                if (checked.ok) {
+                  const filePath = checked.path;
+                  const written = await formatAndUpsertFileProposal({
+                    filePath,
+                    content: fileToStage.content,
+                    rationale: fileToStage.rationale,
+                    isSurgicalEdit: false
+                  });
+                  pushExecutionEvent({
+                    category: "file",
+                    status: buildMode ? "success" : "pending_approval",
+                    tool: "deploy_to_free_hosting",
+                    title: `Configure ${filePath}`,
+                    detail: fileToStage.rationale,
+                    path: filePath,
+                    proposalId: written.proposalId,
+                    additions: written.additions,
+                    deletions: written.deletions,
+                    formatterUsed: written.formatterUsed
+                  });
+                }
+              }
+              lastVerifyAfterFinalEdit = false;
+              pushTrace("deploy_to_free_hosting", `Configured ${provider} free hosting (${deployRes.liveUrl})`);
+              toolResult = {
+                ok: true,
+                status: buildMode ? "applied" : "pending_user_permission",
+                provider: deployRes.provider,
+                liveUrl: deployRes.liveUrl,
+                previewUrl: deployRes.previewUrl,
+                filesStaged: deployRes.filesToCreate.map((f) => f.path),
+                instructions: deployRes.instructions,
+                message: deployRes.message
+              };
+            } else {
+              toolResult = { error: `Tool "${callName}" is unavailable or unsupported.` };
             }
-            lastVerifyAfterFinalEdit = false;
-            pushTrace("deploy_to_free_hosting", `Configured ${provider} free hosting (${deployRes.liveUrl})`);
-            toolResult = {
-              ok: true,
-              status: buildMode ? "applied" : "pending_user_permission",
-              provider: deployRes.provider,
-              liveUrl: deployRes.liveUrl,
-              previewUrl: deployRes.previewUrl,
-              filesStaged: deployRes.filesToCreate.map((f) => f.path),
-              instructions: deployRes.instructions,
-              message: deployRes.message
-            };
-          } else {
-            toolResult = { error: `Tool "${callName}" is unavailable or unsupported.` };
+          } catch (toolErr) {
+            const toolMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            recentBuildLogs.push(toolMsg);
+            buildFailureLoops++;
+            pushExecutionEvent({
+              category: "command",
+              status: "error",
+              tool: canonicalTool,
+              title: `${callName} failed`,
+              detail: toolMsg,
+              output: toolMsg
+            });
+            toolResult = { error: toolMsg };
           }
           functionResponseParts.push({
             functionResponse: {
@@ -15184,12 +17643,12 @@ All tool calls have completed. Write a grounded final natural-language response 
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       const parsed = parseGeminiError(err);
       const statusCode = typeof err?.statusCode === "number" ? err.statusCode : parsed.status && parsed.status >= 400 && parsed.status < 600 ? parsed.status : 500;
-      console.error("[HCE Agent Error]", err);
+      console.error("[HCE Agent Error]", redactProviderSecrets(err instanceof Error ? err.stack || err.message : String(err)));
       if (streamStarted && !res.writableEnded) {
-        sendEvent({ type: "error", error: parsed.message });
+        sendEvent({ type: "error", error: redactProviderSecrets(parsed.message) });
         res.end();
       } else {
-        res.status(statusCode).json({ error: parsed.message });
+        res.status(statusCode).json({ error: redactProviderSecrets(parsed.message) });
       }
     }
   });
@@ -15295,14 +17754,200 @@ export class ErrorOverlay {}
   } else {
     app.use(express.static(distDir));
     app.get("/{*splat}", (_req, res) => {
-      const indexFile = path11.join(distDir, "index.html");
-      if (fs9.existsSync(indexFile)) {
+      const indexFile = path12.join(distDir, "index.html");
+      if (fs10.existsSync(indexFile)) {
         res.sendFile(indexFile);
       } else {
         res.status(404).send("Build output not found. Run npm run build first.");
       }
     });
   }
+  const terminalWss = new WebSocketServer({ noServer: true });
+  httpServer.on("upgrade", (req, socket, head) => {
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || "/", "http://localhost");
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (reqUrl.pathname !== "/api/terminal/ws") {
+      return;
+    }
+    const originHeader = req.headers.origin;
+    const expectedHost = ((Array.isArray(req.headers["x-forwarded-host"]) ? req.headers["x-forwarded-host"][0] : req.headers["x-forwarded-host"]) || req.headers.host || "").split(",")[0].trim().toLowerCase();
+    if (typeof originHeader === "string" && originHeader.trim()) {
+      try {
+        const parsedOrigin = new URL(originHeader.trim());
+        if (!expectedHost || parsedOrigin.host.toLowerCase() !== expectedHost) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
+    terminalWss.handleUpgrade(req, socket, head, (ws) => {
+      const sendJson = (payload) => {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify(payload));
+        }
+      };
+      const initialToken = reqUrl.searchParams.get("token") || "";
+      let authenticatedSid = null;
+      if (initialToken) {
+        const verified = verifySessionToken(initialToken);
+        if (!verified) {
+          sendJson({ type: "error", message: "Invalid or expired HCE session token." });
+          ws.close(4401, "Unauthorized");
+          return;
+        }
+        authenticatedSid = verified.sid;
+      }
+      const attachedDetachers = /* @__PURE__ */ new Map();
+      const attachToSession = (sessionId) => {
+        if (!authenticatedSid) return;
+        if (attachedDetachers.has(sessionId)) return;
+        const attached = terminalSessionManager.attachListener(sessionId, authenticatedSid, (ev) => {
+          sendJson(ev);
+        });
+        if (!attached) {
+          sendJson({ type: "error", sessionId, message: "Terminal session not found." });
+          return;
+        }
+        attachedDetachers.set(sessionId, attached.detach);
+        sendJson({ type: "ready", session: attached.session, scrollback: attached.scrollback });
+      };
+      const authTimeout = authenticatedSid ? null : setTimeout(() => {
+        if (!authenticatedSid) {
+          sendJson({ type: "error", message: "WebSocket authentication timeout." });
+          ws.close(4401, "Unauthorized");
+        }
+      }, 5e3);
+      ws.on("message", (rawData) => {
+        let msg;
+        try {
+          msg = JSON.parse(rawData.toString());
+        } catch {
+          sendJson({ type: "error", message: "Invalid JSON payload." });
+          return;
+        }
+        const type = typeof msg.type === "string" ? msg.type : "";
+        if (type === "auth") {
+          const token = typeof msg.token === "string" ? msg.token : "";
+          const verified = verifySessionToken(token);
+          if (!verified) {
+            sendJson({ type: "error", message: "Invalid or expired HCE session token." });
+            ws.close(4401, "Unauthorized");
+            return;
+          }
+          authenticatedSid = verified.sid;
+          if (authTimeout) clearTimeout(authTimeout);
+          sendJson({ type: "authenticated", sid: verified.sid });
+          return;
+        }
+        if (!authenticatedSid) {
+          sendJson({ type: "error", message: "Authenticate first." });
+          return;
+        }
+        if (type === "attach") {
+          const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+          if (sessionId) {
+            attachToSession(sessionId);
+            if (typeof msg.cols === "number" && typeof msg.rows === "number") {
+              terminalSessionManager.resize(sessionId, authenticatedSid, msg.cols, msg.rows);
+            }
+          }
+          return;
+        }
+        if (type === "create") {
+          const rawFiles = Array.isArray(msg.files) ? msg.files.filter((f) => typeof f?.path === "string" && typeof f?.content === "string").map((f) => ({ path: f.path, content: f.content })) : [];
+          const rawFolders = Array.isArray(msg.folders) ? msg.folders.filter((f) => typeof f === "string") : [];
+          void terminalSessionManager.createSession({
+            ownerSid: authenticatedSid,
+            workspaceSessionKey: typeof msg.workspaceSessionKey === "string" && msg.workspaceSessionKey.trim() ? `${authenticatedSid}:${msg.workspaceSessionKey.trim()}` : `${authenticatedSid}:interactive`,
+            workspaceName: typeof msg.workspaceName === "string" && msg.workspaceName.trim() ? msg.workspaceName.trim() : "workspace",
+            localWorkspaceRoot: typeof msg.localWorkspaceRoot === "string" && canBindLocalWorkspace(req) && msg.localWorkspaceRoot.trim() || localWorkspaceRootsBySid.get(authenticatedSid) || process.env.HCE_WORKSPACE_ROOT?.trim() || void 0,
+            shellId: typeof msg.shellId === "string" ? msg.shellId : void 0,
+            title: typeof msg.title === "string" ? msg.title : void 0,
+            initialRelCwd: typeof msg.initialRelCwd === "string" ? msg.initialRelCwd : void 0,
+            cols: typeof msg.cols === "number" ? msg.cols : void 0,
+            rows: typeof msg.rows === "number" ? msg.rows : void 0,
+            files: rawFiles,
+            folders: rawFolders
+          }).then((created) => {
+            attachToSession(created.id);
+          }).catch((err) => {
+            sendJson({
+              type: "error",
+              message: err instanceof Error ? err.message : "Failed to create terminal session."
+            });
+          });
+          return;
+        }
+        if (type === "input") {
+          const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+          const data = typeof msg.data === "string" ? msg.data : "";
+          if (sessionId && data) {
+            terminalSessionManager.writeInput(sessionId, authenticatedSid, data);
+          }
+          return;
+        }
+        if (type === "resize") {
+          const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+          const cols = typeof msg.cols === "number" ? msg.cols : 100;
+          const rows = typeof msg.rows === "number" ? msg.rows : 28;
+          if (sessionId) {
+            terminalSessionManager.resize(sessionId, authenticatedSid, cols, rows);
+          }
+          return;
+        }
+        if (type === "signal") {
+          const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+          if (sessionId) {
+            void terminalSessionManager.interruptForeground(sessionId, authenticatedSid);
+          }
+          return;
+        }
+        if (type === "sync") {
+          const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+          const rawFiles = Array.isArray(msg.files) ? msg.files.filter((f) => typeof f?.path === "string" && typeof f?.content === "string").map((f) => ({ path: f.path, content: f.content })) : void 0;
+          const rawFolders = Array.isArray(msg.folders) ? msg.folders.filter((f) => typeof f === "string") : void 0;
+          if (sessionId) {
+            void terminalSessionManager.syncSessionFiles({
+              sessionId,
+              ownerSid: authenticatedSid,
+              files: rawFiles,
+              folders: rawFolders
+            }).then((synced) => {
+              if (synced) {
+                sendJson({ type: "synced", sessionId, ...synced });
+              }
+            });
+          }
+          return;
+        }
+        if (type === "close") {
+          const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+          if (sessionId) {
+            attachedDetachers.get(sessionId)?.();
+            attachedDetachers.delete(sessionId);
+            void terminalSessionManager.killSession(sessionId, authenticatedSid);
+          }
+        }
+      });
+      ws.on("close", () => {
+        if (authTimeout) clearTimeout(authTimeout);
+        for (const detach of attachedDetachers.values()) {
+          detach();
+        }
+        attachedDetachers.clear();
+      });
+    });
+  });
   await new Promise((resolve, reject) => {
     const onError = (err) => {
       httpServer.off("error", onError);
@@ -15329,8 +17974,12 @@ export class ErrorOverlay {}
     closed = true;
     await Promise.all([
       killAllWorkspaceProcesses().catch(() => void 0),
+      shutdownAllInteractiveTerminals().catch(() => void 0),
       shutdownAllLaunchedApps().catch(() => void 0)
     ]);
+    await new Promise((resolve) => {
+      terminalWss.close(() => resolve());
+    }).catch(() => void 0);
     if (viteMiddlewareServer) {
       await viteMiddlewareServer.close().catch(() => void 0);
     }
@@ -15356,8 +18005,8 @@ function isDirectCliEntry() {
   const invokedPath = process.argv[1];
   if (!invokedPath) return false;
   try {
-    const resolvedInvoked = fs9.existsSync(invokedPath) ? fs9.realpathSync(invokedPath) : path11.resolve(invokedPath);
-    const resolvedSelf = fs9.existsSync(__filename) ? fs9.realpathSync(__filename) : path11.resolve(__filename);
+    const resolvedInvoked = fs10.existsSync(invokedPath) ? fs10.realpathSync(invokedPath) : path12.resolve(invokedPath);
+    const resolvedSelf = fs10.existsSync(__filename) ? fs10.realpathSync(__filename) : path12.resolve(__filename);
     if (process.platform === "win32") {
       return resolvedInvoked.toLowerCase() === resolvedSelf.toLowerCase();
     }

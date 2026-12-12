@@ -170,6 +170,8 @@ interface AIAgentPanelProps {
   onRejectAllInMessage: (messageId: string) => void;
   onInspectProposalDiff: (proposal: AgentProposal) => void;
   onClearChat: () => void;
+  isCancelling?: boolean;
+  onCancelRun?: () => void;
 }
 
 const ExecutionChecklistCard: React.FC<{ items: AgentChecklistItem[]; title?: string }> = ({
@@ -805,6 +807,8 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
   onRejectAllInMessage,
   onInspectProposalDiff,
   onClearChat,
+  isCancelling = false,
+  onCancelRun,
 }) => {
   const [input, setInput] = useState('');
   const [includeActive, setIncludeActive] = useState(true);
@@ -1781,13 +1785,22 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                     ? 'Build Mode On — reads files, creates folders/files, and runs build & test commands autonomously in sandbox before saving.'
                     : 'Build Mode Off — asks permission before applying edits or running build commands.'
                 }
-                className="px-2 py-1 rounded border flex items-center gap-1.5 transition-colors text-xs font-medium shrink-0"
+                className={`px-2 py-1 rounded border flex items-center gap-1.5 transition-colors text-xs font-medium shrink-0 ${
+                  buildMode && isLoading ? 'hce-build-mode-active-sweep' : ''
+                }`}
                 style={{
                   borderColor: buildMode ? 'var(--hce-accent)' : 'var(--hce-border)',
-                  backgroundColor: buildMode ? 'var(--hce-accent-soft)' : 'transparent',
-                  color: buildMode ? 'var(--hce-accent)' : 'var(--hce-text-muted)',
+                  backgroundColor:
+                    buildMode && isLoading
+                      ? undefined
+                      : buildMode
+                        ? 'var(--hce-accent-soft)'
+                        : 'transparent',
+                  color:
+                    buildMode && isLoading ? '#ffffff' : buildMode ? 'var(--hce-accent)' : 'var(--hce-text-muted)',
                 }}
               >
+                {buildMode && isLoading && <span aria-hidden="true" className="hce-build-sweep-beam" />}
                 <Hammer className="w-3.5 h-3.5 shrink-0" />
                 <span>Build Mode</span>
               </button>
@@ -1814,7 +1827,7 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                 )}
               </button>
 
-              {/* Circular Up-Arrow Send Button with Animated Line Ring while sending/working */}
+              {/* Circular Send or Stop Button */}
               <div className="relative w-9 h-9 flex items-center justify-center">
                 {isLoading && (
                   <svg
@@ -1842,16 +1855,31 @@ export const AIAgentPanel: React.FC<AIAgentPanelProps> = ({
                     />
                   </svg>
                 )}
-                <button
-                  type="submit"
-                  disabled={!canSubmit}
-                  aria-label={isLoading ? 'Queue prompt for AI Agent' : 'Send message to AI Agent'}
-                  title={isLoading ? 'Queue next prompt' : 'Send prompt'}
-                  className="w-7 h-7 rounded-full text-white flex items-center justify-center disabled:opacity-40 transition-all hover:opacity-90"
-                  style={{ backgroundColor: 'var(--hce-accent)' }}
-                >
-                  <ArrowUp className="w-4 h-4" />
-                </button>
+                {isLoading ? (
+                  <button
+                    type="button"
+                    onClick={onCancelRun}
+                    disabled={isCancelling}
+                    aria-label="Stop AI Agent task"
+                    title="Stop current task and preserve completed work"
+                    data-testid="agent-stop-button"
+                    className="w-7 h-7 rounded-full text-white flex items-center justify-center transition-all hover:opacity-90 disabled:opacity-50"
+                    style={{ backgroundColor: 'var(--hce-danger)' }}
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!canSubmit}
+                    aria-label="Send message to AI Agent"
+                    title="Send prompt"
+                    className="w-7 h-7 rounded-full text-white flex items-center justify-center disabled:opacity-40 transition-all hover:opacity-90"
+                    style={{ backgroundColor: 'var(--hce-accent)' }}
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             </div>
           </div>

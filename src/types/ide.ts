@@ -369,6 +369,30 @@ export interface AgentChangedFileSummary {
   formatterUsed?: string;
 }
 
+export type AiProviderId = 'openrouter' | 'groq' | 'gemini';
+
+export interface AiModelCapabilityInfo {
+  id: string;
+  label: string;
+  providerId: AiProviderId;
+  supportsTools: boolean;
+  supportsStructuredOutput: boolean;
+  supportsVision: boolean;
+  freeTier: boolean;
+  description?: string;
+}
+
+export interface AiRoutingSnapshot {
+  routing: {
+    priorityOrder: AiProviderId[];
+    selectedProvider: 'auto' | AiProviderId;
+    selectedModels: Partial<Record<AiProviderId, string>>;
+  };
+  defaultPriorityOrder: AiProviderId[];
+  modelsByProvider: Record<AiProviderId, AiModelCapabilityInfo[]>;
+  configuredProviders: AiProviderId[];
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
@@ -376,6 +400,7 @@ export interface AgentMessage {
   timestamp: number;
   durationMs?: number;
   buildMode?: boolean;
+  cancelled?: boolean;
   suggestedWorkspaceName?: string;
   modelUsed?: string;
   traces?: ToolTraceStep[];

@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { GoogleGenAI, Part } from '@google/genai';
-import { generateWithModelFallback } from './geminiFailover.ts';
+import { generateWithProviderRouting, isAbortLikeError } from './aiProviderRouter.ts';
+import type { EnvConfigOptions } from './envConfig.ts';
 import {
   buildSanitizedChildEnv,
   issueScopedToken,
@@ -1042,7 +1043,11 @@ export async function inspectScreenshotWithVision(params: {
   ownerSid: string;
   question?: string;
   aiClient: GoogleGenAI | null;
+  forceInjectedGeminiClient?: boolean;
   preferredModelId?: string;
+  providerOverride?: 'auto' | 'openrouter' | 'groq' | 'gemini';
+  signal?: AbortSignal;
+  envOptions?: EnvConfigOptions;
 }): Promise<{
   ok: boolean;
   artifact?: SerializedScreenshotArtifact;
@@ -1065,26 +1070,6 @@ export async function inspectScreenshotWithVision(params: {
 
   const telemetryDefects = deriveTelemetryDefects(artifact.telemetry);
 
-  if (!params.aiClient) {
-    const inspection: VisionInspectionResult = {
-      inspected: false,
-      verdict: telemetryDefects.length > 0 ? 'defects_found' : 'inspection_unavailable',
-      summary:
-        telemetryDefects.length > 0
-          ? `DOM/browser telemetry detected ${telemetryDefects.length} issue(s); Gemini vision inspection is unavailable because GEMINI_API_KEY is not configured.`
-          : 'Screenshot PNG and DOM telemetry captured, but multimodal Gemini vision inspection requires GEMINI_API_KEY.',
-      defects: telemetryDefects,
-      recommendedFixes: telemetryDefects.length > 0 ? ['Resolve the detected DOM overflow/console/overlap issues and recapture.'] : [],
-    };
-    artifact.visionInspection = inspection;
-    return {
-      ok: false,
-      artifact: serializeScreenshotArtifact(artifact),
-      inspection,
-      pngBuffer: artifact.pngBuffer,
-    };
-  }
-
   const promptText = [
     `Inspect this captured application UI screenshot (${artifact.viewportLabel}, ${artifact.width}x${artifact.height}, entry: ${artifact.entryPath}).`,
     params.question ? `Focus question: ${params.question}` : '',
@@ -1106,15 +1091,21 @@ export async function inspectScreenshotWithVision(params: {
   ];
 
   try {
-    const res = await generateWithModelFallback({
-      generateContent: (p) => params.aiClient!.models.generateContent(p),
+    const res = await generateWithProviderRouting({
+      customGeminiClient: params.aiClient,
+      forceInjectedGeminiClient: params.forceInjectedGeminiClient,
+      providerOverride: params.providerOverride,
+      modelOverride: params.preferredModelId,
+      envOptions: params.envOptions,
+      signal: params.signal,
+      needsImages: true,
+      needsTools: false,
       contents: [{ role: 'user', parts }],
       systemInstruction:
         'You are a strict UI visual QA engineer. Describe only what is visibly rendered in the PNG screenshot and DOM telemetry.',
       tools: undefined,
       reasoning: 'fast',
       mode: 'ask',
-      preferredModelId: params.preferredModelId,
     });
 
     const rawText = (res.response.text ?? '').trim();
@@ -1168,6 +1159,9 @@ export async function inspectScreenshotWithVision(params: {
       pngBuffer: artifact.pngBuffer,
     };
   } catch (err) {
+    if (params.signal?.aborted || isAbortLikeError(err)) {
+      throw err;
+    }
     const inspection: VisionInspectionResult = {
       inspected: false,
       verdict: telemetryDefects.length > 0 ? 'defects_found' : 'inspection_unavailable',
@@ -1191,7 +1185,11 @@ export async function compareScreenshotsWithVision(params: {
   ownerSid: string;
   goal?: string;
   aiClient: GoogleGenAI | null;
+  forceInjectedGeminiClient?: boolean;
   preferredModelId?: string;
+  providerOverride?: 'auto' | 'openrouter' | 'groq' | 'gemini';
+  signal?: AbortSignal;
+  envOptions?: EnvConfigOptions;
 }): Promise<{
   ok: boolean;
   improved: boolean;
@@ -1242,20 +1240,16 @@ export async function compareScreenshotsWithVision(params: {
     overlapsAfter: after.telemetry.overlappingElements.length,
   };
 
-  if (!params.aiClient) {
-    const improved = afterDefects.length < beforeDefects.length && afterDefects.length === 0;
-    return {
-      ok: false,
-      improved,
-      summary: `DOM comparison: defects changed from ${beforeDefects.length} to ${afterDefects.length}. Multimodal pixel comparison requires GEMINI_API_KEY.`,
-      remainingDefects: afterDefects,
-      telemetryDelta,
-    };
-  }
-
   try {
-    const res = await generateWithModelFallback({
-      generateContent: (p) => params.aiClient!.models.generateContent(p),
+    const res = await generateWithProviderRouting({
+      customGeminiClient: params.aiClient,
+      forceInjectedGeminiClient: params.forceInjectedGeminiClient,
+      providerOverride: params.providerOverride,
+      modelOverride: params.preferredModelId,
+      envOptions: params.envOptions,
+      signal: params.signal,
+      needsImages: true,
+      needsTools: false,
       contents: [
         {
           role: 'user',
@@ -1279,7 +1273,6 @@ export async function compareScreenshotsWithVision(params: {
       tools: undefined,
       reasoning: 'fast',
       mode: 'ask',
-      preferredModelId: params.preferredModelId,
     });
 
     const raw = (res.response.text ?? '').trim();
@@ -1326,6 +1319,9 @@ export async function compareScreenshotsWithVision(params: {
       telemetryDelta,
     };
   } catch (err) {
+    if (params.signal?.aborted || isAbortLikeError(err)) {
+      throw err;
+    }
     return {
       ok: false,
       improved: false,

@@ -41,17 +41,24 @@ export function classifyBuildModeCommand(params: {
   }
 
   // Even in Build Mode, external remote pushes or destructive system-wide patterns stay gated.
-  const segments = parseCommandSegments(params.command);
-  for (const seg of segments) {
-    if (seg.cmd === 'git') {
-      const sub = (seg.args[0] ?? '').toLowerCase();
-      if (sub === 'push' || sub === 'remote') {
-        return {
-          executeImmediately: false,
-          reason: `Git "${sub}" modifies remote repository settings or branches and still requires user permission.`,
-        };
+  try {
+    const segments = parseCommandSegments(params.command);
+    for (const seg of segments) {
+      if (seg.cmd === 'git') {
+        const sub = (seg.args[0] ?? '').toLowerCase();
+        if (sub === 'push' || sub === 'remote') {
+          return {
+            executeImmediately: false,
+            reason: `Git "${sub}" modifies remote repository settings or branches and still requires user permission.`,
+          };
+        }
       }
     }
+  } catch (err) {
+    return {
+      executeImmediately: false,
+      reason: err instanceof Error ? err.message : 'Unsupported command syntax in agent sandbox.',
+    };
   }
 
   return {

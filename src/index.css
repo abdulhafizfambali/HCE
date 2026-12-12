@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
+@import "@xterm/xterm/css/xterm.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root,
@@ -167,23 +168,46 @@ body,
   font-family: var(--hce-font-code) !important;
 }
 
-/* Crisp IDE scrollbars */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+/* Build Mode Light-Sweep Animation */
+@keyframes hce-build-beam-sweep {
+  0% {
+    transform: translateX(-160%) skewX(-22deg);
+  }
+  100% {
+    transform: translateX(280%) skewX(-22deg);
+  }
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
+.hce-build-mode-active-sweep {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  box-shadow: none !important;
+  background-color: var(--hce-accent) !important;
+  border-color: var(--hce-accent) !important;
+  color: #ffffff !important;
 }
 
-::-webkit-scrollbar-thumb {
-  background: rgba(139, 148, 158, 0.28);
-  border-radius: 4px;
+.hce-build-mode-active-sweep * {
+  color: #ffffff !important;
+  fill: #ffffff !important;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(139, 148, 158, 0.48);
+.hce-build-sweep-beam {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 55%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.72) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  animation: hce-build-beam-sweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  z-index: 10;
 }
 
 @media (prefers-reduced-motion: reduce) {

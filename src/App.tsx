@@ -61,6 +61,7 @@ import type { PreviewSessionInfo } from './components/IntegratedBrowser';
 import { BottomPanel } from './components/BottomPanel';
 import type {
   TerminalExecStreamCallbacks,
+  WorkspaceTerminalDelta,
   WorkspaceTerminalExecResult,
 } from './components/BottomPanel';
 import { AIAgentPanel } from './components/AIAgentPanel';
@@ -268,6 +269,31 @@ export default function App() {
   const [agentStartedAt, setAgentStartedAt] = useState<number | null>(null);
   const [lastAgentDurationMs, setLastAgentDurationMs] = useState<number | null>(null);
   const [agentPromptQueue, setAgentPromptQueue] = useState<QueuedAgentPrompt[]>([]);
+  const [isAgentCancelling, setIsAgentCancelling] = useState(false);
+  const activeAgentAbortRef = useRef<{ requestId: string; controller: AbortController } | null>(null);
+
+  const handleCancelAgentTurn = useCallback(async () => {
+    const active = activeAgentAbortRef.current;
+    if (!active || isAgentCancelling) return;
+    setIsAgentCancelling(true);
+    setAgentPromptQueue([]);
+    setAgentLiveStatus('Stopping agent and preserving completed work...');
+
+    try {
+      await hceFetch('/api/agent/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: active.requestId }),
+      });
+    } catch {
+      // ignore
+    }
+
+    setTimeout(() => {
+      active.controller.abort();
+    }, 600);
+  }, [isAgentCancelling]);
+
   const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<{
     prompt: () => Promise<void>;
     userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
@@ -1610,6 +1636,49 @@ export default function App() {
     []
   );
 
+  const handleTerminalWorkspaceDelta = useCallback(
+    (delta: WorkspaceTerminalDelta) => {
+      if (delta.updatedFiles.length > 0 || delta.deletedPaths.length > 0) {
+        setFiles((prev) => {
+          const next = { ...prev };
+          for (const d of delta.deletedPaths) {
+            delete next[d];
+          }
+          for (const f of delta.updatedFiles) {
+            next[f.path] = f;
+          }
+          return next;
+        });
+        const activeLocal = localFolderHandleRef.current;
+        if (activeLocal) {
+          for (const f of delta.updatedFiles) {
+            void writeLocalFile(activeLocal, f.path, f.content);
+          }
+          for (const d of delta.deletedPaths) {
+            void deleteLocalFile(activeLocal, d);
+          }
+        }
+      }
+      if (delta.createdFolders.length > 0) {
+        setFolders((prev) => {
+          const set = new Set(prev);
+          for (const folder of delta.createdFolders) set.add(folder);
+          return Array.from(set).sort();
+        });
+      }
+    },
+    []
+  );
+
+  const handleDetectedTerminalPort = useCallback((port: number, label: string) => {
+    if (port === 3000 || port === 5500) return;
+    setCustomForwardedPorts((prev) => {
+      if (prev.some((p) => p.port === port)) return prev;
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+      return [...prev, createForwardedPortEntry(port, origin, label, 'Terminal Process')];
+    });
+  }, []);
+
   const handleExecuteWorkspaceCommand = useCallback(
     async (
       sessionId: string,
@@ -1788,34 +1857,7 @@ export default function App() {
         ? (data.createdFolders as string[])
         : [];
 
-      if (updatedFiles.length > 0 || deletedPaths.length > 0) {
-        setFiles((prev) => {
-          const next = { ...prev };
-          for (const d of deletedPaths) {
-            delete next[d];
-          }
-          for (const f of updatedFiles) {
-            next[f.path] = f;
-          }
-          return next;
-        });
-        if (localFolderHandle) {
-          for (const f of updatedFiles) {
-            void writeLocalFile(localFolderHandle, f.path, f.content);
-          }
-          for (const d of deletedPaths) {
-            void deleteLocalFile(localFolderHandle, d);
-          }
-        }
-      }
-
-      if (createdFolders.length > 0) {
-        setFolders((prev) => {
-          const set = new Set(prev);
-          for (const folder of createdFolders) set.add(folder);
-          return Array.from(set).sort();
-        });
-      }
+      handleTerminalWorkspaceDelta({ updatedFiles, deletedPaths, createdFolders });
 
       appendLog(`Terminal [${effectiveWorkspaceName}]: $ ${command} (exit ${data.exitCode ?? 0})`);
 
@@ -2114,10 +2156,15 @@ export default function App() {
             content: m.content,
           }));
 
+        const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const controller = new AbortController();
+        activeAgentAbortRef.current = { requestId, controller };
+
         const response = await hceFetch('/api/agent/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            requestId,
             prompt,
             mode: 'agent',
             buildMode,
@@ -2135,6 +2182,7 @@ export default function App() {
             workspace: workspacePayload,
             stream: true,
           }),
+          signal: controller.signal,
         });
 
         const contentType = response.headers.get('content-type') || '';
@@ -2241,10 +2289,10 @@ export default function App() {
                 }
               } else if (ev.type === 'error' && typeof ev.error === 'string') {
                 throw new Error(ev.error);
-              } else if (ev.type === 'done') {
+              } else if (ev.type === 'cancelled' || ev.type === 'done') {
                 receivedDone = true;
                 finalPayload = {
-                  reply: typeof ev.reply === 'string' ? ev.reply : 'Done.',
+                  reply: typeof ev.reply === 'string' ? ev.reply : (ev.type === 'cancelled' ? 'Task cancelled. Completed work preserved.' : 'Done.'),
                   modelUsed: typeof ev.modelUsed === 'string' ? ev.modelUsed : undefined,
                   durationMs: typeof ev.durationMs === 'number' ? ev.durationMs : undefined,
                   buildMode: Boolean(ev.buildMode),
@@ -2438,15 +2486,20 @@ export default function App() {
       } catch (err) {
         const totalDurationMs = Math.max(0, Date.now() - turnStartedAt);
         setLastAgentDurationMs(totalDurationMs);
+        const isAbort =
+          err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted'));
         const errorMsg: AgentMessage = {
           id: `msg-${Date.now()}-err`,
-          role: 'error',
-          content: err instanceof Error ? err.message : 'Failed to communicate with AI Agent.',
+          role: isAbort ? 'assistant' : 'error',
+          content: isAbort ? 'Task cancelled by user. Completed work preserved.' : (err instanceof Error ? err.message : 'Failed to communicate with AI Agent.'),
           timestamp: Date.now(),
           durationMs: totalDurationMs,
+          cancelled: isAbort,
         };
         setAgentMessages((prev) => [...prev, errorMsg]);
       } finally {
+        activeAgentAbortRef.current = null;
+        setIsAgentCancelling(false);
         agentRunningRef.current = false;
         setAgentStartedAt(null);
         setAgentLiveStatus('');
@@ -3511,6 +3564,8 @@ export default function App() {
               onRunWorkspaceCommand={handleExecuteWorkspaceCommand}
               onStopWorkspaceCommand={handleStopWorkspaceCommand}
               onTerminalRunningChange={setRunningTerminalSessionId}
+              onWorkspaceDeltaSync={handleTerminalWorkspaceDelta}
+              onDetectedTerminalPort={handleDetectedTerminalPort}
               onClearOutput={() => setOutputLogs([])}
               onAddPort={(entry) => {
                 setCustomForwardedPorts((prev) => [...prev, entry]);
@@ -3593,6 +3648,8 @@ export default function App() {
                   buildRevertSnapshotsRef.current.clear();
                   setAgentMessages([]);
                 }}
+                isCancelling={isAgentCancelling}
+                onCancelRun={handleCancelAgentTurn}
               />
             </div>
           </>

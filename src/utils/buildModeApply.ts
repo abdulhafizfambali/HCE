@@ -23,6 +23,7 @@ export function applyWorkspaceProposalsBatch(params: {
   let nextFiles: Record<string, WorkspaceFile> = { ...params.currentFiles };
   const folderSet = new Set<string>(params.currentFolders);
   let nextWorkspaceName = params.currentWorkspaceName;
+  let rootAlias = '';
   const deletedPathsSet = new Set<string>();
   const diskWriteMap = new Map<string, string>();
   const diskDeleteSet = new Set<string>();
@@ -36,6 +37,14 @@ export function applyWorkspaceProposalsBatch(params: {
       nextWorkspaceName = params.suggestedWorkspaceName;
     }
   }
+
+  const normalizeRel = (raw: string): string => {
+    const trimmed = raw.replace(/^\/+|\/+$/g, '');
+    if (rootAlias && trimmed.startsWith(`${rootAlias}/`)) {
+      return trimmed.slice(rootAlias.length + 1);
+    }
+    return trimmed;
+  };
 
   for (const proposal of params.proposals) {
     if (proposal.action === 'command') {
@@ -54,7 +63,7 @@ export function applyWorkspaceProposalsBatch(params: {
         continue;
       }
 
-      const folderPrefix = (proposal.path ?? '').replace(/^\/+|\/+$/g, '');
+      const folderPrefix = normalizeRel(proposal.path ?? '');
       for (const p of Object.keys(nextFiles)) {
         if (p === folderPrefix || p.startsWith(`${folderPrefix}/`)) {
           delete nextFiles[p];
@@ -72,7 +81,7 @@ export function applyWorkspaceProposalsBatch(params: {
     }
 
     if (proposal.action === 'delete') {
-      const cleanDel = (proposal.path ?? '').replace(/^\/+/, '');
+      const cleanDel = normalizeRel(proposal.path ?? '');
       if (cleanDel && nextFiles[cleanDel]) {
         delete nextFiles[cleanDel];
         deletedPathsSet.add(cleanDel);
@@ -83,9 +92,8 @@ export function applyWorkspaceProposalsBatch(params: {
     }
 
     if (proposal.action === 'rename') {
-      const oldClean = (proposal.path ?? '').replace(/^\/+|\/+$/g, '');
-      const newClean = (proposal.newPath || proposal.proposedContent || '')
-        .replace(/^\/+|\/+$/g, '');
+      const oldClean = normalizeRel(proposal.path ?? '');
+      const newClean = normalizeRel(proposal.newPath || proposal.proposedContent || '');
       if (oldClean && newClean) {
         if (nextFiles[oldClean]) {
           const prevFile = nextFiles[oldClean];
@@ -169,18 +177,25 @@ export function applyWorkspaceProposalsBatch(params: {
       const cleanFolder = (proposal.path ?? '').replace(/^\/+|\/+$/g, '');
       if (cleanFolder) {
         if (proposal.isWorkspaceRoot) {
-          nextWorkspaceName = cleanFolder.split('/')[0];
+          const rootName = cleanFolder.split('/')[0];
+          nextWorkspaceName = rootName;
+          if (!rootAlias && (Object.keys(params.currentFiles).length === 0 || !params.currentWorkspaceName || params.currentWorkspaceName === rootName)) {
+            rootAlias = rootName;
+          }
         } else {
-          const parts = cleanFolder.split('/');
-          for (let i = 1; i <= parts.length; i++) {
-            folderSet.add(parts.slice(0, i).join('/'));
+          const normalizedFolder = normalizeRel(cleanFolder);
+          if (normalizedFolder && normalizedFolder !== rootAlias) {
+            const parts = normalizedFolder.split('/');
+            for (let i = 1; i <= parts.length; i++) {
+              folderSet.add(parts.slice(0, i).join('/'));
+            }
           }
         }
       }
       continue;
     }
 
-    const cleanPath = (proposal.path ?? '').replace(/^\/+/, '');
+    const cleanPath = normalizeRel(proposal.path ?? '');
     if (!cleanPath) continue;
     const pathParts = cleanPath.split('/');
     for (let i = 1; i < pathParts.length; i++) {

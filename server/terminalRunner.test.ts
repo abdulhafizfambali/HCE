@@ -173,3 +173,110 @@ test('runWorkspaceCommand supports command aliases (cls, dir) and git add/commit
   assert.equal(gitRes.gitCommitCreated?.message, 'Initial commit');
   assert.deepEqual(gitRes.gitCommitCreated?.committedPaths, ['README.md']);
 });
+
+test('runWorkspaceCommand (callerContext=human) executes real shell pipelines, inline node/python3, real git, and strips secrets', async () => {
+  const prevSecret = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'HCE_HUMAN_TEST_SECRET_DO_NOT_LEAK';
+  const sessionId = `human-exec-${Date.now()}`;
+  try {
+    // 1. Real pipes and redirection + inline node/python3
+    const pipeRes = await runWorkspaceCommand({
+      sessionId,
+      workspaceName: 'HumanShellProj',
+      callerContext: 'human',
+      command: 'printf "banana\\napple\\ncherry\\n" | sort > sorted.txt && cat sorted.txt',
+      cwd: '',
+      files: [],
+      folders: [],
+    });
+    assert.equal(pipeRes.exitCode, 0);
+    assert.equal(pipeRes.executionMode, 'cloud-sandbox');
+    assert.match(pipeRes.stdout, /apple\s+banana\s+cherry/);
+    assert.equal(
+      pipeRes.updatedFiles.some((f) => f.path === 'sorted.txt' && f.content.includes('apple')),
+      true
+    );
+
+    const inlineRes = await runWorkspaceCommand({
+      sessionId,
+      workspaceName: 'HumanShellProj',
+      callerContext: 'human',
+      command: 'node -e "console.log(21*2)" && python3 -c "print(\'PY_INLINE_OK\')"',
+      cwd: '',
+      files: [],
+      folders: [],
+    });
+    assert.equal(inlineRes.exitCode, 0);
+    assert.match(inlineRes.stdout, /42/);
+    assert.match(inlineRes.stdout, /PY_INLINE_OK/);
+
+    // 2. Real env output strips GEMINI_API_KEY while preserving shell context
+    const envRes = await runWorkspaceCommand({
+      sessionId,
+      workspaceName: 'HumanShellProj',
+      callerContext: 'human',
+      command: 'env',
+      cwd: '',
+      files: [],
+      folders: [],
+    });
+    assert.equal(envRes.exitCode, 0);
+    assert.equal(envRes.stdout.includes('HCE_HUMAN_TEST_SECRET_DO_NOT_LEAK'), false);
+    assert.match(envRes.stdout, /TERM_PROGRAM=HafizCodeEditor/);
+
+    // 3. Real git binary works in human shell without fake commit stubs
+    const gitRealRes = await runWorkspaceCommand({
+      sessionId,
+      workspaceName: 'HumanShellProj',
+      callerContext: 'human',
+      command: 'git --version && git init -q && git status -s',
+      cwd: '',
+      files: [],
+      folders: [],
+    });
+    assert.equal(gitRealRes.exitCode, 0);
+    assert.match(gitRealRes.stdout, /git version/);
+
+    // 4. Non-existent cwd does NOT create phantom folders; resets cleanly to root
+    const badCwdRes = await runWorkspaceCommand({
+      sessionId,
+      workspaceName: 'HumanShellProj',
+      callerContext: 'human',
+      command: 'pwd',
+      cwd: 'nonexistent-folder',
+      files: [],
+      folders: [],
+    });
+    assert.equal(badCwdRes.exitCode, 0);
+    assert.equal(badCwdRes.newCwd, '');
+    assert.equal(badCwdRes.stdout.trim().endsWith('/HumanShellProj'), true);
+  } finally {
+    if (prevSecret === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevSecret;
+  }
+});
+
+test('runWorkspaceCommand executes directly in localWorkspaceRoot on disk without cloud-sandbox copying', async () => {
+  const fs = await import('node:fs/promises');
+  const tmpLocal = await fs.mkdtemp(path.join(os.tmpdir(), 'hce-local-root-'));
+  try {
+    await fs.writeFile(path.join(tmpLocal, 'hello.js'), 'console.log("LOCAL_DISK_OK");\n', 'utf8');
+    const res = await runWorkspaceCommand({
+      sessionId: `local-exec-${Date.now()}`,
+      workspaceName: path.basename(tmpLocal),
+      localWorkspaceRoot: tmpLocal,
+      callerContext: 'human',
+      command: 'pwd && node hello.js && echo "from-local" > created.txt',
+      cwd: '',
+      files: [],
+      folders: [],
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.executionMode, 'local');
+    assert.match(res.stdout, /LOCAL_DISK_OK/);
+    const createdOnDisk = await fs.readFile(path.join(tmpLocal, 'created.txt'), 'utf8');
+    assert.equal(createdOnDisk.trim(), 'from-local');
+  } finally {
+    await fs.rm(tmpLocal, { recursive: true, force: true });
+  }
+});

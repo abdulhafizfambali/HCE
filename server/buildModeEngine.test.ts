@@ -87,3 +87,26 @@ test('syncSandboxCommandChangesToProposals folds command-generated files cleanly
   assert.equal(lockProp?.status, 'approved');
   assert.equal(updated.some((p) => p.action === 'create_folder' && p.path === 'dist'), true);
 });
+
+test('classifyBuildModeCommand and launchWorkspaceApplication return structured errors instead of throwing on shell pipe operators', async () => {
+  const pipeDecision = classifyBuildModeCommand({
+    buildMode: true,
+    command: 'node --test | tail -n 20',
+    requiresApprovalInReviewMode: true,
+    reviewReason: 'Runs tests',
+  });
+  assert.equal(pipeDecision.executeImmediately, false);
+  assert.match(pipeDecision.reason, /Unsupported shell operator/);
+
+  const { launchWorkspaceApplication } = await import('./appLauncher');
+  const launchRes = await launchWorkspaceApplication({
+    ownerSid: 'sid-pipe-test',
+    sandboxSessionId: 'pipe-launch-test',
+    workspaceName: 'pipe-proj',
+    filesMap: new Map([['server.js', 'console.log("hi");\n']]),
+    folders: [],
+    startCommand: 'node server.js | tee out.log',
+  });
+  assert.equal(launchRes.ok, false);
+  assert.match(launchRes.error || '', /Unsupported shell operator/);
+});

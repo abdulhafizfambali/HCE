@@ -33,6 +33,15 @@ test('applyWorkspaceProposalsBatch synchronously materializes folders and files 
       proposedContent: 'console.log("updated");',
       status: 'approved',
     },
+    {
+      id: 'p4',
+      action: 'create',
+      path: 'university-management-system/src/routes.js',
+      rationale: 'Create routes inside src',
+      originalContent: '',
+      proposedContent: 'export const ok = true;',
+      status: 'approved',
+    },
   ];
 
   const batch = applyWorkspaceProposalsBatch({
@@ -46,11 +55,14 @@ test('applyWorkspaceProposalsBatch synchronously materializes folders and files 
   });
 
   assert.equal(batch.nextWorkspaceName, 'university-management-system');
-  assert.deepEqual(batch.nextFolders, ['university-management-system']);
-  assert.equal(
-    batch.nextFiles['university-management-system/server.js']?.content,
-    'console.log("updated");'
+  // Root alias prefix is stripped so files live cleanly at project root (no double-nesting)
+  assert.deepEqual(batch.nextFolders, ['src']);
+  assert.equal(batch.nextFiles['university-management-system/server.js'], undefined);
+  assert.equal(batch.nextFiles['server.js']?.content, 'console.log("updated");');
+  assert.equal(batch.nextFiles['src/routes.js']?.content, 'export const ok = true;');
+  assert.equal(batch.filesToWriteToDisk.length, 2);
+  assert.deepEqual(
+    batch.filesToWriteToDisk.map((f) => f.path).sort(),
+    ['server.js', 'src/routes.js']
   );
-  assert.equal(batch.filesToWriteToDisk.length, 1);
-  assert.equal(batch.filesToWriteToDisk[0].content, 'console.log("updated");');
 });

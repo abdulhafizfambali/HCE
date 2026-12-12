@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { buildSanitizedChildEnv } from './security.ts';
@@ -24,12 +25,33 @@ export interface ResolvedExecutable {
   source: string;
 }
 
+export type ShellId =
+  | 'pwsh'
+  | 'powershell'
+  | 'cmd'
+  | 'git-bash'
+  | 'bash'
+  | 'zsh'
+  | 'sh';
+
+export interface DetectedShellInfo {
+  id: ShellId;
+  label: string;
+  executable: string;
+  args: string[];
+  available: boolean;
+  isDefault: boolean;
+}
+
 export interface WorkspaceVenvInfo {
   venvName: string;
   venvDir: string;
   binDir: string;
   pythonBin: string;
   pipBin?: string;
+  activateSh?: string;
+  activatePs1?: string;
+  activateBat?: string;
 }
 
 export interface SafeSpawnSpec {
@@ -112,12 +134,23 @@ export async function detectWorkspaceVenv(
             break;
           }
         }
+        const activateShCand = p.join(binDir, 'activate');
+        const activatePs1Cand = p.join(binDir, 'Activate.ps1');
+        const activateBatCand = p.join(binDir, 'activate.bat');
+        const [shProbe, ps1Probe, batProbe] = await Promise.all([
+          probeExecutableFile(activateShCand, platform, fsProbe),
+          probeExecutableFile(activatePs1Cand, platform, fsProbe),
+          probeExecutableFile(activateBatCand, platform, fsProbe),
+        ]);
         return {
           venvName,
           venvDir,
           binDir,
           pythonBin: pyCand,
           pipBin,
+          activateSh: shProbe.exists ? activateShCand : undefined,
+          activatePs1: ps1Probe.exists ? activatePs1Cand : undefined,
+          activateBat: batProbe.exists ? activateBatCand : undefined,
         };
       }
     }
@@ -576,6 +609,52 @@ export async function commandExistsOnHost(
   return resolved !== null;
 }
 
+/**
+ * On POSIX hosts where `python3` exists on PATH but `python` does not,
+ * materializes an executable `python` symlink/wrapper pointing strictly to the real `python3`.
+ * Never fabricates missing packages (e.g. pip) or missing compilers (e.g. javac).
+ */
+export async function ensurePosixPythonShim(
+  shimBinDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): Promise<string | null> {
+  if (platform === 'win32' || !shimBinDir) return null;
+
+  const rawPath = getEnvValueCI(env, 'PATH');
+  const cleanPathDirs = rawPath
+    .split(':')
+    .map((d) => d.trim().replace(/^"(.*)"$/, '$1'))
+    .filter((d) => Boolean(d) && path.resolve(d) !== path.resolve(shimBinDir));
+
+  const directPython = await searchDirsForCommand(['python'], cleanPathDirs, [''], platform, defaultFsProbe);
+  if (directPython) {
+    return null;
+  }
+
+  const realPython3 = await searchDirsForCommand(
+    ['python3'],
+    [...cleanPathDirs, '/usr/bin', '/bin', '/usr/local/bin'],
+    [''],
+    platform,
+    defaultFsProbe
+  );
+  if (!realPython3) {
+    return null;
+  }
+
+  await fs.mkdir(shimBinDir, { recursive: true });
+  const shimPath = path.join(shimBinDir, 'python');
+  try {
+    await fs.rm(shimPath, { force: true }).catch(() => undefined);
+    await fs.symlink(realPython3, shimPath);
+  } catch {
+    const wrapper = `#!/bin/sh\nexec "${realPython3.replace(/"/g, '\\"')}" "$@"\n`;
+    await fs.writeFile(shimPath, wrapper, { mode: 0o755 });
+  }
+  return shimBinDir;
+}
+
 export interface ToolchainEntryStatus {
   available: boolean;
   path?: string;
@@ -602,17 +681,353 @@ async function readToolVersion(
   }
 }
 
+export async function detectAvailableShells(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  fsProbe?: FilesystemProbe;
+} = {}): Promise<{ defaultShellId: ShellId; shells: DetectedShellInfo[] }> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const fsProbe = options.fsProbe ?? defaultFsProbe;
+  const pathDelimiter = platform === 'win32' ? ';' : ':';
+  const pathDirs = (getEnvValueCI(env, 'PATH') || '')
+    .split(pathDelimiter)
+    .map((d) => d.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+
+  if (platform === 'win32') {
+    const winPath = path.win32;
+    const systemRoot = getEnvValueCI(env, 'SystemRoot') || getEnvValueCI(env, 'WINDIR') || 'C:\\Windows';
+    const programFiles = getEnvValueCI(env, 'ProgramFiles') || 'C:\\Program Files';
+    const programFilesX86 = getEnvValueCI(env, 'ProgramFiles(x86)') || 'C:\\Program Files (x86)';
+    const localAppData = getEnvValueCI(env, 'LOCALAPPDATA') || '';
+
+    const pwshPath = await searchDirsForCommand(
+      ['pwsh.exe'],
+      [
+        ...pathDirs,
+        winPath.join(programFiles, 'PowerShell', '7'),
+        winPath.join(programFiles, 'PowerShell', '7-preview'),
+        winPath.join(localAppData, 'Microsoft', 'WindowsApps'),
+      ],
+      ['.exe'],
+      platform,
+      fsProbe
+    );
+
+    const powershellPath = await searchDirsForCommand(
+      ['powershell.exe'],
+      [
+        winPath.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0'),
+        ...pathDirs,
+      ],
+      ['.exe'],
+      platform,
+      fsProbe
+    );
+
+    const comSpec = getEnvValueCI(env, 'ComSpec');
+    const cmdPath = await searchDirsForCommand(
+      ['cmd.exe'],
+      [
+        comSpec ? winPath.dirname(comSpec) : '',
+        winPath.join(systemRoot, 'System32'),
+        ...pathDirs,
+      ],
+      ['.exe'],
+      platform,
+      fsProbe
+    );
+
+    const gitBashPath = await searchDirsForCommand(
+      ['bash.exe'],
+      [
+        winPath.join(programFiles, 'Git', 'bin'),
+        winPath.join(programFiles, 'Git', 'usr', 'bin'),
+        winPath.join(programFilesX86, 'Git', 'bin'),
+        localAppData ? winPath.join(localAppData, 'Programs', 'Git', 'bin') : '',
+      ],
+      ['.exe'],
+      platform,
+      fsProbe
+    );
+
+    const defaultShellId: ShellId = pwshPath ? 'pwsh' : powershellPath ? 'powershell' : 'cmd';
+    const candidates: DetectedShellInfo[] = [
+      ...(pwshPath
+        ? [
+            {
+              id: 'pwsh' as const,
+              label: 'PowerShell 7',
+              executable: pwshPath,
+              args: ['-NoLogo'],
+              available: true,
+              isDefault: defaultShellId === 'pwsh',
+            },
+          ]
+        : []),
+      ...(powershellPath
+        ? [
+            {
+              id: 'powershell' as const,
+              label: 'PowerShell',
+              executable: powershellPath,
+              args: ['-NoLogo'],
+              available: true,
+              isDefault: defaultShellId === 'powershell',
+            },
+          ]
+        : []),
+      ...(cmdPath
+        ? [
+            {
+              id: 'cmd' as const,
+              label: 'Command Prompt',
+              executable: cmdPath,
+              args: ['/K'],
+              available: true,
+              isDefault: defaultShellId === 'cmd',
+            },
+          ]
+        : []),
+      ...(gitBashPath
+        ? [
+            {
+              id: 'git-bash' as const,
+              label: 'Git Bash',
+              executable: gitBashPath,
+              args: ['--login', '-i'],
+              available: true,
+              isDefault: false,
+            },
+          ]
+        : []),
+    ];
+
+    if (candidates.length === 0) {
+      candidates.push({
+        id: 'cmd',
+        label: 'Command Prompt',
+        executable: comSpec || winPath.join(systemRoot, 'System32', 'cmd.exe'),
+        args: ['/K'],
+        available: true,
+        isDefault: true,
+      });
+    }
+
+    return { defaultShellId, shells: candidates };
+  }
+
+  const bashPath = await searchDirsForCommand(
+    ['bash'],
+    ['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin', ...pathDirs],
+    [''],
+    platform,
+    fsProbe
+  );
+  const zshPath = await searchDirsForCommand(
+    ['zsh'],
+    ['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin', ...pathDirs],
+    [''],
+    platform,
+    fsProbe
+  );
+  const shPath = await searchDirsForCommand(
+    ['sh'],
+    ['/bin', '/usr/bin', ...pathDirs],
+    [''],
+    platform,
+    fsProbe
+  );
+  const pwshUnixPath = await searchDirsForCommand(
+    ['pwsh'],
+    ['/usr/bin', '/usr/local/bin', '/opt/homebrew/bin', ...pathDirs],
+    [''],
+    platform,
+    fsProbe
+  );
+
+  const envShellBase = path.posix.basename(env.SHELL || '').toLowerCase();
+  const defaultShellId: ShellId =
+    platform === 'darwin' && envShellBase === 'zsh' && zshPath
+      ? 'zsh'
+      : bashPath
+        ? 'bash'
+        : zshPath
+          ? 'zsh'
+          : 'sh';
+
+  const shells: DetectedShellInfo[] = [];
+  if (bashPath) {
+    shells.push({
+      id: 'bash',
+      label: 'bash',
+      executable: bashPath,
+      args: ['-i'],
+      available: true,
+      isDefault: defaultShellId === 'bash',
+    });
+  }
+  if (zshPath) {
+    shells.push({
+      id: 'zsh',
+      label: 'zsh',
+      executable: zshPath,
+      args: ['-i'],
+      available: true,
+      isDefault: defaultShellId === 'zsh',
+    });
+  }
+  if (shPath) {
+    shells.push({
+      id: 'sh',
+      label: 'sh',
+      executable: shPath,
+      args: ['-i'],
+      available: true,
+      isDefault: defaultShellId === 'sh',
+    });
+  }
+  if (pwshUnixPath) {
+    shells.push({
+      id: 'pwsh',
+      label: 'PowerShell',
+      executable: pwshUnixPath,
+      args: ['-NoLogo'],
+      available: true,
+      isDefault: false,
+    });
+  }
+
+  if (shells.length === 0) {
+    shells.push({
+      id: 'sh',
+      label: 'sh',
+      executable: '/bin/sh',
+      args: ['-i'],
+      available: true,
+      isDefault: true,
+    });
+  }
+
+  return { defaultShellId, shells };
+}
+
+export interface PythonDiagnostics {
+  available: boolean;
+  executablePath?: string;
+  version?: string;
+  pipAvailable: boolean;
+  pipVersion?: string;
+  ensurepipAvailable: boolean;
+  venvModuleAvailable: boolean;
+  pytestAvailable: boolean;
+  pytestVersion?: string;
+  diagnosticNote?: string;
+}
+
+export async function inspectPythonDiagnostics(sandboxRoot?: string): Promise<PythonDiagnostics> {
+  const pyResolved =
+    (await resolveExecutable('python3', { sandboxRoot })) ||
+    (await resolveExecutable('python', { sandboxRoot }));
+  if (!pyResolved) {
+    return {
+      available: false,
+      pipAvailable: false,
+      ensurepipAvailable: false,
+      venvModuleAvailable: false,
+      pytestAvailable: false,
+      diagnosticNote: 'No Python interpreter found in workspace .venv, system PATH, or standard install folders.',
+    };
+  }
+
+  const pySpec = await buildSafeSpawnCommand(pyResolved, []);
+  const childEnv = buildSanitizedChildEnv(sandboxRoot || process.cwd(), {}, { allowPythonUserSite: true });
+  const version = await readToolVersion(pySpec, '--version', sandboxRoot);
+
+  const probeModule = async (args: string[]): Promise<{ ok: boolean; output: string }> => {
+    try {
+      const { stdout, stderr } = await execFileAsync(pySpec.command, [...pySpec.args, ...args], {
+        timeout: 3000,
+        windowsHide: true,
+        env: childEnv,
+      });
+      return { ok: true, output: `${stdout}\n${stderr}`.trim() };
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      return {
+        ok: false,
+        output: `${e.stdout || ''}\n${e.stderr || ''}\n${e.message || ''}`.trim(),
+      };
+    }
+  };
+
+  const [pipProbe, venvProbe, pytestProbe] = await Promise.all([
+    probeModule(['-m', 'pip', '--version']),
+    probeModule(['-c', 'import venv; has_ep=True\ntry:\n import ensurepip\nexcept Exception:\n has_ep=False\nprint("VENV=1;ENSUREPIP=" + ("1" if has_ep else "0"))']),
+    probeModule(['-m', 'pytest', '--version']),
+  ]);
+
+  const venvModuleAvailable = venvProbe.ok && venvProbe.output.includes('VENV=1');
+  const ensurepipAvailable = venvProbe.ok && venvProbe.output.includes('ENSUREPIP=1');
+
+  const notes: string[] = [];
+  if (!pipProbe.ok) {
+    notes.push('pip is not installed for this Python interpreter.');
+  }
+  if (venvModuleAvailable && !ensurepipAvailable) {
+    notes.push('ensurepip is unavailable on host; `python -m venv .venv` requires `python3-venv` or `--without-pip`.');
+  }
+  if (!pytestProbe.ok) {
+    notes.push('pytest is not installed in the active Python environment.');
+  }
+
+  return {
+    available: true,
+    executablePath: pyResolved.resolvedPath,
+    version,
+    pipAvailable: pipProbe.ok,
+    pipVersion: pipProbe.ok ? pipProbe.output.split(/\r?\n/)[0]?.slice(0, 120) : undefined,
+    ensurepipAvailable,
+    venvModuleAvailable,
+    pytestAvailable: pytestProbe.ok,
+    pytestVersion: pytestProbe.ok ? pytestProbe.output.split(/\r?\n/)[0]?.slice(0, 120) : undefined,
+    diagnosticNote: notes.length > 0 ? notes.join(' ') : undefined,
+  };
+}
+
+export function getPlatformOsLabel(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return 'Windows';
+  if (platform === 'darwin') return 'macOS';
+  if (platform === 'linux') return 'Linux';
+  return platform;
+}
+
 export async function detectInstalledToolchains(sandboxRoot?: string): Promise<{
   platform: NodeJS.Platform;
+  osLabel: string;
+  arch: string;
+  hostname: string;
   venv: WorkspaceVenvInfo | null;
+  defaultShellId: ShellId;
+  shells: DetectedShellInfo[];
+  pythonDiagnostics: PythonDiagnostics;
   toolchains: Record<string, ToolchainEntryStatus>;
 }> {
-  const venv = await detectWorkspaceVenv(sandboxRoot);
+  const [venv, shellInfo, pythonDiagnostics] = await Promise.all([
+    detectWorkspaceVenv(sandboxRoot),
+    detectAvailableShells(),
+    inspectPythonDiagnostics(sandboxRoot),
+  ]);
+
   const probes: Array<{ key: string; bin: string; flag?: string }> = [
     { key: 'python', bin: 'python' },
+    { key: 'python3', bin: 'python3' },
     { key: 'pip', bin: 'pip' },
+    { key: 'pytest', bin: 'pytest' },
     { key: 'node', bin: 'node' },
     { key: 'npm', bin: 'npm' },
+    { key: 'npx', bin: 'npx' },
     { key: 'git', bin: 'git' },
     { key: 'g++', bin: 'g++' },
     { key: 'clang++', bin: 'clang++' },
@@ -625,12 +1040,24 @@ export async function detectInstalledToolchains(sandboxRoot?: string): Promise<{
 
   const entries = await Promise.all(
     probes.map(async (item): Promise<[string, ToolchainEntryStatus]> => {
+      if (item.key === 'pip' && !pythonDiagnostics.pipAvailable) {
+        const directPip = await resolveExecutable('pip', { sandboxRoot });
+        if (!directPip || directPip.prependArgs?.includes('pip')) {
+          return [item.key, { available: false }];
+        }
+      }
+      if (item.key === 'pytest' && !pythonDiagnostics.pytestAvailable) {
+        return [item.key, { available: false }];
+      }
       const resolved = await resolveExecutable(item.bin, { sandboxRoot });
       if (!resolved) {
         return [item.key, { available: false }];
       }
       const spec = await buildSafeSpawnCommand(resolved, []);
       const version = await readToolVersion(spec, item.flag ?? '--version', sandboxRoot);
+      if ((item.key === 'pip' || item.key === 'pytest') && !version) {
+        return [item.key, { available: false, path: resolved.resolvedPath, viaVenv: resolved.viaVenv }];
+      }
       return [
         item.key,
         {
@@ -645,7 +1072,13 @@ export async function detectInstalledToolchains(sandboxRoot?: string): Promise<{
 
   return {
     platform: process.platform,
+    osLabel: getPlatformOsLabel(process.platform),
+    arch: process.arch,
+    hostname: os.hostname(),
     venv,
+    defaultShellId: shellInfo.defaultShellId,
+    shells: shellInfo.shells,
+    pythonDiagnostics,
     toolchains: Object.fromEntries(entries),
   };
 }

@@ -317,7 +317,19 @@ export async function launchWorkspaceApplication(params: {
   }
 
   // Process launch mode
-  const segs = parseCommandSegments(resolvedCmd);
+  let segs: ReturnType<typeof parseCommandSegments>;
+  try {
+    segs = parseCommandSegments(resolvedCmd);
+  } catch (err) {
+    return {
+      ok: false,
+      commandLabel: resolvedCmd,
+      entryPath: staticEntry,
+      startupStdout: '',
+      startupStderr: '',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
   if (segs.length !== 1 || segs[0].redirectOut) {
     return {
       ok: false,

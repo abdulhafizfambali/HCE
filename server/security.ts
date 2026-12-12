@@ -307,6 +307,51 @@ export interface SanitizedChildEnvOptions {
   parentEnv?: NodeJS.ProcessEnv;
   prependedPathEntries?: string[];
   allowPythonUserSite?: boolean;
+  preserveHostHome?: boolean;
+  interactiveUserShell?: boolean;
+}
+
+const SENSITIVE_ENV_EXACT_KEYS = new Set([
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENAI_API_KEY',
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'GROQ_API_KEY',
+  'OPENROUTER_API_KEY',
+  'HCE_SESSION_SECRET',
+  'HCE_ACCESS_CODE',
+  'GITHUB_CLIENT_SECRET',
+  'GITHUB_OAUTH_CLIENT_SECRET',
+  'GOOGLE_CLIENT_SECRET',
+  'OAUTH_CLIENT_SECRET',
+  'NETLIFY_AUTH_TOKEN',
+  'VERCEL_TOKEN',
+  'RENDER_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+]);
+
+function isSensitiveEnvKey(key: string): boolean {
+  const upper = key.trim().toUpperCase();
+  if (SENSITIVE_ENV_EXACT_KEYS.has(upper)) return true;
+  if (
+    upper.startsWith('HCE_') &&
+    (upper.includes('SECRET') || upper.includes('TOKEN') || upper.includes('KEY') || upper.includes('CODE'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function stripSensitiveEnvVars(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    if (isSensitiveEnvKey(k)) continue;
+    cleaned[k] = v;
+  }
+  return cleaned;
 }
 
 function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
@@ -348,7 +393,7 @@ export function buildSanitizedChildEnv(
   options: SanitizedChildEnvOptions = {}
 ): NodeJS.ProcessEnv {
   const platform = options.platform ?? process.platform;
-  const parentEnv = options.parentEnv ?? process.env;
+  const parentEnv = stripSensitiveEnvVars(options.parentEnv ?? process.env);
   const prepended = (options.prependedPathEntries ?? []).filter(
     (entry) => Boolean(entry && !/[\0\r\n"']/.test(entry))
   );
@@ -363,7 +408,6 @@ export function buildSanitizedChildEnv(
       .map((p) => p.trim().replace(/^"(.*)"$/, '$1'))
       .filter((p) => {
         if (!p || /[\0\r\n;"']/.test(p)) return false;
-        // Require rooted/drive Windows path (e.g. C:\...)
         return /^[A-Za-z]:[\\/]/.test(p);
       });
 
@@ -384,24 +428,39 @@ export function buildSanitizedChildEnv(
     addPath(system32);
     addPath(systemRoot);
 
+    const baseWinEnv: NodeJS.ProcessEnv = options.interactiveUserShell
+      ? { ...parentEnv }
+      : {};
+
+    const hostUserProfile = getEnvCaseInsensitive(parentEnv, 'USERPROFILE');
     const winEnv: NodeJS.ProcessEnv = {
+      ...baseWinEnv,
       PATH: dedupedPath.join(';'),
       PATHEXT:
         getEnvCaseInsensitive(parentEnv, 'PATHEXT') ||
         '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC',
-      HOME: sandboxRoot,
-      TMPDIR: sandboxRoot,
-      TEMP: sandboxRoot,
-      TMP: sandboxRoot,
+      HOME:
+        options.preserveHostHome && (getEnvCaseInsensitive(parentEnv, 'HOME') || hostUserProfile)
+          ? getEnvCaseInsensitive(parentEnv, 'HOME') || hostUserProfile!
+          : sandboxRoot,
+      TMPDIR: options.interactiveUserShell ? getEnvCaseInsensitive(parentEnv, 'TEMP') || sandboxRoot : sandboxRoot,
+      TEMP: options.interactiveUserShell ? getEnvCaseInsensitive(parentEnv, 'TEMP') || sandboxRoot : sandboxRoot,
+      TMP: options.interactiveUserShell ? getEnvCaseInsensitive(parentEnv, 'TMP') || sandboxRoot : sandboxRoot,
       LANG: 'C.UTF-8',
       LC_ALL: 'C.UTF-8',
       PYTHONDONTWRITEBYTECODE: '1',
       PYTHONNOUSERSITE: options.allowPythonUserSite ? '0' : '1',
       PYTHONIOENCODING: 'utf-8',
       NODE_OPTIONS: '',
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: 'NUL',
+      TERM_PROGRAM: 'HafizCodeEditor',
+      TERM_PROGRAM_VERSION: '1.0',
+      ...(options.interactiveUserShell
+        ? {}
+        : {
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: 'NUL',
+          }),
     };
 
     for (const sysVar of WINDOWS_SAFE_SYSTEM_VARS) {
@@ -423,39 +482,52 @@ export function buildSanitizedChildEnv(
   const safePathEntries = rawPosixPath
     .split(':')
     .map((p) => p.trim())
-    .filter(
-      (p) =>
-        p === '/usr/local/bin' ||
-        p === '/usr/bin' ||
-        p === '/bin' ||
-        p === '/usr/local/sbin' ||
-        p === '/usr/sbin'
-    );
+    .filter((p) => Boolean(p && p.startsWith('/') && !/[\0\r\n"':]/.test(p) && !p.includes('..')));
 
   const combinedPosix: string[] = [];
   const seenPosix = new Set<string>();
-  for (const p of [...prepended, ...(safePathEntries.length > 0 ? safePathEntries : ['/usr/local/bin', '/usr/bin', '/bin'])]) {
+  for (const p of [
+    ...prepended,
+    ...(safePathEntries.length > 0 ? safePathEntries : ['/usr/local/bin', '/usr/bin', '/bin']),
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+  ]) {
     if (p && !seenPosix.has(p)) {
       seenPosix.add(p);
       combinedPosix.push(p);
     }
   }
 
+  const basePosixEnv: NodeJS.ProcessEnv = options.interactiveUserShell
+    ? { ...parentEnv }
+    : {};
+
   return {
+    ...basePosixEnv,
     PATH: combinedPosix.join(':'),
-    HOME: sandboxRoot,
-    TMPDIR: sandboxRoot,
-    TEMP: sandboxRoot,
-    TMP: sandboxRoot,
-    LANG: 'C.UTF-8',
-    LC_ALL: 'C.UTF-8',
+    HOME: options.preserveHostHome && parentEnv.HOME ? parentEnv.HOME : sandboxRoot,
+    TMPDIR: options.interactiveUserShell && parentEnv.TMPDIR ? parentEnv.TMPDIR : sandboxRoot,
+    TEMP: options.interactiveUserShell && parentEnv.TEMP ? parentEnv.TEMP : sandboxRoot,
+    TMP: options.interactiveUserShell && parentEnv.TMP ? parentEnv.TMP : sandboxRoot,
+    LANG: parentEnv.LANG || 'C.UTF-8',
+    LC_ALL: parentEnv.LC_ALL || 'C.UTF-8',
+    TERM: options.interactiveUserShell ? parentEnv.TERM || 'xterm-256color' : 'xterm-256color',
+    COLORTERM: 'truecolor',
+    TERM_PROGRAM: 'HafizCodeEditor',
+    TERM_PROGRAM_VERSION: '1.0',
     PYTHONDONTWRITEBYTECODE: '1',
     PYTHONNOUSERSITE: options.allowPythonUserSite ? '0' : '1',
     PYTHONIOENCODING: 'utf-8',
     NODE_OPTIONS: '',
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null',
+    ...(options.interactiveUserShell
+      ? {}
+      : {
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        }),
     ...extraAllowedEnv,
   };
 }
+

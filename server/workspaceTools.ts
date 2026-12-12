@@ -1067,7 +1067,6 @@ export type FreeHostingProvider =
   | 'github-pages'
   | 'vercel'
   | 'netlify'
-  | 'cloudflare-pages'
   | 'firebase-hosting'
   | 'render'
   | 'surge';
@@ -1194,22 +1193,6 @@ jobs:
       instructions.push(
         '1. Deploy via Netlify Drop (drag & drop folder at https://app.netlify.com/drop) or run `npx netlify deploy --prod`.',
         `2. Your website will be live at: ${liveUrl}`
-      );
-      break;
-    }
-    case 'cloudflare-pages': {
-      liveUrl = `https://${cleanName}.pages.dev`;
-      filesToCreate.push({
-        path: 'wrangler.toml',
-        content: `name = "${cleanName}"
-compatibility_date = "2024-01-01"
-pages_build_output_dir = "${params.buildOutputDir || '.'}"
-`,
-        rationale: 'Configure Cloudflare Pages free static deployment configuration.',
-      });
-      instructions.push(
-        '1. Connect GitHub repository at Cloudflare Pages dashboard (https://dash.cloudflare.com) or run `npx wrangler pages deploy`.',
-        `2. Your website will be live with free global CDN at: ${liveUrl}`
       );
       break;
     }

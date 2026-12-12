@@ -958,14 +958,14 @@ export const deployToFreeHostingTool: HceToolDefinition = {
   declaration: {
     name: 'deploy_to_free_hosting',
     description:
-      'Configure and host the user project on free website hosting platforms (HCE Live Server Preview, GitHub Pages, Vercel, Netlify, Cloudflare Pages, Firebase Hosting, Render, or Surge) and provide the user with the direct live URL to their website.',
+      'Configure and host the user project on free website hosting platforms (HCE Live Server Preview, GitHub Pages, Vercel, Netlify, Firebase Hosting, Render, or Surge) and provide the user with the direct live URL to their website.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         provider: {
           type: Type.STRING,
           description:
-            'Free hosting platform: "hce-live-preview", "github-pages", "vercel", "netlify", "cloudflare-pages", "firebase-hosting", "render", or "surge".',
+            'Free hosting platform: "hce-live-preview", "github-pages", "vercel", "netlify", "firebase-hosting", "render", or "surge".',
         },
         project_name: {
           type: Type.STRING,

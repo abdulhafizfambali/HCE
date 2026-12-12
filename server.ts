@@ -3,21 +3,42 @@ import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { Socket } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import type { Content, Part } from '@google/genai';
+import { WebSocketServer, type WebSocket } from 'ws';
 import {
+  clearAiProviderCredentials,
   clearGeminiApiKeyFromEnv,
+  getAllAiProviderConfigStatus,
   getGeminiConfigStatus,
+  isAiProviderId,
   isPlaceholderOrEmptyApiKey,
   loadHceEnv,
+  redactProviderSecrets,
   resolveAppRootDir,
+  saveAiProviderCredentials,
   saveGeminiApiKeyToEnv,
 } from './server/envConfig.ts';
+import { testAiProviderConnection } from './server/aiProviderTester.ts';
 import {
+  abortableSleep,
+  AiProviderRoutingError,
+  generateWithProviderRouting,
+  isAbortLikeError,
+  throwIfAborted,
+} from './server/aiProviderRouter.ts';
+import {
+  getProviderModelsCatalog,
+  getRoutingSnapshot,
+  resetAiRoutingConfig,
+  saveAiRoutingConfig,
+} from './server/aiRoutingConfig.ts';
+import {
+  createGeminiClient,
   DEFAULT_GEMINI_MODEL_LABEL,
-  generateWithModelFallback,
   parseGeminiError,
 } from './server/geminiFailover.ts';
 import {
@@ -29,6 +50,7 @@ import {
 } from './server/gitWorkspace.ts';
 import {
   classifyCommandSensitivity,
+  getSandboxBaseDir,
   killAllWorkspaceProcesses,
   killWorkspaceProcess,
   parseCommandSegments,
@@ -36,7 +58,16 @@ import {
   runWorkspaceCommand,
   validateArgsForSandbox,
 } from './server/terminalRunner.ts';
-import { detectInstalledToolchains } from './server/toolchain.ts';
+import {
+  shutdownAllInteractiveTerminals,
+  terminalSessionManager,
+} from './server/terminalSessionManager.ts';
+import {
+  detectAvailableShells,
+  detectInstalledToolchains,
+  getPlatformOsLabel,
+  type ShellId,
+} from './server/toolchain.ts';
 import { checkShariahCompliance, SHARIAH_POLICY_INSTRUCTION } from './server/agentSafety.ts';
 import {
   assessProjectCompleteness,
@@ -129,6 +160,7 @@ import {
   enforceSameOriginMutation,
   extractBearerToken,
   isAccessCodeRequired,
+  isSameOriginOrNonBrowser,
   issueScopedToken,
   issueSessionToken,
   requireApiSession,
@@ -168,10 +200,13 @@ interface IncomingAttachment {
 }
 
 interface AgentChatRequest {
+  requestId?: string;
   prompt: string;
   mode?: 'agent' | 'ask';
   buildMode?: boolean;
   reasoning?: 'fast' | 'deep';
+  providerOverride?: 'auto' | 'openrouter' | 'groq' | 'gemini';
+  modelOverride?: string;
   activeFilePath?: string | null;
   contextFiles?: string[];
   attachments?: IncomingAttachment[];
@@ -226,21 +261,6 @@ interface TraceStep {
   id: string;
   tool: string;
   summary: string;
-}
-
-function createGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (isPlaceholderOrEmptyApiKey(apiKey)) {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey: apiKey!.trim(),
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
 }
 
 
@@ -338,17 +358,21 @@ function getPreviewMimeType(cleanPath: string): string {
 }
 
 function isAllowedAutomatedTestCommand(cmd: string): boolean {
-  const segments = parseCommandSegments(cmd);
-  if (segments.length !== 1) return false;
-  const seg = segments[0];
-  if (seg.redirectOut) return false;
-  if (seg.cmd === 'node' && seg.args.includes('--test')) return true;
-  if ((seg.cmd === 'python3' || seg.cmd === 'python') && seg.args[0] === '-m' && (seg.args[1] === 'unittest' || seg.args[1] === 'pytest')) return true;
-  if (seg.cmd === 'pytest') return true;
-  if (seg.cmd === 'npm' && (seg.args[0] === 'test' || (seg.args[0] === 'run' && seg.args[1] === 'test'))) return true;
-  if (seg.cmd === 'npx' && seg.args[0] === 'vitest' && seg.args[1] === 'run') return true;
-  if (seg.cmd === 'gradle' && seg.args.some((a) => a === 'test' || a.includes('testDebugUnitTest'))) return true;
-  return false;
+  try {
+    const segments = parseCommandSegments(cmd);
+    if (segments.length !== 1) return false;
+    const seg = segments[0];
+    if (seg.redirectOut) return false;
+    if (seg.cmd === 'node' && seg.args.includes('--test')) return true;
+    if ((seg.cmd === 'python3' || seg.cmd === 'python') && seg.args[0] === '-m' && (seg.args[1] === 'unittest' || seg.args[1] === 'pytest')) return true;
+    if (seg.cmd === 'pytest') return true;
+    if (seg.cmd === 'npm' && (seg.args[0] === 'test' || (seg.args[0] === 'run' && seg.args[1] === 'test'))) return true;
+    if (seg.cmd === 'npx' && seg.args[0] === 'vitest' && seg.args[1] === 'run') return true;
+    if (seg.cmd === 'gradle' && seg.args.some((a) => a === 'test' || a.includes('testDebugUnitTest'))) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export interface StartServerOptions {
@@ -403,9 +427,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   const resolveAiClient = options.aiClientFactory ?? createGeminiClient;
 
   if (envLoadSummary.loadedFiles.length > 0) {
-    console.log(
-      `[HCE] Loaded .env configuration (${envLoadSummary.geminiConfigured ? 'GEMINI_API_KEY ready' : 'GEMINI_API_KEY not set'})`
-    );
+    const provList =
+      envLoadSummary.configuredProviders.length > 0
+        ? envLoadSummary.configuredProviders.join(', ')
+        : 'none';
+    console.log(`[HCE] Loaded .env configuration (configured providers: ${provList})`);
   }
 
   const app = express();
@@ -420,6 +446,37 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
   const buildOwners = new Map<string, string>();
   const usedOAuthStateNonces = new Map<string, number>();
+  const localWorkspaceRootsBySid = new Map<string, string>();
+
+  const isLoopbackRequest = (req: express.Request): boolean => {
+    const xff = req.headers['x-forwarded-for'];
+    if (xff && String(xff).trim()) return false;
+    const remote = req.socket.remoteAddress || '';
+    return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  };
+
+  const canBindLocalWorkspace = (req: express.Request): boolean =>
+    desktopMode || isLoopbackRequest(req) || process.env.HCE_ALLOW_LOCAL_WORKSPACE === 'true';
+
+  const resolveAuthorizedLocalRoot = (req: express.Request, sid: string): string | undefined => {
+    const sessionBound = localWorkspaceRootsBySid.get(sid);
+    if (sessionBound && canBindLocalWorkspace(req)) {
+      return sessionBound;
+    }
+    const envRoot = process.env.HCE_WORKSPACE_ROOT?.trim();
+    return envRoot || undefined;
+  };
+
+  interface ActiveAgentRun {
+    requestId: string;
+    sid: string;
+    abortController: AbortController;
+    cancelled: boolean;
+    cancelReason?: string;
+    sandboxSid: string;
+    cancel: (reason?: string) => void;
+  }
+  const activeAgentRuns = new Map<string, ActiveAgentRun>();
 
   interface IsolatedPreviewSession {
     id: string;
@@ -467,10 +524,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   };
 
   app.get('/api/health', (_req, res) => {
+    const providerSnapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
     res.json({
       ok: true,
       service: 'hafiz-code-editor',
       geminiConfigured: !isPlaceholderOrEmptyApiKey(process.env.GEMINI_API_KEY),
+      configuredProviders: Object.values(providerSnapshot.providers)
+        .filter((p) => p.configured)
+        .map((p) => p.providerId),
     });
   });
 
@@ -517,13 +578,358 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     res.json({ ok: true, ...status });
   });
 
-  app.get('/api/toolchain/status', requireApiSession, async (_req, res) => {
+  app.get('/api/config/providers', requireApiSession, (_req, res) => {
+    const snapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, ...snapshot });
+  });
+
+  app.post('/api/config/providers/:providerId', requireApiSession, authRateLimiter, (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unsupported AI provider: ${providerId}` });
+      return;
+    }
     try {
-      const report = await detectInstalledToolchains();
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const provider = saveAiProviderCredentials(providerId, body, {
+        appRootDir,
+        userDataDir,
+        cwd: process.cwd(),
+      });
+      const snapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
+      res.json({ ok: true, provider, ...snapshot });
+    } catch (err) {
+      res.status(400).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Unable to save provider credentials.'
+        ),
+      });
+    }
+  });
+
+  app.delete('/api/config/providers/:providerId', requireApiSession, authRateLimiter, (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unsupported AI provider: ${providerId}` });
+      return;
+    }
+    const provider = clearAiProviderCredentials(providerId, {
+      appRootDir,
+      userDataDir,
+      cwd: process.cwd(),
+    });
+    const snapshot = getAllAiProviderConfigStatus({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, provider, ...snapshot });
+  });
+
+  app.post('/api/config/providers/:providerId/test', requireApiSession, authRateLimiter, async (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unsupported AI provider: ${providerId}` });
+      return;
+    }
+    try {
+      const result = await testAiProviderConnection(providerId);
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(500).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Unable to test provider connection.'
+        ),
+      });
+    }
+  });
+
+  app.get('/api/config/routing', requireApiSession, (_req, res) => {
+    const snapshot = getRoutingSnapshot({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, ...snapshot });
+  });
+
+  app.put('/api/config/routing', requireApiSession, authRateLimiter, (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        priorityOrder?: unknown;
+        selectedProvider?: unknown;
+        selectedModels?: unknown;
+      };
+      saveAiRoutingConfig(
+        {
+          priorityOrder: Array.isArray(body.priorityOrder)
+            ? (body.priorityOrder.filter((x): x is string => typeof x === 'string') as Parameters<
+                typeof saveAiRoutingConfig
+              >[0]['priorityOrder'])
+            : undefined,
+          selectedProvider:
+            body.selectedProvider === 'auto' ||
+            (typeof body.selectedProvider === 'string' && isAiProviderId(body.selectedProvider))
+              ? body.selectedProvider
+              : undefined,
+          selectedModels:
+            body.selectedModels && typeof body.selectedModels === 'object'
+              ? (body.selectedModels as Record<string, string>)
+              : undefined,
+        },
+        { appRootDir, userDataDir, cwd: process.cwd() }
+      );
+      const snapshot = getRoutingSnapshot({ appRootDir, userDataDir, cwd: process.cwd() });
+      res.json({ ok: true, ...snapshot });
+    } catch (err) {
+      res.status(400).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Unable to update AI routing configuration.'
+        ),
+      });
+    }
+  });
+
+  app.delete('/api/config/routing', requireApiSession, authRateLimiter, (_req, res) => {
+    resetAiRoutingConfig({ appRootDir, userDataDir, cwd: process.cwd() });
+    const snapshot = getRoutingSnapshot({ appRootDir, userDataDir, cwd: process.cwd() });
+    res.json({ ok: true, ...snapshot });
+  });
+
+  app.get('/api/config/models', requireApiSession, (_req, res) => {
+    res.json({ ok: true, models: getProviderModelsCatalog() });
+  });
+
+  app.post('/api/agent/cancel', requireApiSession, async (req: AuthenticatedRequest, res) => {
+    const sid = req.hceSession!.sid;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      requestId?: unknown;
+    };
+    const targetId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+    const cancelledIds: string[] = [];
+
+    for (const [id, run] of activeAgentRuns.entries()) {
+      if (run.sid !== sid) continue;
+      if (targetId && id !== targetId) continue;
+      run.cancel('user_cancelled');
+      await killWorkspaceProcess(run.sandboxSid).catch(() => undefined);
+      cancelledIds.push(id);
+    }
+
+    res.json({
+      ok: true,
+      cancelled: cancelledIds.length > 0,
+      cancelledCount: cancelledIds.length,
+      requestIds: cancelledIds,
+    });
+  });
+
+  app.get('/api/toolchain/status', requireApiSession, async (req: AuthenticatedRequest, res) => {
+    try {
+      const localRoot = req.hceSession ? resolveAuthorizedLocalRoot(req, req.hceSession.sid) : undefined;
+      const report = await detectInstalledToolchains(localRoot);
       res.json({ ok: true, ...report });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to inspect installed toolchains.',
+      });
+    }
+  });
+
+  app.get('/api/terminal/environment', requireApiSession, async (req: AuthenticatedRequest, res) => {
+    try {
+      const sid = req.hceSession!.sid;
+      const localWorkspaceRoot = resolveAuthorizedLocalRoot(req, sid);
+      const report = await detectInstalledToolchains(localWorkspaceRoot);
+      res.json({
+        ok: true,
+        platform: process.platform,
+        osLabel: getPlatformOsLabel(process.platform),
+        arch: process.arch,
+        hostname: os.hostname(),
+        desktopMode,
+        allowLocalWorkspace: canBindLocalWorkspace(req),
+        executionMode: localWorkspaceRoot ? 'local' : 'cloud-sandbox',
+        localWorkspaceRoot: localWorkspaceRoot ?? null,
+        sandboxBaseDir: getSandboxBaseDir(),
+        defaultShellId: report.defaultShellId,
+        shells: report.shells,
+        venv: report.venv,
+        pythonDiagnostics: report.pythonDiagnostics,
+        toolchains: report.toolchains,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect terminal environment.',
+      });
+    }
+  });
+
+  app.post('/api/terminal/local-workspace', requireApiSession, execRateLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!canBindLocalWorkspace(req)) {
+        res.status(403).json({
+          error:
+            'Local filesystem workspace binding is only available on localhost/desktop sessions. Remote web sessions run in the isolated cloud sandbox.',
+        });
+        return;
+      }
+      const sid = req.hceSession!.sid;
+      const body = req.body as { directoryPath?: unknown } | undefined;
+      const rawDir = typeof body?.directoryPath === 'string' ? body.directoryPath.trim() : '';
+      if (!rawDir) {
+        localWorkspaceRootsBySid.delete(sid);
+        res.json({ ok: true, executionMode: 'cloud-sandbox', localWorkspaceRoot: null });
+        return;
+      }
+      const resolved = path.resolve(rawDir);
+      const st = await fs.promises.stat(resolved).catch(() => null);
+      if (!st || !st.isDirectory()) {
+        res.status(400).json({ error: `Directory does not exist: ${resolved}` });
+        return;
+      }
+      const real = await fs.promises.realpath(resolved);
+      localWorkspaceRootsBySid.set(sid, real);
+      res.json({
+        ok: true,
+        executionMode: 'local',
+        localWorkspaceRoot: real,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to bind local workspace directory.',
+      });
+    }
+  });
+
+  app.get('/api/terminal/sessions', requireApiSession, (req: AuthenticatedRequest, res) => {
+    const sessions = terminalSessionManager.listSessions(req.hceSession!.sid);
+    res.json({ ok: true, sessions });
+  });
+
+  app.post('/api/terminal/sessions', requireApiSession, execRateLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const sid = req.hceSession!.sid;
+      const body = req.body as {
+        workspaceSessionKey?: unknown;
+        workspaceName?: unknown;
+        shellId?: unknown;
+        title?: unknown;
+        initialRelCwd?: unknown;
+        cols?: unknown;
+        rows?: unknown;
+        files?: unknown;
+        folders?: unknown;
+      };
+      const filesList: Array<{ path: string; content: string }> = [];
+      const rawFiles = body?.files;
+      const entries = Array.isArray(rawFiles)
+        ? rawFiles
+        : rawFiles && typeof rawFiles === 'object'
+          ? Object.values(rawFiles as Record<string, unknown>)
+          : [];
+      for (const item of entries) {
+        if (item && typeof item === 'object') {
+          const f = item as { path?: unknown; content?: unknown };
+          if (typeof f.path === 'string' && typeof f.content === 'string') {
+            const checked = validateWorkspaceRelativePath(f.path);
+            if (!checked.ok) {
+              res.status(400).json({ error: `Invalid file path: ${checked.error}` });
+              return;
+            }
+            filesList.push({ path: checked.path, content: f.content });
+          }
+        }
+      }
+      const folders: string[] = [];
+      if (Array.isArray(body?.folders)) {
+        for (const f of body.folders) {
+          if (typeof f === 'string') {
+            const checked = validateWorkspaceRelativePath(f, { allowEmpty: true });
+            if (checked.ok && checked.path) folders.push(checked.path);
+          }
+        }
+      }
+      const session = await terminalSessionManager.createSession({
+        ownerSid: sid,
+        workspaceSessionKey:
+          typeof body?.workspaceSessionKey === 'string' && body.workspaceSessionKey.trim()
+            ? `${sid}:${body.workspaceSessionKey.trim()}`
+            : `${sid}:interactive`,
+        workspaceName:
+          typeof body?.workspaceName === 'string' && body.workspaceName.trim()
+            ? body.workspaceName.trim()
+            : 'workspace',
+        localWorkspaceRoot: resolveAuthorizedLocalRoot(req, sid),
+        shellId: typeof body?.shellId === 'string' ? (body.shellId as ShellId) : undefined,
+        title: typeof body?.title === 'string' ? body.title : undefined,
+        initialRelCwd: typeof body?.initialRelCwd === 'string' ? body.initialRelCwd : undefined,
+        cols: typeof body?.cols === 'number' ? body.cols : undefined,
+        rows: typeof body?.rows === 'number' ? body.rows : undefined,
+        files: filesList,
+        folders,
+      });
+      res.json({ ok: true, session });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to create interactive terminal session.',
+      });
+    }
+  });
+
+  app.delete('/api/terminal/sessions/:id', requireApiSession, async (req: AuthenticatedRequest, res) => {
+    const killed = await terminalSessionManager.killSession(req.params.id || '', req.hceSession!.sid);
+    res.json({ ok: true, killed });
+  });
+
+  app.post('/api/terminal/sync', requireApiSession, execRateLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const sid = req.hceSession!.sid;
+      const body = req.body as {
+        sessionId?: unknown;
+        files?: unknown;
+        folders?: unknown;
+      };
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (!sessionId) {
+        res.status(400).json({ error: 'sessionId is required.' });
+        return;
+      }
+
+      let filesList: Array<{ path: string; content: string }> | undefined;
+      if (body?.files !== undefined) {
+        filesList = [];
+        const entries = Array.isArray(body.files)
+          ? body.files
+          : body.files && typeof body.files === 'object'
+            ? Object.values(body.files as Record<string, unknown>)
+            : [];
+        for (const item of entries) {
+          if (item && typeof item === 'object') {
+            const f = item as { path?: unknown; content?: unknown };
+            if (typeof f.path === 'string' && typeof f.content === 'string') {
+              const checked = validateWorkspaceRelativePath(f.path);
+              if (checked.ok) {
+                filesList.push({ path: checked.path, content: f.content });
+              }
+            }
+          }
+        }
+      }
+      const folders: string[] | undefined = Array.isArray(body?.folders)
+        ? body.folders
+            .filter((f): f is string => typeof f === 'string')
+            .map((f) => validateWorkspaceRelativePath(f, { allowEmpty: true }))
+            .filter((r): r is { ok: true; path: string } => r.ok && Boolean(r.path))
+            .map((r) => r.path)
+        : undefined;
+
+      const synced = await terminalSessionManager.syncSessionFiles({
+        sessionId,
+        ownerSid: sid,
+        files: filesList,
+        folders,
+      });
+      if (!synced) {
+        res.status(404).json({ error: 'Interactive terminal session not found.' });
+        return;
+      }
+      res.json({ ok: true, ...synced });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to sync terminal files.',
       });
     }
   });
@@ -1110,20 +1516,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         return;
       }
 
-      const ai = createGeminiClient();
-      if (!ai) {
-        res.status(500).json({
-          error:
-            'GEMINI_API_KEY is missing or unconfigured. Add it in HCE Settings -> AI & Backend Configuration or set GEMINI_API_KEY in your .env file.',
-        });
-        return;
-      }
-
-      const result = await generateWithModelFallback({
-        generateContent: (params) => ai.models.generateContent(params),
+      const result = await generateWithProviderRouting({
+        customGeminiClient: options.aiClientFactory ? resolveAiClient() : null,
+        forceInjectedGeminiClient: Boolean(options.aiClientFactory),
+        envOptions: { appRootDir, userDataDir, cwd: process.cwd() },
         contents: parsed.contents,
         systemInstruction: parsed.systemInstruction,
         tools: undefined,
+        needsTools: false,
         reasoning: parsed.reasoning,
         mode: 'ask',
       });
@@ -1138,13 +1538,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
       res.json(formatPreviewAiResponse(answerText, result.model.label));
     } catch (err) {
+      if (err instanceof AiProviderRoutingError) {
+        res.status(err.statusCode).json({ error: redactProviderSecrets(err.message) });
+        return;
+      }
       const parsedErr = parseGeminiError(err);
       const statusCode =
         parsedErr.status && parsedErr.status >= 400 && parsedErr.status < 600
           ? parsedErr.status
           : 500;
-      console.error('[HCE Preview AI Gateway Error]', err);
-      res.status(statusCode).json({ error: parsedErr.message });
+      console.error('[HCE Preview AI Gateway Error]', redactProviderSecrets(String(err)));
+      res.status(statusCode).json({ error: redactProviderSecrets(parsedErr.message) });
     }
   }
 
@@ -1583,6 +1987,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         typeof body?.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
           ? body.timeoutMs
           : undefined;
+      const shellId =
+        typeof (body as { shellId?: unknown })?.shellId === 'string'
+          ? ((body as { shellId: string }).shellId as ShellId)
+          : undefined;
+      const requestedLocalRoot =
+        typeof (body as { localWorkspaceRoot?: unknown })?.localWorkspaceRoot === 'string' &&
+        canBindLocalWorkspace(req)
+          ? (body as { localWorkspaceRoot: string }).localWorkspaceRoot.trim()
+          : undefined;
+      const effectiveLocalRoot =
+        requestedLocalRoot || resolveAuthorizedLocalRoot(req, req.hceSession!.sid);
 
       if (wantsStream) {
         res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -1600,6 +2015,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         cwd,
         files: filesList,
         folders,
+        localWorkspaceRoot: effectiveLocalRoot,
+        shellId,
         timeoutMs,
         gitContext,
         callerContext: isAgentCall ? 'agent' : 'human',
@@ -1701,8 +2118,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         return;
       }
 
-      const ai = createGeminiClient();
-      if (!ai) {
+      const envOptions = { appRootDir, userDataDir, cwd: process.cwd() };
+      const providerSnapshot = getAllAiProviderConfigStatus(envOptions);
+      const hasAnyProvider =
+        Boolean(options.aiClientFactory) ||
+        Object.values(providerSnapshot.providers).some((p) => p.configured);
+      if (!hasAnyProvider) {
         res.json({ completion: '' });
         return;
       }
@@ -1715,14 +2136,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         workspaceSummary,
       });
 
-      const result = await generateWithModelFallback({
-        generateContent: (params) => ai.models.generateContent(params),
+      const result = await generateWithProviderRouting({
+        customGeminiClient: options.aiClientFactory ? resolveAiClient() : null,
+        forceInjectedGeminiClient: Boolean(options.aiClientFactory),
+        envOptions,
         contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
         systemInstruction,
         tools: undefined,
+        needsTools: false,
         reasoning: 'fast',
         mode: 'ask',
-        backoffMs: 300,
+        backoffMs: 250,
         maxPasses: 1,
       });
 
@@ -1733,10 +2157,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         modelUsed: result.model.label,
       });
     } catch (err) {
+      if (err instanceof AiProviderRoutingError) {
+        res.status(err.statusCode).json({
+          completion: '',
+          error: redactProviderSecrets(err.message),
+        });
+        return;
+      }
       const parsed = parseGeminiError(err);
       res.status(parsed.status && parsed.status >= 400 && parsed.status < 600 ? parsed.status : 503).json({
         completion: '',
-        error: parsed.message,
+        error: redactProviderSecrets(parsed.message),
       });
     }
   });
@@ -1745,6 +2176,41 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     const wantsStream = req.body?.stream !== false;
     let streamStarted = false;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<AgentChatRequest>;
+    const requestId =
+      typeof rawBody.requestId === 'string' && rawBody.requestId.trim()
+        ? rawBody.requestId.trim()
+        : `req-${crypto.randomBytes(6).toString('hex')}`;
+    const abortController = new AbortController();
+    const envOptions = { appRootDir, userDataDir, cwd: process.cwd() };
+    const initialWorkspaceName =
+      typeof rawBody.workspace?.name === 'string' ? rawBody.workspace.name : 'workspace';
+    const activeRun: ActiveAgentRun = {
+      requestId,
+      sid: req.hceSession!.sid,
+      abortController,
+      cancelled: false,
+      sandboxSid: resolveAgentSandboxSessionId(
+        req.hceSession!.sid,
+        initialWorkspaceName,
+        Boolean(rawBody.buildMode)
+      ),
+      cancel: (reason = 'user_cancelled') => {
+        if (activeRun.cancelled) return;
+        activeRun.cancelled = true;
+        activeRun.cancelReason = reason;
+        if (!abortController.signal.aborted) {
+          abortController.abort(new Error('Operation cancelled by user.'));
+        }
+        void killWorkspaceProcess(activeRun.sandboxSid).catch(() => undefined);
+      },
+    };
+    activeAgentRuns.set(requestId, activeRun);
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        activeRun.cancel('client_disconnected');
+      }
+    });
 
     const sendEvent = (payload: Record<string, unknown>) => {
       if (wantsStream && !res.writableEnded) {
@@ -1752,8 +2218,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       }
     };
 
+    const body = rawBody;
+    let traces: TraceStep[] = [];
+    let proposals: StagedProposal[] = [];
+    let executionEvents: AgentExecutionEvent[] = [];
+    let executionChecklist: Array<{
+      id: string;
+      label: string;
+      status: 'pending' | 'in_progress' | 'completed' | 'failed';
+    }> = [];
+    let deliverables: BuildDeliverableMeta[] = [];
+    let capturedScreenshots: SerializedScreenshotArtifact[] = [];
+    let activeModelLabel = DEFAULT_GEMINI_MODEL_LABEL;
+    let requestStartedAt = Date.now();
+    let suggestedWorkspaceName = '';
+    let buildMode = Boolean(rawBody.buildMode);
+    let ledger: AgentTaskLedger | null = null;
+    let progressTracker: MilestoneProgressTracker | null = null;
+    let workspace: IncomingWorkspace = { name: '', folders: [], files: [] };
+
     try {
-      const body = req.body as Partial<AgentChatRequest>;
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
       if (!prompt) {
         res.status(400).json({ error: 'Prompt cannot be empty.' });
@@ -1790,11 +2274,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         return;
       }
 
-      const ai = resolveAiClient();
-      if (!ai) {
+      const injectedAi = options.aiClientFactory ? resolveAiClient() : null;
+      const providerSnapshot = getAllAiProviderConfigStatus(envOptions);
+      const hasAnyConfiguredProvider =
+        Boolean(options.aiClientFactory && injectedAi) ||
+        Object.values(providerSnapshot.providers).some((p) => p.configured);
+      if (!hasAnyConfiguredProvider) {
         res.status(500).json({
           error:
-            'GEMINI_API_KEY is missing or unconfigured. Open HCE Settings -> AI & Backend Configuration to save your Gemini API key, or set GEMINI_API_KEY in your .env file.',
+            'No AI provider credentials configured. Open HCE Settings -> AI & Backend Configuration to save OpenRouter, Groq, Cloudflare Workers AI, or Google Gemini credentials.',
         });
         return;
       }
@@ -1804,7 +2292,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         res.setHeader('Cache-Control', 'no-cache, no-transform');
         res.flushHeaders?.();
         streamStarted = true;
-        sendEvent({ type: 'status', message: 'Analyzing request & workspace...', step: 0 });
+        sendEvent({ type: 'status', message: 'Analyzing request & workspace...', step: 0, requestId });
         heartbeatTimer = setInterval(() => {
           sendEvent({ type: 'heartbeat', ts: Date.now() });
         }, 8000);
@@ -1813,10 +2301,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       res.setTimeout?.(0);
 
       const mode = 'agent' as const;
-      const buildMode = Boolean(body.buildMode);
+      buildMode = Boolean(body.buildMode);
       const reasoning = 'deep' as const;
-      const workspace = body.workspace;
-      const requestStartedAt = Date.now();
+      const providerOverride =
+        body.providerOverride === 'auto' ||
+        (typeof body.providerOverride === 'string' && isAiProviderId(body.providerOverride))
+          ? body.providerOverride
+          : undefined;
+      const modelOverride =
+        typeof body.modelOverride === 'string' && body.modelOverride.trim() && body.modelOverride.trim() !== 'auto'
+          ? body.modelOverride.trim()
+      workspace = {
+        name: typeof body.workspace.name === 'string' ? body.workspace.name : '',
+        folders: Array.isArray(body.workspace.folders) ? body.workspace.folders : [],
+        files: Array.isArray(body.workspace.files) ? body.workspace.files : [],
+      };
+      requestStartedAt = Date.now();
       const startedWithEmptyWorkspace =
         !workspace.name.trim() && workspace.files.length === 0;
       const buildIntent = detectProjectBuildIntent(prompt);
@@ -1845,22 +2345,29 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         fileMap.set(f.path, f);
       }
 
-      const traces: TraceStep[] = [];
-      const proposals: StagedProposal[] = [];
-      const executionEvents: AgentExecutionEvent[] = [];
-      const progressTracker = new MilestoneProgressTracker();
+      traces = [];
+      proposals = [];
+      executionEvents = [];
+      progressTracker = new MilestoneProgressTracker();
       const recentBuildLogs: string[] = [];
       let latestDiagnostics: CompilerDiagnosticItem[] = [];
-      let executionChecklist: Array<{
-        id: string;
-        label: string;
-        status: 'pending' | 'in_progress' | 'completed' | 'failed';
-      }> = [];
-      const deliverables: BuildDeliverableMeta[] = [];
-      const capturedScreenshots: SerializedScreenshotArtifact[] = [];
-      const ledger = new AgentTaskLedger(prompt);
+      executionChecklist = [];
+      deliverables = [];
+      capturedScreenshots = [];
+      ledger = new AgentTaskLedger(prompt);
       let buildFailureLoops = 0;
-      let suggestedWorkspaceName = '';
+      suggestedWorkspaceName = '';
+      let workspaceRootAlias = '';
+      const stripRedundantRootPrefix = (cleanPath: string): string => {
+        if (!workspaceRootAlias) return cleanPath;
+        if (cleanPath.startsWith(`${workspaceRootAlias}/`)) {
+          const stripped = cleanPath.slice(workspaceRootAlias.length + 1);
+          if (stripped && !fileMap.has(cleanPath)) {
+            return stripped;
+          }
+        }
+        return cleanPath;
+      };
       let lastVerifyPassed = false;
       let lastVerifyAfterFinalEdit = false;
       let lastLaunchedUrl = '';
@@ -1893,12 +2400,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         return Array.from(set);
       };
 
-      const getAgentSandboxSid = () =>
-        resolveAgentSandboxSessionId(
+      const getAgentSandboxSid = () => {
+        const sid = resolveAgentSandboxSessionId(
           req.hceSession!.sid,
           suggestedWorkspaceName || workspace.name || 'workspace',
           buildMode
         );
+        activeRun.sandboxSid = sid;
+        return sid;
+      };
 
       const pushTrace = (tool: string, summary: string) => {
         const trace: TraceStep = {
@@ -1951,7 +2461,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         executionEvents.push(event);
         sendEvent({ type: 'execution_event', event });
 
-        const milestoneUpdate = progressTracker.recordExecutionMilestone({
+        const milestoneUpdate = progressTracker!.recordExecutionMilestone({
           category: event.category,
           status: event.status,
           title: event.title,
@@ -1988,7 +2498,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             rationale,
             formatterUsed: formatterUsed ?? proposals[existingCreateIdx].formatterUsed,
           };
-          ledger.recordFileCreate(filePath, rationale);
+          ledger!.recordFileCreate(filePath, rationale);
           return { proposalId: proposals[existingCreateIdx].id, ...delta };
         }
         if (existingEditIdx !== -1) {
@@ -1998,7 +2508,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             rationale,
             formatterUsed: formatterUsed ?? proposals[existingEditIdx].formatterUsed,
           };
-          ledger.recordFileModify(filePath, rationale);
+          ledger!.recordFileModify(filePath, rationale);
           return { proposalId: proposals[existingEditIdx].id, ...delta };
         }
         const propId = nextProposalId();
@@ -2014,9 +2524,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           formatterUsed,
         });
         if (action === 'create') {
-          ledger.recordFileCreate(filePath, rationale);
+          ledger!.recordFileCreate(filePath, rationale);
         } else {
-          ledger.recordFileModify(filePath, rationale);
+          ledger!.recordFileModify(filePath, rationale);
         }
         return { proposalId: propId, ...delta };
       };
@@ -2087,7 +2597,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             : artifact.visionInspection?.verdict === 'defects_found'
               ? 'needs_fix'
               : 'uninspected';
-        ledger.recordScreenshot({
+        ledger!.recordScreenshot({
           id: serialized.shotId,
           label: serialized.label,
           viewportLabel: serialized.viewportLabel,
@@ -2198,7 +2708,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               '   - After all tools complete, write a clear, accurate final response grounded strictly in actual tool results (what changed, tests/builds run and results, errors fixed, any remaining limitations). Never paste giant full-file dumps into the chat.',
               '3. CONVENTIONAL SOURCE FORMATTING: Write clean, idiomatic, properly indented multi-line source code across all languages (never compressed single-line CSS rules or cramped blocks).',
               '4. INSTANT WORKSPACE & SANDBOX SYNC: Every `propose_create_folder`, `write_file_content`, `patch_file_content`, `edit_file_lines`, `insert_code`, `replace_text`, `edit_symbol`, `rename_symbol`, `append_file_content`, `delete_file_or_folder`, and `rename_file_or_folder` executes immediately in your live workspace AND persists to your shared build sandbox!',
-              '5. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!).',
+              '5. FULL AUTONOMOUS TERMINAL: `run_shell_command` runs real commands (`npm install`, `node -c ...`, `node tests/...`, `npm test`, `npm run build`, `python3 ...`, `pytest`, etc.) immediately against the files you created in the shared sandbox (`node_modules` and `.venv` persist across commands!). In agent sandbox tools (`run_shell_command`, `verify_workspace_project`, `run_automated_tests`), use simple commands or `;` / `&&` chaining only—never pipes (`|`), `||`, or backticks (`search_codebase` handles code filtering without pipes).',
               '6. WRITE SUBSTANTIAL, PRODUCTION-GRADE CODE: Never build 30-line toy stubs for real projects. Write complete, richly detailed backend servers, models, routes, views, styling, and tests across clean modular files.',
               '7. HONEST VERIFICATION & VISUAL QA: Run actual syntax checks, build scripts, unit tests, and Playwright screenshot/vision verification (`launch_application`, `capture_responsive_screenshots`, `inspect_screenshot`). Never echo fake "done" messages.',
               '8. HOSTING & OS PACKAGING: Call `deploy_to_free_hosting` when asked to host/preview a site, and `build_deliverable_package` when asked to package for Windows/macOS/Linux/Android.',
@@ -2246,7 +2756,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       });
 
       let finalReply = '';
-      let activeModelLabel = DEFAULT_GEMINI_MODEL_LABEL;
+      const routingSnapshotInitial = getRoutingSnapshot(envOptions);
+      const firstConfiguredId = routingSnapshotInitial.configuredProviders[0] ?? 'openrouter';
+      activeModelLabel =
+        options.aiClientFactory && injectedAi
+          ? DEFAULT_GEMINI_MODEL_LABEL
+          : `${firstConfiguredId.toUpperCase()} Router`;
       let lastActionDescription = buildMode
         ? 'Build Mode — inspecting workspace & scaffolding project...'
         : enforcePlanningLoops
@@ -2257,8 +2772,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       const maxIterations = 96;
 
       for (let step = 0; step < maxIterations; step++) {
+        throwIfAborted(abortController.signal);
         if (step > 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 650));
+          await abortableSleep(500, abortController.signal);
         }
         sendEvent({
           type: 'status',
@@ -2269,26 +2785,36 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         const compactedContents = compactAgentConversationContents(contents, 8);
         const stepSystemInstruction = `${systemInstruction}\n\n=== PERSISTENT TASK STATE LEDGER ===\n${ledger.toContextSnapshot()}`;
 
-        const result = await generateWithModelFallback({
-          generateContent: (params) => ai.models.generateContent(params),
+        const result = await generateWithProviderRouting({
+          customGeminiClient: injectedAi,
+          forceInjectedGeminiClient: Boolean(options.aiClientFactory && injectedAi),
+          providerOverride,
+          modelOverride,
+          signal: abortController.signal,
+          envOptions,
           contents: compactedContents,
           systemInstruction: stepSystemInstruction,
           tools,
+          needsTools: true,
           reasoning,
           mode,
-          onRetryWait: ({ message }) => {
+          onStatus: (message) => {
             sendEvent({
               type: 'status',
               message,
               step: step + 1,
             });
           },
-          onModelSwitch: ({ fromModelId, toLabel }) => {
+          onModelSwitch: ({ fromProviderId, toProviderId, fromModelId, toLabel }) => {
+            const origin = fromProviderId ? `${fromProviderId}:${fromModelId}` : fromModelId;
             sendEvent({
               type: 'status',
-              message: `${fromModelId} is busy — failing over to ${toLabel}...`,
+              message: `${origin} unavailable — switching to ${toLabel}...`,
               step: step + 1,
             });
+            if (fromProviderId && toProviderId !== fromProviderId) {
+              pushTrace('model_failover', `Provider failover: ${fromProviderId} (${fromModelId}) → ${toLabel}`);
+            }
           },
         });
 
@@ -2424,6 +2950,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         };
 
         for (const call of calls) {
+          throwIfAborted(abortController.signal);
           toolExecutionsCount++;
           const callName = call.name ?? '';
           const canonicalTool = TOOL_ALIASES[callName] ?? callName;
@@ -2435,8 +2962,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             message: liveToolMsg,
             step: step + 1,
           });
-          let toolResult: Record<string, unknown>;
-
+          let toolResult: Record<string, unknown> = {};
+          try {
           if (canonicalTool === 'set_implementation_plan' && mode === 'agent') {
             hasPlan = true;
             const summary =
@@ -2556,7 +3083,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedFolder.ok) {
               toolResult = { error: `Invalid folderPath: ${checkedFolder.error}` };
             } else {
-              const cleanFolder = checkedFolder.path;
+              const rawCleanFolder = checkedFolder.path;
+              const isWorkspaceRoot = Boolean(args.isWorkspaceRoot);
+              const cleanFolder = isWorkspaceRoot
+                ? rawCleanFolder
+                : stripRedundantRootPrefix(rawCleanFolder);
               const rationale =
                 typeof args.rationale === 'string'
                   ? args.rationale
@@ -2564,8 +3095,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
                     ? `Initialize workspace root folder "${cleanFolder}".`
                     : `Create project subfolder "${cleanFolder}".`;
 
-              if (isWorkspaceRoot && !suggestedWorkspaceName) {
-                suggestedWorkspaceName = cleanFolder.split('/')[0];
+              if (isWorkspaceRoot) {
+                const rootName = cleanFolder.split('/')[0];
+                if (!suggestedWorkspaceName) {
+                  suggestedWorkspaceName = rootName;
+                }
+                if (
+                  !workspaceRootAlias &&
+                  (startedWithEmptyWorkspace || !workspace.name || workspace.name === rootName)
+                ) {
+                  workspaceRootAlias = rootName;
+                }
               }
               const existingFolderIdx = proposals.findIndex(
                 (p) => p.action === 'create_folder' && p.path === cleanFolder
@@ -2626,7 +3166,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             const verifyCommand =
               typeof args.verifyCommand === 'string' ? args.verifyCommand.trim() : undefined;
             if (verifyCommand) {
-              const sens = classifyCommandSensitivity(verifyCommand);
+              let sens: { requiresApproval: boolean; reason: string };
+              try {
+                sens = classifyCommandSensitivity(verifyCommand);
+              } catch (cmdParseErr) {
+                const errMsg = cmdParseErr instanceof Error ? cmdParseErr.message : String(cmdParseErr);
+                toolResult = {
+                  passed: false,
+                  error: `${errMsg} Run simple commands or ";" / "&&" chains without pipes ("|") or backticks.`,
+                };
+                functionResponseParts.push({
+                  functionResponse: { id: call.id, name: callName, response: toolResult },
+                });
+                continue;
+              }
               const cmdDecision = classifyBuildModeCommand({
                 buildMode,
                 command: verifyCommand,
@@ -2850,7 +3403,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const filePath = checkedPath.path;
+              const filePath = stripRedundantRootPrefix(checkedPath.path);
               const rationale =
                 typeof args.rationale === 'string' && args.rationale.trim()
                   ? args.rationale.trim()
@@ -2897,7 +3450,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const filePath = checkedPath.path;
+              const filePath = stripRedundantRootPrefix(checkedPath.path);
               const rationale =
                 typeof args.rationale === 'string' && args.rationale.trim()
                   ? args.rationale.trim()
@@ -2948,7 +3501,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const filePath = checkedPath.path;
+              const filePath = stripRedundantRootPrefix(checkedPath.path);
               const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
               if (currentVirtualContent === undefined) {
                 toolResult = { error: `Cannot insert into non-existent file: ${filePath}` };
@@ -3004,7 +3557,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const filePath = checkedPath.path;
+              const filePath = stripRedundantRootPrefix(checkedPath.path);
               const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
               if (currentVirtualContent === undefined) {
                 toolResult = { error: `Cannot replace text in non-existent file: ${filePath}` };
@@ -3055,7 +3608,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const filePath = checkedPath.path;
+              const filePath = stripRedundantRootPrefix(checkedPath.path);
               const currentVirtualContent = getMergedWorkspaceMap().get(filePath);
               if (currentVirtualContent === undefined) {
                 toolResult = { error: `File does not exist: ${filePath}` };
@@ -3176,7 +3729,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const filePath = checkedPath.path;
+              const filePath = stripRedundantRootPrefix(checkedPath.path);
               const rationale =
                 typeof args.rationale === 'string' && args.rationale.trim()
                   ? args.rationale.trim()
@@ -3229,7 +3782,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             if (!checkedPath.ok) {
               toolResult = { error: `Invalid file path: ${checkedPath.error}` };
             } else {
-              const filePath = checkedPath.path;
+              const filePath = stripRedundantRootPrefix(checkedPath.path);
               const rationale =
                 typeof args.rationale === 'string' && args.rationale.trim()
                   ? args.rationale.trim()
@@ -3653,93 +4206,121 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             const explicitCmd = typeof args.test_command === 'string' ? args.test_command.trim() : '';
             const hasPyTests = Array.from(mergedMap.keys()).some((k) => /test.*\.py$/i.test(k));
             const inferredCmd = explicitCmd || (hasPyTests ? 'python3 -m unittest' : 'node --test');
-            const cmdSens = explicitCmd ? classifyCommandSensitivity(explicitCmd) : { requiresApproval: false, reason: '' };
-            const buildTestAllowed =
-              !explicitCmd ||
-              isAllowedAutomatedTestCommand(explicitCmd) ||
-              (buildMode &&
-                classifyBuildModeCommand({
-                  buildMode,
-                  command: explicitCmd,
-                  requiresApprovalInReviewMode: cmdSens.requiresApproval,
-                  reviewReason: cmdSens.reason,
-                }).executeImmediately);
-
-            if (!buildTestAllowed) {
-              toolResult = {
-                passed: false,
-                command: explicitCmd,
-                exitCode: 1,
-                output: 'Custom shell commands are not permitted in run_automated_tests. Stage custom commands with run_shell_command for user approval.',
-              };
-            } else {
-              const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
+            let cmdSens: { requiresApproval: boolean; reason: string } = { requiresApproval: false, reason: '' };
+            let cmdParseError: string | null = null;
+            if (explicitCmd) {
               try {
-                const execRes = await runWorkspaceCommand({
-                  sessionId: getAgentSandboxSid(),
-                  workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
-                  command: inferredCmd,
-                  cwd: '',
-                  files: filesForRunner,
-                  folders: getMergedWorkspaceFolders(),
-                  timeoutMs: 30000,
-                });
-                const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
-                if (combined) recentBuildLogs.push(combined);
-                latestDiagnostics = parseCompilerDiagnostics(combined);
-                ledger.setStage('test');
-                ledger.recordTestRun(
-                  inferredCmd,
-                  execRes.exitCode === 0,
-                  combined.slice(0, 240) || `Exit code ${execRes.exitCode}`
-                );
-                if (execRes.exitCode !== 0) {
+                cmdSens = classifyCommandSensitivity(explicitCmd);
+              } catch (err) {
+                cmdParseError = err instanceof Error ? err.message : String(err);
+              }
+            }
+
+            if (cmdParseError) {
+              const msg = `${cmdParseError} Use a simple test command or ";" / "&&" chaining without "|" or backticks.`;
+              buildFailureLoops++;
+              lastVerifyPassed = false;
+              ledger.recordTestRun(inferredCmd, false, msg);
+              pushExecutionEvent({
+                category: 'test',
+                status: 'error',
+                tool: 'run_automated_tests',
+                title: `Run tests: ${inferredCmd}`,
+                detail: msg,
+                command: inferredCmd,
+                cwd: '.',
+                exitCode: 1,
+                output: msg,
+              });
+              toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg, error: msg };
+            } else {
+              const buildTestAllowed =
+                !explicitCmd ||
+                isAllowedAutomatedTestCommand(explicitCmd) ||
+                (buildMode &&
+                  classifyBuildModeCommand({
+                    buildMode,
+                    command: explicitCmd,
+                    requiresApprovalInReviewMode: cmdSens.requiresApproval,
+                    reviewReason: cmdSens.reason,
+                  }).executeImmediately);
+
+              if (!buildTestAllowed) {
+                toolResult = {
+                  passed: false,
+                  command: explicitCmd,
+                  exitCode: 1,
+                  output: 'Custom shell commands are not permitted in run_automated_tests. Stage custom commands with run_shell_command for user approval.',
+                };
+              } else {
+                const filesForRunner = Array.from(mergedMap.entries()).map(([p, content]) => ({ path: p, content }));
+                try {
+                  const execRes = await runWorkspaceCommand({
+                    sessionId: getAgentSandboxSid(),
+                    workspaceName: suggestedWorkspaceName || workspace.name || 'workspace',
+                    command: inferredCmd,
+                    cwd: '',
+                    files: filesForRunner,
+                    folders: getMergedWorkspaceFolders(),
+                    timeoutMs: 30000,
+                  });
+                  const combined = [execRes.stdout, execRes.stderr].filter(Boolean).join('\n').trim();
+                  if (combined) recentBuildLogs.push(combined);
+                  latestDiagnostics = parseCompilerDiagnostics(combined);
+                  ledger.setStage('test');
+                  ledger.recordTestRun(
+                    inferredCmd,
+                    execRes.exitCode === 0,
+                    combined.slice(0, 240) || `Exit code ${execRes.exitCode}`
+                  );
+                  if (execRes.exitCode !== 0) {
+                    buildFailureLoops++;
+                    lastVerifyPassed = false;
+                  } else {
+                    lastVerifyPassed = true;
+                    lastVerifyAfterFinalEdit = true;
+                  }
+                  pushTrace(
+                    'run_automated_tests',
+                    `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? 'passed' : `failed (exit ${execRes.exitCode})`}`
+                  );
+                  pushExecutionEvent({
+                    category: 'test',
+                    status: execRes.exitCode === 0 ? 'success' : 'error',
+                    tool: 'run_automated_tests',
+                    title: `Run tests: ${inferredCmd}`,
+                    detail: execRes.exitCode === 0 ? 'All tests passed' : `Tests failed (exit ${execRes.exitCode})`,
+                    command: inferredCmd,
+                    cwd: '.',
+                    exitCode: execRes.exitCode,
+                    output: combined || `(exit code ${execRes.exitCode})`,
+                    diagnostics: latestDiagnostics,
+                  });
+                  toolResult = {
+                    passed: execRes.exitCode === 0,
+                    command: inferredCmd,
+                    exitCode: execRes.exitCode,
+                    output: combined,
+                    diagnostics: latestDiagnostics,
+                  };
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
                   buildFailureLoops++;
                   lastVerifyPassed = false;
-                } else {
-                  lastVerifyPassed = true;
-                  lastVerifyAfterFinalEdit = true;
+                  ledger.recordTestRun(inferredCmd, false, msg);
+                  pushExecutionEvent({
+                    category: 'test',
+                    status: 'error',
+                    tool: 'run_automated_tests',
+                    title: `Run tests: ${inferredCmd}`,
+                    detail: msg,
+                    command: inferredCmd,
+                    cwd: '.',
+                    exitCode: 1,
+                    output: msg,
+                  });
+                  toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
                 }
-                pushTrace(
-                  'run_automated_tests',
-                  `Tests "${inferredCmd}" ${execRes.exitCode === 0 ? 'passed' : `failed (exit ${execRes.exitCode})`}`
-                );
-                pushExecutionEvent({
-                  category: 'test',
-                  status: execRes.exitCode === 0 ? 'success' : 'error',
-                  tool: 'run_automated_tests',
-                  title: `Run tests: ${inferredCmd}`,
-                  detail: execRes.exitCode === 0 ? 'All tests passed' : `Tests failed (exit ${execRes.exitCode})`,
-                  command: inferredCmd,
-                  cwd: '.',
-                  exitCode: execRes.exitCode,
-                  output: combined || `(exit code ${execRes.exitCode})`,
-                  diagnostics: latestDiagnostics,
-                });
-                toolResult = {
-                  passed: execRes.exitCode === 0,
-                  command: inferredCmd,
-                  exitCode: execRes.exitCode,
-                  output: combined,
-                  diagnostics: latestDiagnostics,
-                };
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                buildFailureLoops++;
-                lastVerifyPassed = false;
-                ledger.recordTestRun(inferredCmd, false, msg);
-                pushExecutionEvent({
-                  category: 'test',
-                  status: 'error',
-                  tool: 'run_automated_tests',
-                  title: `Run tests: ${inferredCmd}`,
-                  detail: msg,
-                  command: inferredCmd,
-                  cwd: '.',
-                  exitCode: 1,
-                  output: msg,
-                });
-                toolResult = { passed: false, command: inferredCmd, exitCode: 1, output: msg };
               }
             }
           } else if (canonicalTool === 'launch_application') {
@@ -3981,7 +4562,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               shotId,
               ownerSid: req.hceSession!.sid,
               question,
-              aiClient: ai,
+              aiClient: injectedAi,
+              forceInjectedGeminiClient: Boolean(options.aiClientFactory && injectedAi),
+              providerOverride,
+              signal: abortController.signal,
+              envOptions,
             });
             ledger.setStage('visual_inspect');
             if (visRes.artifact) {
@@ -4032,7 +4617,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
               afterShotId,
               ownerSid: req.hceSession!.sid,
               goal,
-              aiClient: ai,
+              aiClient: injectedAi,
+              forceInjectedGeminiClient: Boolean(options.aiClientFactory && injectedAi),
+              providerOverride,
+              signal: abortController.signal,
+              envOptions,
             });
             ledger.setStage('visual_inspect');
             const afterArt = getCapturedScreenshot(afterShotId);
@@ -4499,6 +5088,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           } else {
             toolResult = { error: `Tool "${callName}" is unavailable or unsupported.` };
           }
+          } catch (toolErr) {
+            const toolMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            recentBuildLogs.push(toolMsg);
+            buildFailureLoops++;
+            pushExecutionEvent({
+              category: 'command',
+              status: 'error',
+              tool: canonicalTool,
+              title: `${callName} failed`,
+              detail: toolMsg,
+              output: toolMsg,
+            });
+            toolResult = { error: toolMsg };
+          }
 
           functionResponseParts.push({
             functionResponse: {
@@ -4550,11 +5153,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             ],
             8
           );
-          const synthRes = await generateWithModelFallback({
-            generateContent: (params) => ai.models.generateContent(params),
+          const synthRes = await generateWithProviderRouting({
+            customGeminiClient: injectedAi,
+            forceInjectedGeminiClient: Boolean(options.aiClientFactory && injectedAi),
+            providerOverride,
+            modelOverride,
+            signal: abortController.signal,
+            envOptions,
             contents: synthContents,
             systemInstruction: `${systemInstruction}\n\n=== FINAL RESPONSE SYNTHESIS ===\nAll tool calls have completed. Write a grounded final natural-language response based strictly on verified execution results.`,
             tools: undefined,
+            needsTools: false,
             reasoning: 'deep',
             mode,
           });
@@ -4564,7 +5173,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             activeModelLabel = synthRes.model.label;
           }
         } catch (synthErr) {
-          console.warn('[HCE Agent Final Synthesis Fallback]', synthErr);
+          if (activeRun.cancelled || abortController.signal.aborted || isAbortLikeError(synthErr)) {
+            throw synthErr;
+          }
+          console.warn('[HCE Agent Final Synthesis Fallback]', redactProviderSecrets(String(synthErr)));
         }
       }
 
@@ -4627,6 +5239,60 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       }
     } catch (err) {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+
+      if (activeRun.cancelled || abortController.signal.aborted || isAbortLikeError(err)) {
+        const durationMs = Math.max(0, Date.now() - requestStartedAt);
+        const executionReport = ledger ? ledger.buildVerifiedChangeReport() : undefined;
+        const changedFilesSummary = buildChangedFilesSummary(proposals, buildMode);
+        const resolvedSuggestedWorkspaceName =
+          suggestedWorkspaceName ||
+          (!workspace.name.trim() && proposals.some((p) => p.action === 'create')
+            ? 'hce-project'
+            : '');
+        const cancelReply =
+          proposals.length > 0
+            ? `Task cancelled by user after ${proposals.length} workspace update${proposals.length === 1 ? '' : 's'}. Completed work was preserved.`
+            : 'Task cancelled by user.';
+        const cancelledPayload = {
+          type: 'cancelled',
+          cancelled: true,
+          requestId,
+          reply: cancelReply,
+          modelUsed: activeModelLabel,
+          durationMs,
+          buildMode,
+          suggestedWorkspaceName: resolvedSuggestedWorkspaceName || undefined,
+          traces,
+          proposals,
+          checklist: executionChecklist,
+          deliverables,
+          screenshots: capturedScreenshots,
+          executionReport,
+          progressUpdates: progressTracker?.getUpdates() ?? [],
+          executionEvents,
+          changedFilesSummary,
+        };
+        if (wantsStream && !res.writableEnded) {
+          sendEvent(cancelledPayload);
+          res.end();
+        } else if (!res.writableEnded) {
+          res.status(499).json(cancelledPayload);
+        }
+        return;
+      }
+
+      if (err instanceof AiProviderRoutingError) {
+        const cleanMsg = redactProviderSecrets(err.message);
+        console.error('[HCE Provider Routing Error]', cleanMsg);
+        if (streamStarted && !res.writableEnded) {
+          sendEvent({ type: 'error', error: cleanMsg });
+          res.end();
+        } else if (!res.writableEnded) {
+          res.status(err.statusCode).json({ error: cleanMsg });
+        }
+        return;
+      }
+
       const parsed = parseGeminiError(err);
       const statusCode =
         typeof (err as { statusCode?: number })?.statusCode === 'number'
@@ -4634,13 +5300,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           : parsed.status && parsed.status >= 400 && parsed.status < 600
             ? parsed.status
             : 500;
-      console.error('[HCE Agent Error]', err);
+      console.error('[HCE Agent Error]', redactProviderSecrets(err instanceof Error ? err.stack || err.message : String(err)));
       if (streamStarted && !res.writableEnded) {
-        sendEvent({ type: 'error', error: parsed.message });
+        sendEvent({ type: 'error', error: redactProviderSecrets(parsed.message) });
         res.end();
-      } else {
-        res.status(statusCode).json({ error: parsed.message });
+      } else if (!res.writableEnded) {
+        res.status(statusCode).json({ error: redactProviderSecrets(parsed.message) });
       }
+    } finally {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      activeAgentRuns.delete(requestId);
     }
   });
 
@@ -4759,6 +5428,253 @@ export class ErrorOverlay {}
     });
   }
 
+  const terminalWss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (reqUrl.pathname !== '/api/terminal/ws') {
+      // Leave other upgrade paths (such as Vite HMR) untouched
+      return;
+    }
+
+    const originHeader = req.headers.origin;
+    const expectedHost = (
+      (Array.isArray(req.headers['x-forwarded-host'])
+        ? req.headers['x-forwarded-host'][0]
+        : req.headers['x-forwarded-host']) ||
+      req.headers.host ||
+      ''
+    )
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+
+    if (typeof originHeader === 'string' && originHeader.trim()) {
+      try {
+        const parsedOrigin = new URL(originHeader.trim());
+        if (!expectedHost || parsedOrigin.host.toLowerCase() !== expectedHost) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    terminalWss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+      const sendJson = (payload: unknown) => {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify(payload));
+        }
+      };
+
+      const initialToken = reqUrl.searchParams.get('token') || '';
+      let authenticatedSid: string | null = null;
+      if (initialToken) {
+        const verified = verifySessionToken(initialToken);
+        if (!verified) {
+          sendJson({ type: 'error', message: 'Invalid or expired HCE session token.' });
+          ws.close(4401, 'Unauthorized');
+          return;
+        }
+        authenticatedSid = verified.sid;
+      }
+
+      const attachedDetachers = new Map<string, () => void>();
+      const attachToSession = (sessionId: string) => {
+        if (!authenticatedSid) return;
+        if (attachedDetachers.has(sessionId)) return;
+        const attached = terminalSessionManager.attachListener(sessionId, authenticatedSid, (ev) => {
+          sendJson(ev);
+        });
+        if (!attached) {
+          sendJson({ type: 'error', sessionId, message: 'Terminal session not found.' });
+          return;
+        }
+        attachedDetachers.set(sessionId, attached.detach);
+        sendJson({ type: 'ready', session: attached.session, scrollback: attached.scrollback });
+      };
+
+      const authTimeout = authenticatedSid
+        ? null
+        : setTimeout(() => {
+            if (!authenticatedSid) {
+              sendJson({ type: 'error', message: 'WebSocket authentication timeout.' });
+              ws.close(4401, 'Unauthorized');
+            }
+          }, 5000);
+
+      ws.on('message', (rawData) => {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
+        } catch {
+          sendJson({ type: 'error', message: 'Invalid JSON payload.' });
+          return;
+        }
+
+        const type = typeof msg.type === 'string' ? msg.type : '';
+        if (type === 'auth') {
+          const token = typeof msg.token === 'string' ? msg.token : '';
+          const verified = verifySessionToken(token);
+          if (!verified) {
+            sendJson({ type: 'error', message: 'Invalid or expired HCE session token.' });
+            ws.close(4401, 'Unauthorized');
+            return;
+          }
+          authenticatedSid = verified.sid;
+          if (authTimeout) clearTimeout(authTimeout);
+          sendJson({ type: 'authenticated', sid: verified.sid });
+          return;
+        }
+
+        if (!authenticatedSid) {
+          sendJson({ type: 'error', message: 'Authenticate first.' });
+          return;
+        }
+
+        if (type === 'attach') {
+          const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+          if (sessionId) {
+            attachToSession(sessionId);
+            if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
+              terminalSessionManager.resize(sessionId, authenticatedSid, msg.cols, msg.rows);
+            }
+          }
+          return;
+        }
+
+        if (type === 'create') {
+          const rawFiles = Array.isArray(msg.files)
+            ? (msg.files as Array<{ path?: unknown; content?: unknown }>)
+                .filter((f) => typeof f?.path === 'string' && typeof f?.content === 'string')
+                .map((f) => ({ path: f.path as string, content: f.content as string }))
+            : [];
+          const rawFolders = Array.isArray(msg.folders)
+            ? (msg.folders as unknown[]).filter((f): f is string => typeof f === 'string')
+            : [];
+          void terminalSessionManager
+            .createSession({
+              ownerSid: authenticatedSid,
+              workspaceSessionKey:
+                typeof msg.workspaceSessionKey === 'string' && msg.workspaceSessionKey.trim()
+                  ? `${authenticatedSid}:${msg.workspaceSessionKey.trim()}`
+                  : `${authenticatedSid}:interactive`,
+              workspaceName:
+                typeof msg.workspaceName === 'string' && msg.workspaceName.trim()
+                  ? msg.workspaceName.trim()
+                  : 'workspace',
+              localWorkspaceRoot:
+                (typeof msg.localWorkspaceRoot === 'string' &&
+                  canBindLocalWorkspace(req as unknown as express.Request) &&
+                  msg.localWorkspaceRoot.trim()) ||
+                localWorkspaceRootsBySid.get(authenticatedSid) ||
+                process.env.HCE_WORKSPACE_ROOT?.trim() ||
+                undefined,
+              shellId: typeof msg.shellId === 'string' ? (msg.shellId as ShellId) : undefined,
+              title: typeof msg.title === 'string' ? msg.title : undefined,
+              initialRelCwd: typeof msg.initialRelCwd === 'string' ? msg.initialRelCwd : undefined,
+              cols: typeof msg.cols === 'number' ? msg.cols : undefined,
+              rows: typeof msg.rows === 'number' ? msg.rows : undefined,
+              files: rawFiles,
+              folders: rawFolders,
+            })
+            .then((created) => {
+              attachToSession(created.id);
+            })
+            .catch((err) => {
+              sendJson({
+                type: 'error',
+                message: err instanceof Error ? err.message : 'Failed to create terminal session.',
+              });
+            });
+          return;
+        }
+
+        if (type === 'input') {
+          const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+          const data = typeof msg.data === 'string' ? msg.data : '';
+          if (sessionId && data) {
+            terminalSessionManager.writeInput(sessionId, authenticatedSid, data);
+          }
+          return;
+        }
+
+        if (type === 'resize') {
+          const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+          const cols = typeof msg.cols === 'number' ? msg.cols : 100;
+          const rows = typeof msg.rows === 'number' ? msg.rows : 28;
+          if (sessionId) {
+            terminalSessionManager.resize(sessionId, authenticatedSid, cols, rows);
+          }
+          return;
+        }
+
+        if (type === 'signal') {
+          const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+          if (sessionId) {
+            void terminalSessionManager.interruptForeground(sessionId, authenticatedSid);
+          }
+          return;
+        }
+
+        if (type === 'sync') {
+          const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+          const rawFiles = Array.isArray(msg.files)
+            ? (msg.files as Array<{ path?: unknown; content?: unknown }>)
+                .filter((f) => typeof f?.path === 'string' && typeof f?.content === 'string')
+                .map((f) => ({ path: f.path as string, content: f.content as string }))
+            : undefined;
+          const rawFolders = Array.isArray(msg.folders)
+            ? (msg.folders as unknown[]).filter((f): f is string => typeof f === 'string')
+            : undefined;
+          if (sessionId) {
+            void terminalSessionManager
+              .syncSessionFiles({
+                sessionId,
+                ownerSid: authenticatedSid,
+                files: rawFiles,
+                folders: rawFolders,
+              })
+              .then((synced) => {
+                if (synced) {
+                  sendJson({ type: 'synced', sessionId, ...synced });
+                }
+              });
+          }
+          return;
+        }
+
+        if (type === 'close') {
+          const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+          if (sessionId) {
+            attachedDetachers.get(sessionId)?.();
+            attachedDetachers.delete(sessionId);
+            void terminalSessionManager.killSession(sessionId, authenticatedSid);
+          }
+        }
+      });
+
+      ws.on('close', () => {
+        if (authTimeout) clearTimeout(authTimeout);
+        for (const detach of attachedDetachers.values()) {
+          detach();
+        }
+        attachedDetachers.clear();
+      });
+    });
+  });
+
   await new Promise<void>((resolve, reject) => {
     const onError = (err: Error) => {
       httpServer.off('error', onError);
@@ -4787,8 +5703,12 @@ export class ErrorOverlay {}
     closed = true;
     await Promise.all([
       killAllWorkspaceProcesses().catch(() => undefined),
+      shutdownAllInteractiveTerminals().catch(() => undefined),
       shutdownAllLaunchedApps().catch(() => undefined),
     ]);
+    await new Promise<void>((resolve) => {
+      terminalWss.close(() => resolve());
+    }).catch(() => undefined);
     if (viteMiddlewareServer) {
       await viteMiddlewareServer.close().catch(() => undefined);
     }

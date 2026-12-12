@@ -1,9 +1,25 @@
-import { ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Content, GenerateContentParameters, GenerateContentResponse } from '@google/genai';
 import {
   ensureThoughtSignaturesForCrossModelTurn,
   patchAllMissingFunctionCallSignatures,
 } from './contextCompactor.ts';
+import { isPlaceholderOrEmptyApiKey } from './envConfig.ts';
+
+export function createGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (isPlaceholderOrEmptyApiKey(apiKey)) {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey: apiKey!.trim(),
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
 
 export interface GeminiModelCandidate {
   id: string;
@@ -183,7 +199,8 @@ export interface FallbackGenerationInput {
   maxPasses?: number;
   maxWaitPerPassMs?: number;
   useCooldownMemory?: boolean;
-  sleep?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onRetryWait?: (info: { pass: number; delayMs: number; message: string }) => void;
   onModelSwitch?: (info: { fromModelId: string; toModelId: string; toLabel: string; reason: string }) => void;
 }
@@ -194,7 +211,23 @@ export interface FallbackGenerationResult {
   switchedFrom?: string[];
 }
 
-const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const defaultSleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('Operation cancelled by user.'), { name: 'AbortError' }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(Object.assign(new Error('Operation cancelled by user.'), { name: 'AbortError' }));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 
 const modelCooldownUntil = new Map<string, number>();
 
@@ -215,6 +248,7 @@ export async function generateWithModelFallback({
   maxPasses = 5,
   maxWaitPerPassMs = 65_000,
   useCooldownMemory = true,
+  signal,
   sleep = defaultSleep,
   onRetryWait,
   onModelSwitch,
@@ -236,6 +270,9 @@ export async function generateWithModelFallback({
   let nextSuggestedRetryMs: number | undefined;
 
   for (let pass = 0; pass < maxPasses; pass++) {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Operation cancelled by user.'), { name: 'AbortError' });
+    }
     if (pass > 0 && backoffMs > 0) {
       const expDelay = Math.min(12_000, backoffMs * Math.pow(2, pass - 1));
       const requestedWait =
@@ -256,7 +293,7 @@ export async function generateWithModelFallback({
         let remaining = delayMs;
         while (remaining > 0) {
           const chunk = Math.min(4000, remaining);
-          await sleep(chunk);
+          await sleep(chunk, signal);
           remaining -= chunk;
           if (remaining > 1000) {
             onRetryWait?.({
@@ -267,7 +304,7 @@ export async function generateWithModelFallback({
           }
         }
       } else {
-        await sleep(delayMs);
+        await sleep(delayMs, signal);
       }
       nextSuggestedRetryMs = undefined;
     }
@@ -292,6 +329,7 @@ export async function generateWithModelFallback({
           systemInstruction,
           tools,
           maxOutputTokens: currentMaxOutputTokens,
+          ...(signal ? { abortSignal: signal } : {}),
         };
         if (includeThinking && candidate.supportsThinkingLevel) {
           cfg.thinkingConfig = {
@@ -371,6 +409,9 @@ export async function generateWithModelFallback({
           switchedFrom: switchedFrom.length > 0 ? Array.from(new Set(switchedFrom)) : undefined,
         };
       } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw Object.assign(new Error('Operation cancelled by user.'), { name: 'AbortError' });
+        }
         lastRawError = err;
         const parsed = parseGeminiError(err);
         lastFallbackError = parsed;
